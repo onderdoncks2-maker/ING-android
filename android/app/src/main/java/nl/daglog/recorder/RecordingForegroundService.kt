@@ -1,0 +1,384 @@
+package nl.daglog.recorder
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+enum class RecorderRunState { IDLE, RECORDING, PAUSED }
+
+data class ServiceSnapshot(
+    val runState: RecorderRunState = RecorderRunState.IDLE,
+    val elapsedSeconds: Long = 0L,
+    val currentHourKey: String = "",
+    val queueCount: Int = 0,
+    val lastStatus: String = "Klaar om op te nemen"
+)
+
+class RecordingForegroundService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var archive: LocalArchive
+    private var recorder: MediaRecorder? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var timerJob: Job? = null
+    private var queueJob: Job? = null
+
+    private var activeFile: File? = null
+    private var activeStartMs: Long = 0L
+    private var activeHourKey: String = ""
+    private var activeChunkSeconds: Long = 0L
+    private var totalElapsedSeconds: Long = 0L
+
+    override fun onCreate() {
+        super.onCreate()
+        archive = LocalArchive(this)
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> startRecordingSession()
+            ACTION_PAUSE -> pauseRecording()
+            ACTION_RESUME -> resumeRecording()
+            ACTION_STOP -> stopRecordingSession()
+            ACTION_FLUSH_QUEUE -> triggerQueueWorker()
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun startRecordingSession() {
+        if (_snapshot.value.runState == RecorderRunState.RECORDING) return
+        acquireWakeLock()
+
+        val notification = buildNotification("Opname actief in achtergrond")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        totalElapsedSeconds = 0L
+        startNewChunk()
+        updateSnapshot(RecorderRunState.RECORDING, "Opname actief — veilig in broekzak")
+        startTimerLoop()
+        triggerQueueWorker()
+    }
+
+    private fun startNewChunk() {
+        val nowMs = System.currentTimeMillis()
+        val hourKey = LocalArchive.hourKeyFor(nowMs)
+        val fileName = "clip-${nowMs}.m4a"
+        val outFile = archive.getAudioFile(fileName)
+
+        val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(this)
+        } else {
+            @Suppress("DEPRECATION")
+            MediaRecorder()
+        }
+
+        mr.apply {
+            setAudioSource(MediaRecorder.AudioSource.MIC)
+            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            setAudioSamplingRate(16_000)
+            setAudioEncodingBitRate(32_000)
+            setOutputFile(outFile.absolutePath)
+            prepare()
+            start()
+        }
+
+        recorder = mr
+        activeFile = outFile
+        activeStartMs = nowMs
+        activeHourKey = hourKey
+        activeChunkSeconds = 0L
+    }
+
+    private fun finishCurrentChunkAndQueue() {
+        val file = activeFile
+        val startMs = activeStartMs
+        val hourKey = activeHourKey
+        activeFile = null
+
+        runCatching {
+            recorder?.stop()
+        }
+        runCatching {
+            recorder?.release()
+        }
+        recorder = null
+
+        if (file != null && file.exists() && file.length() > 1_000) {
+            val durationSec = ((System.currentTimeMillis() - startMs) / 1000.0).coerceAtLeast(1.0)
+            val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).format(Date(startMs))
+            val job = PendingAudioJob(
+                id = UUID.randomUUID().toString(),
+                dateKey = LocalArchive.dateKeyFor(startMs),
+                hourKey = hourKey,
+                clipFileName = file.name,
+                startTimeIso = iso,
+                durationSec = durationSec
+            )
+            archive.enqueueJob(job)
+            triggerQueueWorker()
+        }
+    }
+
+    private fun rotateChunk(reason: String) {
+        finishCurrentChunkAndQueue()
+        if (_snapshot.value.runState == RecorderRunState.RECORDING) {
+            startNewChunk()
+            updateSnapshot(RecorderRunState.RECORDING, reason)
+        }
+    }
+
+    private fun pauseRecording() {
+        if (_snapshot.value.runState != RecorderRunState.RECORDING) return
+        runCatching { recorder?.pause() }
+        updateSnapshot(RecorderRunState.PAUSED, "Opname gepauzeerd")
+        refreshNotification("Opname gepauzeerd")
+    }
+
+    private fun resumeRecording() {
+        if (_snapshot.value.runState != RecorderRunState.PAUSED) return
+        runCatching { recorder?.resume() }
+        updateSnapshot(RecorderRunState.RECORDING, "Opname hervat")
+        refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
+    }
+
+    private fun stopRecordingSession() {
+        timerJob?.cancel()
+        finishCurrentChunkAndQueue()
+        releaseWakeLock()
+        updateSnapshot(RecorderRunState.IDLE, "Opname opgeslagen")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun startTimerLoop() {
+        timerJob?.cancel()
+        timerJob = scope.launch {
+            while (true) {
+                delay(1_000)
+                if (_snapshot.value.runState != RecorderRunState.RECORDING) continue
+
+                totalElapsedSeconds++
+                activeChunkSeconds++
+
+                val nowHourKey = LocalArchive.hourKeyFor(System.currentTimeMillis())
+                val maxChunkSec = archive.chunkMinutes * 60L
+
+                if (nowHourKey != activeHourKey) {
+                    val finishedRange = LocalArchive.formatHourRange(activeHourKey)
+                    rotateChunk("Uurblok $finishedRange afgerond")
+                } else if (activeChunkSeconds >= maxChunkSec) {
+                    rotateChunk("Blok doorgestuurd voor transcriptie")
+                } else {
+                    _snapshot.value = _snapshot.value.copy(
+                        elapsedSeconds = totalElapsedSeconds,
+                        currentHourKey = activeHourKey,
+                        queueCount = archive.loadQueue().size
+                    )
+                }
+
+                if (totalElapsedSeconds % 10L == 0L) {
+                    refreshNotification(
+                        "Opname actief · ${LocalArchive.formatHourRange(activeHourKey)} · ${formatTimer(totalElapsedSeconds)}"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun triggerQueueWorker() {
+        if (queueJob?.isActive == true) return
+        queueJob = scope.launch {
+            while (true) {
+                val pending = archive.loadQueue().firstOrNull() ?: break
+                val clipFile = archive.getAudioFile(pending.clipFileName)
+                if (!clipFile.exists()) {
+                    archive.removeJob(pending.id)
+                    continue
+                }
+
+                try {
+                    val response = DaglogApiClient.transcribeClip(
+                        serverUrl = archive.serverUrl,
+                        audioFile = clipFile,
+                        durationSec = pending.durationSec,
+                        knownSpeakers = archive.loadSpeakers(),
+                        languageHint = archive.languageHint
+                    )
+                    val added = archive.appendTranscribedResult(pending, response)
+                    archive.removeJob(pending.id)
+                    _events.value = System.currentTimeMillis()
+                    val msg = if (added.isNotEmpty()) {
+                        "${added.size} regels opgeslagen in ${LocalArchive.formatHourRange(pending.hourKey)}"
+                    } else {
+                        "Geen spraak in blok ${LocalArchive.formatHourRange(pending.hourKey)}"
+                    }
+                    _snapshot.value = _snapshot.value.copy(
+                        queueCount = archive.loadQueue().size,
+                        lastStatus = msg
+                    )
+                } catch (e: Exception) {
+                    // Bewaar in offline wachtrij en probeer later opnieuw
+                    val updated = archive.loadQueue().map {
+                        if (it.id == pending.id) {
+                            it.copy(attempts = it.attempts + 1, lastError = e.message ?: "Offline")
+                        } else it
+                    }
+                    archive.saveQueue(updated)
+                    _snapshot.value = _snapshot.value.copy(
+                        queueCount = updated.size,
+                        lastStatus = "Wacht op verbinding (${updated.size} in wachtrij)"
+                    )
+                    break
+                }
+            }
+        }
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Daglog::MicWakeLock").apply {
+            setReferenceCounted(false)
+            acquire(14 * 60 * 60 * 1000L) // tot 14 uur veilig
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Daglog achtergrondopname",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Houdt de microfoon actief terwijl je telefoon vergrendeld is."
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(contentText: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, RecordingForegroundService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val isPaused = _snapshot.value.runState == RecorderRunState.PAUSED
+        val toggleIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, RecordingForegroundService::class.java).apply {
+                action = if (isPaused) ACTION_RESUME else ACTION_PAUSE
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("Daglog")
+            .setContentText(contentText)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openIntent)
+            .addAction(0, if (isPaused) "Hervat" else "Pauzeer", toggleIntent)
+            .addAction(0, "Stop", stopIntent)
+            .build()
+    }
+
+    private fun refreshNotification(text: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIFICATION_ID, buildNotification(text))
+    }
+
+    private fun updateSnapshot(state: RecorderRunState, status: String) {
+        _snapshot.value = _snapshot.value.copy(
+            runState = state,
+            elapsedSeconds = totalElapsedSeconds,
+            currentHourKey = activeHourKey,
+            queueCount = archive.loadQueue().size,
+            lastStatus = status
+        )
+    }
+
+    override fun onDestroy() {
+        timerJob?.cancel()
+        releaseWakeLock()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val CHANNEL_ID = "daglog_recording_channel"
+        const val NOTIFICATION_ID = 1001
+        const val ACTION_START = "nl.daglog.recorder.START"
+        const val ACTION_PAUSE = "nl.daglog.recorder.PAUSE"
+        const val ACTION_RESUME = "nl.daglog.recorder.RESUME"
+        const val ACTION_STOP = "nl.daglog.recorder.STOP"
+        const val ACTION_FLUSH_QUEUE = "nl.daglog.recorder.FLUSH_QUEUE"
+
+        private val _snapshot = MutableStateFlow(ServiceSnapshot())
+        val snapshot: StateFlow<ServiceSnapshot> = _snapshot
+
+        private val _events = MutableStateFlow(0L)
+        val events: StateFlow<Long> = _events
+
+        fun formatTimer(seconds: Long): String {
+            val h = seconds / 3600
+            val m = (seconds % 3600) / 60
+            val s = seconds % 60
+            return "%02d:%02d:%02d".format(h, m, s)
+        }
+    }
+}

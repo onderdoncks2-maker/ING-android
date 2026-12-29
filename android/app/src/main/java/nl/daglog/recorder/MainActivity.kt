@@ -1,0 +1,767 @@
+package nl.daglog.recorder
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.FormatListBulleted
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import java.io.File
+
+private val BgCanvas = Color(0xFF09090B)
+private val SurfaceCard = Color(0xFF131316)
+private val InkLight = Color(0xFFF4F4F5)
+private val AccentOrange = Color(0xFFFF6200)
+private val MutedZinc = Color(0xFF91919A)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val archive = LocalArchive(this)
+
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = AccentOrange,
+                    background = BgCanvas,
+                    surface = SurfaceCard,
+                    onBackground = InkLight,
+                    onSurface = InkLight
+                )
+            ) {
+                DaglogScreen(archive = archive)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DaglogScreen(archive: LocalArchive) {
+    val context = LocalContext.current
+    val snapshot by RecordingForegroundService.snapshot.collectAsState()
+    val lastEvent by RecordingForegroundService.events.collectAsState()
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var segments by remember { mutableStateOf(archive.loadSegments()) }
+    var speakers by remember { mutableStateOf(archive.loadSpeakers()) }
+    var searchQuery by remember { mutableStateOf("") }
+    var playingEntryId by remember { mutableStateOf<String?>(null) }
+    var pinEnabled by remember { mutableStateOf(PinStore.hasPin(context)) }
+    var isLocked by remember { mutableStateOf(PinStore.hasPin(context)) }
+    var pinModalMode by remember { mutableStateOf<PinMode?>(null) }
+
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var stopPlaybackRunnable by remember { mutableStateOf<Runnable?>(null) }
+
+    LaunchedEffect(lastEvent) {
+        segments = archive.loadSegments()
+        speakers = archive.loadSpeakers()
+    }
+
+    fun stopPlayback() {
+        stopPlaybackRunnable?.let { mainHandler.removeCallbacks(it) }
+        stopPlaybackRunnable = null
+        runCatching {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+        }
+        mediaPlayer = null
+        playingEntryId = null
+    }
+
+    fun playEntry(entry: TranscriptEntry) {
+        if (playingEntryId == entry.id) {
+            stopPlayback()
+            return
+        }
+        stopPlayback()
+        val file = archive.getAudioFile(entry.clipFileName)
+        if (!file.exists()) return
+
+        runCatching {
+            val mp = MediaPlayer().apply {
+                setDataSource(file.absolutePath)
+                prepare()
+                val startMs = (entry.offsetStartSec * 1000).toInt().coerceIn(0, (duration - 300).coerceAtLeast(0))
+                seekTo(startMs)
+                start()
+            }
+            mediaPlayer = mp
+            playingEntryId = entry.id
+
+            val spanMs = (((entry.offsetEndSec - entry.offsetStartSec).coerceAtLeast(2.0)) * 1000).toLong() + 350L
+            val stopTask = Runnable { stopPlayback() }
+            stopPlaybackRunnable = stopTask
+            mainHandler.postDelayed(stopTask, spanMs)
+
+            mp.setOnCompletionListener { stopPlayback() }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { stopPlayback() }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants[Manifest.permission.RECORD_AUDIO] == true) {
+            val intent = Intent(context, RecordingForegroundService::class.java).apply {
+                action = RecordingForegroundService.ACTION_START
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+
+    fun requestStart() {
+        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            val intent = Intent(context, RecordingForegroundService::class.java).apply {
+                action = RecordingForegroundService.ACTION_START
+            }
+            ContextCompat.startForegroundService(context, intent)
+        } else {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    fun sendServiceAction(action: String) {
+        val intent = Intent(context, RecordingForegroundService::class.java).apply {
+            this.action = action
+        }
+        context.startService(intent)
+    }
+
+    Scaffold(
+        containerColor = BgCanvas,
+        bottomBar = {
+            NavigationBar(containerColor = SurfaceCard) {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Default.Mic, contentDescription = "Opnemen") },
+                    label = { Text("Opnemen") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = {
+                        segments = archive.loadSegments()
+                        speakers = archive.loadSpeakers()
+                        selectedTab = 1
+                    },
+                    icon = { Icon(Icons.Default.FormatListBulleted, contentDescription = "Tijdlijn") },
+                    label = { Text("Tijdlijn") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = {
+                        speakers = archive.loadSpeakers()
+                        selectedTab = 2
+                    },
+                    icon = { Icon(Icons.Default.Folder, contentDescription = "Bestanden") },
+                    label = { Text("Bestanden") }
+                )
+            }
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 18.dp, vertical = 14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Daglog",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = InkLight
+                )
+                IconButton(onClick = {
+                    if (pinEnabled) isLocked = true else pinModalMode = PinMode.SETUP
+                }) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = if (pinEnabled) "Vergrendel app" else "Stel toegangscode in",
+                        tint = MutedZinc
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+
+            when (selectedTab) {
+                0 -> RecordTab(
+                    snapshot = snapshot,
+                    onStart = { requestStart() },
+                    onPause = { sendServiceAction(RecordingForegroundService.ACTION_PAUSE) },
+                    onResume = { sendServiceAction(RecordingForegroundService.ACTION_RESUME) },
+                    onStop = { sendServiceAction(RecordingForegroundService.ACTION_STOP) },
+                    onFlushQueue = { sendServiceAction(RecordingForegroundService.ACTION_FLUSH_QUEUE) }
+                )
+
+                1 -> TimelineTab(
+                    segments = segments,
+                    speakers = speakers,
+                    searchQuery = searchQuery,
+                    onSearchChange = { searchQuery = it },
+                    playingEntryId = playingEntryId,
+                    archive = archive,
+                    onPlayEntry = { playEntry(it) }
+                )
+
+                2 -> FilesAndSettingsTab(
+                    archive = archive,
+                    speakers = speakers,
+                    pinEnabled = pinEnabled,
+                    onSetupPin = { pinModalMode = PinMode.SETUP },
+                    onChangePin = { pinModalMode = PinMode.CHANGE },
+                    onLockNow = { isLocked = true },
+                    onRemovePin = {
+                        PinStore.clearPin(context)
+                        pinEnabled = false
+                        isLocked = false
+                    },
+                    onSpeakersUpdated = { speakers = archive.loadSpeakers() }
+                )
+            }
+        }
+    }
+
+    if (isLocked && pinEnabled) {
+        PinLockScreen(
+            mode = PinMode.UNLOCK,
+            isRecordingActive = snapshot.runState == RecorderRunState.RECORDING,
+            onVerify = { PinStore.verifyPin(context, it) },
+            onSaveNew = { PinStore.savePin(context, it) },
+            onUnlocked = { isLocked = false }
+        )
+    }
+
+    pinModalMode?.let { mode ->
+        PinLockScreen(
+            mode = mode,
+            isRecordingActive = snapshot.runState == RecorderRunState.RECORDING,
+            onVerify = { PinStore.verifyPin(context, it) },
+            onSaveNew = { PinStore.savePin(context, it) },
+            onUnlocked = {
+                pinEnabled = true
+                pinModalMode = null
+            },
+            onCancel = { pinModalMode = null }
+        )
+    }
+}
+
+@SuppressLint("BatteryLife")
+@Composable
+private fun RecordTab(
+    snapshot: ServiceSnapshot,
+    onStart: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onStop: () -> Unit,
+    onFlushQueue: () -> Unit
+) {
+    val context = LocalContext.current
+    val pm = remember { context.getSystemService(PowerManager::class.java) }
+    val ignoringBattery = remember(snapshot.runState) {
+        pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+    }
+
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = snapshot.lastStatus,
+                fontSize = 13.sp,
+                color = MutedZinc
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = RecordingForegroundService.formatTimer(snapshot.elapsedSeconds),
+                fontSize = 48.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                color = InkLight
+            )
+            if (snapshot.currentHourKey.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Uurblok ${LocalArchive.formatHourRange(snapshot.currentHourKey)}",
+                    fontSize = 13.sp,
+                    color = MutedZinc
+                )
+            }
+            Spacer(modifier = Modifier.height(28.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (snapshot.runState == RecorderRunState.IDLE) {
+                    Box(
+                        modifier = Modifier
+                            .size(84.dp)
+                            .clip(CircleShape)
+                            .background(AccentOrange)
+                            .clickable { onStart() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = "Start opname",
+                            tint = Color.White,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF232329))
+                            .clickable {
+                                if (snapshot.runState == RecorderRunState.RECORDING) onPause() else onResume()
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (snapshot.runState == RecorderRunState.RECORDING) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = "Pauzeer of hervat",
+                            tint = InkLight
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(84.dp)
+                            .clip(CircleShape)
+                            .background(InkLight)
+                            .clickable { onStop() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Stop,
+                            contentDescription = "Stop opname",
+                            tint = BgCanvas,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+                }
+            }
+
+            if (snapshot.queueCount > 0) {
+                Spacer(modifier = Modifier.height(20.dp))
+                OutlinedButton(onClick = onFlushQueue) {
+                    Text("Verwerk wachtrij (${snapshot.queueCount})")
+                }
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(16.dp))
+
+    if (!ignoringBattery) {
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.BatteryChargingFull, contentDescription = null, tint = AccentOrange)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Nodig voor broekzak-opnames",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Zet batterijbesparing uit voor Daglog zodat Android de microfoon de hele dag door laat lopen met een vergrendeld scherm.",
+                    fontSize = 13.sp,
+                    color = MutedZinc
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = {
+                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                        }
+                        runCatching { context.startActivity(intent) }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                ) {
+                    Text("Batterijbesparing uitschakelen")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimelineTab(
+    segments: List<TranscriptEntry>,
+    speakers: List<SpeakerInfo>,
+    searchQuery: String,
+    onSearchChange: (String) -> Unit,
+    playingEntryId: String?,
+    archive: LocalArchive,
+    onPlayEntry: (TranscriptEntry) -> Unit
+) {
+    val speakerMap = remember(speakers) { speakers.associateBy { it.id } }
+    val filtered = remember(segments, searchQuery, speakerMap) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) segments
+        else segments.filter { entry ->
+            val spName = speakerMap[entry.speakerId]?.name ?: entry.speakerId
+            entry.text.lowercase().contains(q) ||
+                spName.lowercase().contains(q) ||
+                entry.topic.lowercase().contains(q)
+        }
+    }
+
+    val groupedByHour = remember(filtered) {
+        filtered.groupBy { it.hourKey }.toSortedMap(compareByDescending { it })
+    }
+
+    OutlinedTextField(
+        value = searchQuery,
+        onValueChange = onSearchChange,
+        modifier = Modifier.fillMaxWidth(),
+        placeholder = { Text("Zoek in gesprekken of op spreker...") },
+        singleLine = true,
+        shape = RoundedCornerShape(16.dp)
+    )
+    Spacer(modifier = Modifier.height(12.dp))
+
+    if (groupedByHour.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                text = if (segments.isEmpty()) "Nog geen opnames uitgeschreven" else "Geen resultaten gevonden",
+                color = MutedZinc,
+                fontSize = 14.sp
+            )
+        }
+        return
+    }
+
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        groupedByHour.forEach { (hourKey, entries) ->
+            item(key = "hdr-$hourKey") {
+                Text(
+                    text = "${hourKey.substringBefore("T")} · ${LocalArchive.formatHourRange(hourKey)} (${entries.size})",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                    color = MutedZinc,
+                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                )
+            }
+            items(entries, key = { it.id }) { entry ->
+                val sp = speakerMap[entry.speakerId]
+                val hasAudio = archive.getAudioFile(entry.clipFileName).exists()
+                val isPlaying = playingEntryId == entry.id
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = SurfaceCard,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(sp?.colorHex ?: 0xFF71717A))
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = sp?.name ?: entry.speakerId,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    color = InkLight
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = entry.startTimeIso.substringAfter("T").take(5),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    color = MutedZinc
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = entry.text,
+                                fontSize = 14.sp,
+                                color = InkLight
+                            )
+                        }
+
+                        if (hasAudio) {
+                            IconButton(onClick = { onPlayEntry(entry) }) {
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                    contentDescription = if (isPlaying) "Stop" else "Luister fragment",
+                                    tint = if (isPlaying) AccentOrange else InkLight
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilesAndSettingsTab(
+    archive: LocalArchive,
+    speakers: List<SpeakerInfo>,
+    pinEnabled: Boolean,
+    onSetupPin: () -> Unit,
+    onChangePin: () -> Unit,
+    onLockNow: () -> Unit,
+    onRemovePin: () -> Unit,
+    onSpeakersUpdated: () -> Unit
+) {
+    val context = LocalContext.current
+    var serverUrl by remember { mutableStateOf(archive.serverUrl) }
+    var audioMb by remember { mutableStateOf(archive.getTotalAudioBytes() / (1024f * 1024f)) }
+    val files = remember {
+        archive.transcriptsDir.listFiles()?.sortedByDescending { it.name } ?: emptyList()
+    }
+
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("App vergrendelen met code", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (pinEnabled) "Beveiligd met een 5-cijferige code." else "Stel een 5-cijferige code in voor extra privacy.",
+                        fontSize = 12.sp,
+                        color = MutedZinc
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (pinEnabled) {
+                            Button(
+                                onClick = onLockNow,
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                            ) { Text("Vergrendel") }
+                            OutlinedButton(onClick = onChangePin) { Text("Wijzig") }
+                            OutlinedButton(onClick = onRemovePin) { Text("Wis") }
+                        } else {
+                            Button(
+                                onClick = onSetupPin,
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                            ) { Text("Stel code in") }
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("Server-URL voor transcriptie", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = { archive.serverUrl = serverUrl },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                    ) {
+                        Text("Opslaan")
+                    }
+                }
+            }
+        }
+
+        if (speakers.isNotEmpty()) {
+            item {
+                Text("Sprekers hernoemen", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            }
+            items(speakers, key = { it.id }) { sp ->
+                var draftName by remember(sp.id) { mutableStateOf(sp.name) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = draftName,
+                        onValueChange = { draftName = it },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(onClick = {
+                        archive.renameSpeaker(sp.id, draftName)
+                        onSpeakersUpdated()
+                    }) {
+                        Text("Bewaar")
+                    }
+                }
+            }
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Audio-opslag: %.1f MB".format(audioMb),
+                    fontSize = 13.sp,
+                    color = MutedZinc
+                )
+                OutlinedButton(onClick = {
+                    archive.clearAudioOnly()
+                    audioMb = 0f
+                }) {
+                    Text("Ruim audio op")
+                }
+            }
+        }
+
+        items(files, key = { it.name }) { file: File ->
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color.White,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(file.name, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+                    IconButton(onClick = {
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, file.name)
+                            putExtra(Intent.EXTRA_TEXT, file.readText())
+                        }
+                        context.startActivity(Intent.createChooser(sendIntent, "Deel transcript"))
+                    }) {
+                        Icon(Icons.Default.Share, contentDescription = "Deel bestand")
+                    }
+                }
+            }
+        }
+    }
+}

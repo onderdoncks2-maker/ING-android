@@ -1,0 +1,1 @@
+# Daglog release ProGuard regels

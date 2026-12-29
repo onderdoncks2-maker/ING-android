@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0B0B0E"/>
+  <rect x="28" y="28" width="456" height="456" rx="92" stroke="#1E1E24" stroke-width="6"/>
+  <polygon points="256,112 372,256 256,400 140,256" fill="#FF6200"/>
+  <polygon points="256,174 320,256 256,338 192,256" fill="#0B0B0E"/>
+  <circle cx="256" cy="256" r="28" fill="#FF6200"/>
+</svg>

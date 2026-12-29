@@ -1,0 +1,95 @@
+import type { DaySummary, SpeakerProfile } from '../types';
+
+export interface TranscribeSegmentDTO {
+  speakerId: string;
+  speakerLabel: string;
+  voiceProfile: string;
+  startOffsetSec: number;
+  endOffsetSec: number;
+  text: string;
+}
+
+export interface TranscribeResponseDTO {
+  isSpeechDetected: boolean;
+  language: string;
+  topic: string;
+  segments: TranscribeSegmentDTO[];
+  mode: 'diarized' | 'verbatim';
+}
+
+export function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      resolve(result);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Kon audiobestand niet lezen.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function transcribeAudioChunk(params: {
+  blob: Blob;
+  mimeType: string;
+  durationSec: number;
+  knownSpeakers: SpeakerProfile[];
+  languageHint: 'nl' | 'en' | 'auto';
+  diarize: boolean;
+}): Promise<TranscribeResponseDTO> {
+  const audioBase64 = await blobToBase64(params.blob);
+
+  const response = await fetch('/api/transcribe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      audioBase64,
+      mimeType: params.mimeType,
+      durationSec: params.durationSec,
+      languageHint: params.languageHint,
+      diarize: params.diarize,
+      knownSpeakers: params.knownSpeakers.map((s) => ({
+        id: s.id,
+        name: s.name,
+        voiceProfile: s.voiceProfile,
+      })),
+    }),
+  });
+
+  if (!response.ok) {
+    let message = `Fout bij transcriberen (${response.status}).`;
+    try {
+      const data = (await response.json()) as { error?: string };
+      if (data?.error) message = data.error;
+    } catch {
+      // ignore json parse failure
+    }
+    throw new Error(message);
+  }
+
+  return (await response.json()) as TranscribeResponseDTO;
+}
+
+export async function requestDaySummary(params: {
+  dateLabel: string;
+  transcriptLines: Array<{ time: string; speaker: string; text: string }>;
+}): Promise<Omit<DaySummary, 'dateKey' | 'generatedAt'>> {
+  const response = await fetch('/api/summarize-day', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+
+  if (!response.ok) {
+    let message = `Kon dagoverzicht niet maken (${response.status}).`;
+    try {
+      const data = (await response.json()) as { error?: string };
+      if (data?.error) message = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
+  }
+
+  return (await response.json()) as Omit<DaySummary, 'dateKey' | 'generatedAt'>;
+}

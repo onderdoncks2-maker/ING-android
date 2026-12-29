@@ -1,0 +1,958 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Mic, AlignLeft, Users, FolderDown, Moon, Sun, WifiOff, Lock } from 'lucide-react';
+import {
+  SPEAKER_PALETTE,
+  type AppTab,
+  type AudioClipMeta,
+  type DaySummary,
+  type PendingChunk,
+  type RecorderSettings,
+  type SpeakerProfile,
+  type TranscriptSegment,
+} from './types';
+import {
+  clearAllData,
+  clearAudioClips,
+  formatDutchDate,
+  formatHourRange,
+  formatShortTime,
+  getLocalDateKey,
+  getLocalHourKey,
+  getSegmentHourKey,
+  loadAllData,
+  loadSettings,
+  removePendingChunk,
+  removeSegment,
+  removeSpeaker,
+  saveAudioClip,
+  savePendingChunk,
+  saveSegment,
+  saveSegments,
+  saveSettings,
+  saveSpeaker,
+  saveSpeakers,
+  saveSummary,
+} from './lib/storage';
+import {
+  appendToLocalFile,
+  buildExportContent,
+  downloadExportFile,
+  formatSingleLineForAutoSave,
+  pickAutoSaveFile,
+  type FileHandleLike,
+} from './lib/export';
+import { requestDaySummary, transcribeAudioChunk } from './lib/api';
+import { useContinuousRecorder, type ReadyChunkPayload } from './hooks/useContinuousRecorder';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { RecordView } from './components/RecordView';
+import { TimelineView } from './components/TimelineView';
+import { SpeakersView } from './components/SpeakersView';
+import { FilesView } from './components/FilesView';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { AudioPlayerBar, type ActivePlaybackTarget } from './components/AudioFragmentPlayer';
+import { PinLockScreen } from './components/PinLockScreen';
+import {
+  clearPin,
+  getAutoLockOnHide,
+  hasPinConfigured,
+  setAutoLockOnHide,
+} from './lib/pinLock';
+
+function makeId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+async function readAudioDuration(file: File): Promise<number> {
+  return new Promise((resolve) => {
+    const audio = document.createElement('audio');
+    const url = URL.createObjectURL(file);
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => {
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+      URL.revokeObjectURL(url);
+      resolve(Math.max(1, dur));
+    };
+    audio.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(Math.max(5, Math.round(file.size / 16000)));
+    };
+    audio.src = url;
+  });
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<AppTab>('record');
+  const [settings, setSettings] = useState<RecorderSettings>(() => loadSettings());
+  const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const [speakers, setSpeakers] = useState<SpeakerProfile[]>([]);
+  const [summaries, setSummaries] = useState<DaySummary[]>([]);
+  const [audioClipMeta, setAudioClipMeta] = useState<AudioClipMeta[]>([]);
+  const [queue, setQueue] = useState<PendingChunk[]>([]);
+  const [selectedDate, setSelectedDate] = useState<string>(() => getLocalDateKey());
+  const [hydrated, setHydrated] = useState(false);
+
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [lastNotice, setLastNotice] = useState<string | null>(null);
+  const [isSummarizing, setIsSummarizing] = useState(false);
+  const [autoSaveHandle, setAutoSaveHandle] = useState<FileHandleLike | null>(null);
+  const [queueTrigger, setQueueTrigger] = useState(0);
+  const [activePlayback, setActivePlayback] = useState<ActivePlaybackTarget | null>(null);
+  const [pendingHourExports, setPendingHourExports] = useState<string[]>([]);
+  const [pinEnabled, setPinEnabled] = useState<boolean>(() => hasPinConfigured());
+  const [autoLockEnabled, setAutoLockEnabled] = useState<boolean>(() => getAutoLockOnHide());
+  const [isLocked, setIsLocked] = useState<boolean>(() => hasPinConfigured());
+  const [pinModalMode, setPinModalMode] = useState<'setup' | 'change' | null>(null);
+
+  const isOnline = useOnlineStatus();
+
+  const speakersRef = useRef<SpeakerProfile[]>([]);
+  const segmentsRef = useRef<TranscriptSegment[]>([]);
+  const processingRef = useRef(false);
+  const settingsRef = useRef(settings);
+  const autoSaveHandleRef = useRef<FileHandleLike | null>(null);
+
+  useEffect(() => {
+    speakersRef.current = speakers;
+  }, [speakers]);
+
+  useEffect(() => {
+    segmentsRef.current = segments;
+  }, [segments]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+    saveSettings(settings);
+    if (settings.darkMode) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    autoSaveHandleRef.current = autoSaveHandle;
+  }, [autoSaveHandle]);
+
+  // Auto-lock when app goes to background and user returns
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden' && pinEnabled && autoLockEnabled) {
+        setIsLocked(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [pinEnabled, autoLockEnabled]);
+
+  // Initial load from IndexedDB
+  useEffect(() => {
+    let cancelled = false;
+    loadAllData()
+      .then((data) => {
+        if (cancelled) return;
+        setSegments(data.segments);
+        setSpeakers(data.speakers);
+        setSummaries(data.summaries);
+        setAudioClipMeta(data.audioClipMeta);
+        const restoredQueue = data.queue.map((item) =>
+          item.status === 'processing' ? { ...item, status: 'queued' as const } : item
+        );
+        setQueue(restoredQueue);
+        setHydrated(true);
+      })
+      .catch(() => {
+        setHydrated(true);
+        setErrorMessage('Kon lokaal opgeslagen gesprekken niet openen.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const showNotice = useCallback((text: string) => {
+    setLastNotice(text);
+    window.setTimeout(() => {
+      setLastNotice((curr) => (curr === text ? null : curr));
+    }, 3800);
+  }, []);
+
+  const persistAudioClipIfEnabled = useCallback(async (chunk: PendingChunk) => {
+    if (!settingsRef.current.keepAudioClips) return;
+    const hourKey = chunk.hourKey || getLocalHourKey(chunk.startTimeIso);
+    const clip = {
+      id: chunk.id,
+      dateKey: chunk.dateKey,
+      hourKey,
+      startTimeIso: chunk.startTimeIso,
+      durationSec: chunk.durationSec,
+      mimeType: chunk.mimeType,
+      sizeBytes: chunk.blob.size,
+      blob: chunk.blob,
+      source: chunk.source,
+    };
+    try {
+      await saveAudioClip(clip);
+      setAudioClipMeta((prev) => [
+        ...prev.filter((c) => c.id !== clip.id),
+        {
+          id: clip.id,
+          dateKey: clip.dateKey,
+          hourKey: clip.hourKey,
+          startTimeIso: clip.startTimeIso,
+          durationSec: clip.durationSec,
+          mimeType: clip.mimeType,
+          sizeBytes: clip.sizeBytes,
+          source: clip.source,
+        },
+      ]);
+    } catch {
+      // Ignore IndexedDB quota errors without interrupting transcription
+    }
+  }, []);
+
+  const enqueueChunk = useCallback(
+    async (chunk: PendingChunk) => {
+      await savePendingChunk(chunk);
+      await persistAudioClipIfEnabled(chunk);
+      setQueue((prev) => [...prev, chunk]);
+      setQueueTrigger((n) => n + 1);
+    },
+    [persistAudioClipIfEnabled]
+  );
+
+  const handleChunkReady = useCallback(
+    (payload: ReadyChunkPayload) => {
+      if (payload.skippedAsSilence) {
+        showNotice('Stil blok overgeslagen');
+        return;
+      }
+      const chunk: PendingChunk = {
+        id: makeId('chunk'),
+        dateKey: getLocalDateKey(payload.startTimeIso),
+        hourKey: payload.hourKey,
+        startTimeIso: payload.startTimeIso,
+        durationSec: payload.durationSec,
+        mimeType: payload.mimeType,
+        blob: payload.blob,
+        status: 'queued',
+        attempts: 0,
+        source: 'live',
+      };
+      void enqueueChunk(chunk);
+    },
+    [enqueueChunk, showNotice]
+  );
+
+  const handleHourBoundary = useCallback(
+    (previousHourKey: string) => {
+      showNotice(`Uurblok ${formatHourRange(previousHourKey)} afgerond`);
+      if (settingsRef.current.autoExportPerHour) {
+        setPendingHourExports((prev) =>
+          prev.includes(previousHourKey) ? prev : [...prev, previousHourKey]
+        );
+      }
+    },
+    [showNotice]
+  );
+
+  const recorder = useContinuousRecorder({
+    settings,
+    onChunkReady: handleChunkReady,
+    onHourBoundary: handleHourBoundary,
+    onError: (msg) => setErrorMessage(msg),
+  });
+
+  // Trigger automatic hourly .txt export once all chunks of that completed hour are transcribed
+  useEffect(() => {
+    if (pendingHourExports.length === 0) return;
+    const readyHours = pendingHourExports.filter(
+      (hk) => !queue.some((item) => (item.hourKey || getLocalHourKey(item.startTimeIso)) === hk && item.status !== 'error')
+    );
+    if (readyHours.length === 0) return;
+
+    for (const hk of readyHours) {
+      const hourSegs = segmentsRef.current.filter((s) => getSegmentHourKey(s) === hk);
+      if (hourSegs.length > 0) {
+        const dateKey = hk.split('T')[0];
+        const { content, mimeType, filename } = buildExportContent(
+          'txt',
+          dateKey,
+          hourSegs,
+          speakersRef.current,
+          undefined,
+          hk
+        );
+        downloadExportFile(content, mimeType, filename);
+        showNotice(`Auto-export: ${filename}`);
+      }
+    }
+    setPendingHourExports((prev) => prev.filter((hk) => !readyHours.includes(hk)));
+  }, [pendingHourExports, queue, showNotice]);
+
+  // Sequential queue processor so speaker profiles stay consistent across chunks
+  useEffect(() => {
+    if (!hydrated || !isOnline || processingRef.current) return;
+
+    const nextChunk = queue.find((item) => item.status === 'queued');
+    if (!nextChunk) return;
+
+    processingRef.current = true;
+    const processingItem: PendingChunk = {
+      ...nextChunk,
+      status: 'processing',
+      attempts: nextChunk.attempts + 1,
+    };
+
+    setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? processingItem : item)));
+    void savePendingChunk(processingItem);
+
+    (async () => {
+      try {
+        const result = await transcribeAudioChunk({
+          blob: nextChunk.blob,
+          mimeType: nextChunk.mimeType,
+          durationSec: nextChunk.durationSec,
+          knownSpeakers: speakersRef.current,
+          languageHint: settingsRef.current.languageHint,
+          diarize: settingsRef.current.diarize,
+        });
+
+        await removePendingChunk(nextChunk.id);
+        setQueue((prev) => prev.filter((item) => item.id !== nextChunk.id));
+
+        if (!result.isSpeechDetected || result.segments.length === 0) {
+          showNotice('Geen spraak gehoord in laatste blok');
+          return;
+        }
+
+        const currentSpeakers = [...speakersRef.current];
+        const newSpeakersToSave: SpeakerProfile[] = [];
+        const baseStartMs = new Date(nextChunk.startTimeIso).getTime();
+
+        const resolvedSegments: TranscriptSegment[] = result.segments.map((seg, idx) => {
+          const rawId = seg.speakerId.trim() || 'speaker-1';
+          const rawLabel = seg.speakerLabel.trim() || rawId;
+
+          let speaker =
+            currentSpeakers.find((s) => s.id === rawId) ||
+            currentSpeakers.find((s) => s.name.toLowerCase() === rawLabel.toLowerCase());
+
+          if (!speaker) {
+            const color = SPEAKER_PALETTE[currentSpeakers.length % SPEAKER_PALETTE.length];
+            speaker = {
+              id: rawId,
+              name: rawLabel,
+              color,
+              voiceProfile: seg.voiceProfile || '',
+              createdAt: nextChunk.startTimeIso,
+            };
+            currentSpeakers.push(speaker);
+            newSpeakersToSave.push(speaker);
+          } else if (!speaker.voiceProfile && seg.voiceProfile) {
+            speaker = { ...speaker, voiceProfile: seg.voiceProfile };
+            const sIdx = currentSpeakers.findIndex((s) => s.id === speaker!.id);
+            if (sIdx >= 0) currentSpeakers[sIdx] = speaker;
+            newSpeakersToSave.push(speaker);
+          }
+
+          const offsetStartSec = Math.max(0, Number(seg.startOffsetSec) || 0);
+          const offsetEndSec = Math.max(offsetStartSec + 1, Number(seg.endOffsetSec) || offsetStartSec + 2);
+          const startIso = new Date(baseStartMs + offsetStartSec * 1000).toISOString();
+          const endIso = new Date(baseStartMs + offsetEndSec * 1000).toISOString();
+          const segHourKey = nextChunk.hourKey || getLocalHourKey(startIso);
+
+          return {
+            id: makeId(`seg-${idx}`),
+            dateKey: getLocalDateKey(startIso),
+            hourKey: segHourKey,
+            chunkId: nextChunk.id,
+            speakerId: speaker.id,
+            startTimeIso: startIso,
+            endTimeIso: endIso,
+            offsetStartSec,
+            offsetEndSec,
+            durationSec: Math.max(1, offsetEndSec - offsetStartSec),
+            text: seg.text,
+            topic: idx === 0 && result.topic ? result.topic : undefined,
+            source: nextChunk.source,
+            language: result.language,
+          };
+        });
+
+        if (newSpeakersToSave.length > 0) {
+          speakersRef.current = currentSpeakers;
+          setSpeakers(currentSpeakers);
+          await saveSpeakers(newSpeakersToSave);
+        }
+
+        await saveSegments(resolvedSegments);
+        setSegments((prev) =>
+          [...prev, ...resolvedSegments].sort((a, b) => a.startTimeIso.localeCompare(b.startTimeIso))
+        );
+        setSelectedDate(resolvedSegments[0]?.dateKey || nextChunk.dateKey);
+
+        const handle = autoSaveHandleRef.current;
+        if (handle) {
+          try {
+            const textBlock = resolvedSegments
+              .map((s) => formatSingleLineForAutoSave(s, currentSpeakers))
+              .join('');
+            await appendToLocalFile(handle, textBlock);
+          } catch {
+            setErrorMessage('Kon niet automatisch bijschrijven naar het gekoppelde bestand.');
+          }
+        }
+
+        showNotice(`${resolvedSegments.length} ${resolvedSegments.length === 1 ? 'regel' : 'regels'} toegevoegd`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Onbekende fout bij transcriberen.';
+        const errored: PendingChunk = {
+          ...processingItem,
+          status: 'error',
+          errorMessage: msg,
+        };
+        await savePendingChunk(errored);
+        setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? errored : item)));
+        setErrorMessage(msg);
+      } finally {
+        processingRef.current = false;
+        setQueueTrigger((n) => n + 1);
+      }
+    })();
+  }, [hydrated, isOnline, queue, queueTrigger, showNotice]);
+
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      if (file.size > 30 * 1024 * 1024) {
+        setErrorMessage('Bestand is groter dan 30 MB. Knip de opname in kleinere stukken voor snelle verwerking.');
+        return;
+      }
+      setErrorMessage(null);
+      const durationSec = await readAudioDuration(file);
+      const nowIso = new Date().toISOString();
+      const chunk: PendingChunk = {
+        id: makeId('upload'),
+        dateKey: getLocalDateKey(nowIso),
+        hourKey: getLocalHourKey(nowIso),
+        startTimeIso: nowIso,
+        durationSec,
+        mimeType: file.type || 'audio/mp3',
+        blob: file,
+        status: 'queued',
+        attempts: 0,
+        source: 'upload',
+      };
+      showNotice(`"${file.name}" in wachtrij gezet`);
+      await enqueueChunk(chunk);
+    },
+    [enqueueChunk, showNotice]
+  );
+
+  const handleUpdateSettings = useCallback((patch: Partial<RecorderSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handlePickAutoSaveFile = useCallback(async () => {
+    const todayKey = getLocalDateKey();
+    const handle = await pickAutoSaveFile(`daglog-${todayKey}.txt`);
+    if (handle) {
+      setAutoSaveHandle(handle);
+      showNotice(`Gekoppeld aan ${handle.name}`);
+    }
+  }, [showNotice]);
+
+  const handleUpdateSegmentText = useCallback(async (id: string, text: string) => {
+    let updated: TranscriptSegment | undefined;
+    setSegments((prev) =>
+      prev.map((seg) => {
+        if (seg.id !== id) return seg;
+        updated = { ...seg, text };
+        return updated;
+      })
+    );
+    if (updated) await saveSegment(updated);
+  }, []);
+
+  const handleChangeSegmentSpeaker = useCallback(async (segmentId: string, speakerId: string) => {
+    let updated: TranscriptSegment | undefined;
+    setSegments((prev) =>
+      prev.map((seg) => {
+        if (seg.id !== segmentId) return seg;
+        updated = { ...seg, speakerId };
+        return updated;
+      })
+    );
+    if (updated) await saveSegment(updated);
+  }, []);
+
+  const handleDeleteSegment = useCallback(async (id: string) => {
+    setSegments((prev) => prev.filter((seg) => seg.id !== id));
+    setActivePlayback((curr) => (curr?.segmentId === id ? null : curr));
+    await removeSegment(id);
+  }, []);
+
+  const handleUpdateSpeaker = useCallback(async (speaker: SpeakerProfile) => {
+    setSpeakers((prev) => prev.map((s) => (s.id === speaker.id ? speaker : s)));
+    await saveSpeaker(speaker);
+  }, []);
+
+  const handleRenameSpeaker = useCallback(async (speakerId: string, newName: string) => {
+    let updated: SpeakerProfile | undefined;
+    setSpeakers((prev) =>
+      prev.map((s) => {
+        if (s.id !== speakerId) return s;
+        updated = { ...s, name: newName };
+        return updated;
+      })
+    );
+    if (updated) await saveSpeaker(updated);
+  }, []);
+
+  const handleMergeSpeakers = useCallback(
+    async (sourceId: string, targetId: string) => {
+      if (sourceId === targetId) return;
+      const affected: TranscriptSegment[] = [];
+      setSegments((prev) =>
+        prev.map((seg) => {
+          if (seg.speakerId !== sourceId) return seg;
+          const next = { ...seg, speakerId: targetId };
+          affected.push(next);
+          return next;
+        })
+      );
+      setSpeakers((prev) => prev.filter((s) => s.id !== sourceId));
+      await saveSegments(affected);
+      await removeSpeaker(sourceId);
+      showNotice('Sprekers samengevoegd');
+    },
+    [showNotice]
+  );
+
+  const handleGenerateSummary = useCallback(async () => {
+    const daySegs = segments
+      .filter((s) => s.dateKey === selectedDate)
+      .sort((a, b) => a.startTimeIso.localeCompare(b.startTimeIso));
+    if (daySegs.length === 0) return;
+
+    setIsSummarizing(true);
+    setErrorMessage(null);
+    try {
+      const spMap = new Map(speakers.map((s) => [s.id, s.name]));
+      const res = await requestDaySummary({
+        dateLabel: formatDutchDate(selectedDate),
+        transcriptLines: daySegs.map((s) => ({
+          time: formatShortTime(s.startTimeIso),
+          speaker: spMap.get(s.speakerId) || s.speakerId,
+          text: s.text,
+        })),
+      });
+      const summaryObj: DaySummary = {
+        dateKey: selectedDate,
+        ...res,
+        generatedAt: new Date().toISOString(),
+      };
+      await saveSummary(summaryObj);
+      setSummaries((prev) => [...prev.filter((s) => s.dateKey !== selectedDate), summaryObj]);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Kon dagoverzicht niet maken.');
+    } finally {
+      setIsSummarizing(false);
+    }
+  }, [segments, selectedDate, speakers]);
+
+  const handleRetryQueue = useCallback(async () => {
+    const resetItems = queue.map((item) =>
+      item.status === 'error' ? { ...item, status: 'queued' as const, errorMessage: undefined } : item
+    );
+    setQueue(resetItems);
+    for (const item of resetItems) {
+      await savePendingChunk(item);
+    }
+    setErrorMessage(null);
+    setQueueTrigger((n) => n + 1);
+  }, [queue]);
+
+  const handleRemoveQueueItem = useCallback(async (id: string) => {
+    setQueue((prev) => prev.filter((item) => item.id !== id));
+    await removePendingChunk(id);
+  }, []);
+
+  const handleClearAudioOnly = useCallback(async () => {
+    setActivePlayback(null);
+    await clearAudioClips();
+    setAudioClipMeta([]);
+    showNotice('Audiofragmenten gewist, tekst behouden');
+  }, [showNotice]);
+
+  const handleClearAll = useCallback(async () => {
+    setActivePlayback(null);
+    await clearAllData();
+    setSegments([]);
+    setSpeakers([]);
+    setSummaries([]);
+    setAudioClipMeta([]);
+    setQueue([]);
+    setSelectedDate(getLocalDateKey());
+    showNotice('Lokaal archief gewist');
+  }, [showNotice]);
+
+  const handleQuickExportTxt = useCallback(() => {
+    const daySegs = segments.filter((s) => s.dateKey === selectedDate);
+    if (daySegs.length === 0) return;
+    const summary = summaries.find((s) => s.dateKey === selectedDate);
+    const { content, mimeType, filename } = buildExportContent(
+      'txt',
+      selectedDate,
+      daySegs,
+      speakers,
+      summary
+    );
+    downloadExportFile(content, mimeType, filename);
+  }, [segments, selectedDate, speakers, summaries]);
+
+  const handleExportHourTxt = useCallback(
+    (dateKey: string, hourKey: string) => {
+      const hourSegs = segments.filter(
+        (s) => s.dateKey === dateKey && getSegmentHourKey(s) === hourKey
+      );
+      if (hourSegs.length === 0) return;
+      const { content, mimeType, filename } = buildExportContent(
+        'txt',
+        dateKey,
+        hourSegs,
+        speakers,
+        undefined,
+        hourKey
+      );
+      downloadExportFile(content, mimeType, filename);
+    },
+    [segments, speakers]
+  );
+
+  const todayKey = getLocalDateKey();
+  const dateKeys = useMemo(() => {
+    const set = new Set<string>([todayKey]);
+    for (const seg of segments) set.add(seg.dateKey);
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [segments, todayKey]);
+
+  const todaySegments = useMemo(
+    () => segments.filter((s) => s.dateKey === todayKey),
+    [segments, todayKey]
+  );
+
+  const todaySeconds = useMemo(
+    () => todaySegments.reduce((acc, s) => acc + s.durationSec, 0),
+    [todaySegments]
+  );
+
+  const todaySpeakerCount = useMemo(
+    () => new Set(todaySegments.map((s) => s.speakerId)).size,
+    [todaySegments]
+  );
+
+  const availableClipIds = useMemo(
+    () => new Set(audioClipMeta.map((c) => c.id)),
+    [audioClipMeta]
+  );
+
+  const activePlaybackSegment = useMemo(
+    () => (activePlayback ? segments.find((s) => s.id === activePlayback.segmentId) : undefined),
+    [activePlayback, segments]
+  );
+
+  const activePlaybackSpeaker = useMemo(
+    () =>
+      activePlaybackSegment
+        ? speakers.find((sp) => sp.id === activePlaybackSegment.speakerId)?.name ||
+          activePlaybackSegment.speakerId
+        : undefined,
+    [activePlaybackSegment, speakers]
+  );
+
+  const processingCount = queue.filter((q) => q.status === 'processing').length;
+  const errorCount = queue.filter((q) => q.status === 'error').length;
+  const selectedSummary = summaries.find((s) => s.dateKey === selectedDate);
+
+  const navItems: Array<{ id: AppTab; label: string; icon: typeof Mic }> = [
+    { id: 'record', label: 'Opnemen', icon: Mic },
+    { id: 'timeline', label: 'Tijdlijn', icon: AlignLeft },
+    { id: 'speakers', label: 'Sprekers', icon: Users },
+    { id: 'files', label: 'Bestanden', icon: FolderDown },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#F7F7F5] dark:bg-[#060608] text-zinc-900 dark:text-zinc-100 flex flex-col">
+      {/* Top Bar — 3-Zone Contract */}
+      <header className="sticky top-0 z-30 h-[52px] lg:h-[64px] bg-[#F7F7F5]/90 dark:bg-[#060608]/92 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800/70 pt-safe">
+        <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-6 lg:gap-8">
+          <button
+            type="button"
+            onClick={() => setActiveTab('record')}
+            className="text-lg font-bold tracking-tight text-zinc-900 dark:text-zinc-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Daglog
+          </button>
+
+          <nav className="hidden lg:flex items-center gap-7 text-sm font-medium">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`whitespace-nowrap shrink-0 py-1 transition-colors cursor-pointer ${
+                  activeTab === item.id
+                    ? 'text-zinc-900 dark:text-zinc-50 border-b-2 border-orange-600'
+                    : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 border-b-2 border-transparent'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={() => {
+                if (pinEnabled) {
+                  setIsLocked(true);
+                } else {
+                  setPinModalMode('setup');
+                }
+              }}
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+              aria-label={pinEnabled ? 'Vergrendel app' : 'Stel toegangscode in'}
+              title={pinEnabled ? 'Vergrendel app' : 'Stel 5-cijferige code in'}
+            >
+              <Lock className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleUpdateSettings({ darkMode: !settings.darkMode })}
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+              aria-label={settings.darkMode ? 'Schakel naar licht thema' : 'Schakel naar donker thema'}
+            >
+              {settings.darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Non-intrusive Offline Banner */}
+      {!isOnline && (
+        <div className="bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-900/60 px-4 py-2 text-center text-xs font-medium text-amber-900 dark:text-amber-200 flex items-center justify-center gap-2">
+          <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          <span>Offline — opnames worden veilig lokaal bewaard en later uitgeschreven.</span>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main
+        className={`flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-5 lg:pt-8 ${
+          activePlayback ? 'pb-44 lg:pb-28' : 'pb-24 lg:pb-12'
+        }`}
+      >
+        {activeTab === 'record' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
+            <div className="lg:col-span-5 lg:sticky lg:top-24">
+              <RecordView
+                status={recorder.status}
+                sessionSeconds={recorder.sessionSeconds}
+                chunkSeconds={recorder.chunkSeconds}
+                secondsToNextHour={recorder.secondsToNextHour}
+                bars={recorder.bars}
+                wakeLockActive={recorder.wakeLockActive}
+                skippedSilentChunks={recorder.skippedSilentChunks}
+                todaySeconds={todaySeconds}
+                todayLineCount={todaySegments.length}
+                todaySpeakerCount={todaySpeakerCount}
+                queueCount={queue.length}
+                processingCount={processingCount}
+                errorCount={errorCount}
+                isOnline={isOnline}
+                settings={settings}
+                autoSaveFileName={autoSaveHandle?.name || null}
+                lastNotice={lastNotice}
+                errorMessage={errorMessage}
+                onStart={recorder.start}
+                onPause={recorder.pause}
+                onResume={recorder.resume}
+                onStop={recorder.stop}
+                onFlushNow={recorder.flushChunkNow}
+                onUploadFile={handleUploadFile}
+                onUpdateSettings={handleUpdateSettings}
+                onPickAutoSaveFile={handlePickAutoSaveFile}
+                onClearAutoSaveFile={() => setAutoSaveHandle(null)}
+                onDismissError={() => setErrorMessage(null)}
+              />
+            </div>
+
+            <div className="hidden lg:block lg:col-span-7">
+              <TimelineView
+                dateKeys={dateKeys}
+                selectedDate={selectedDate}
+                onSelectDate={setSelectedDate}
+                segments={segments}
+                speakers={speakers}
+                availableClipIds={availableClipIds}
+                activePlayback={activePlayback}
+                onPlayFragment={setActivePlayback}
+                onStopFragment={() => setActivePlayback(null)}
+                summary={selectedSummary}
+                isSummarizing={isSummarizing}
+                onGenerateSummary={handleGenerateSummary}
+                onUpdateSegmentText={handleUpdateSegmentText}
+                onDeleteSegment={handleDeleteSegment}
+                onRenameSpeaker={handleRenameSpeaker}
+                onChangeSegmentSpeaker={handleChangeSegmentSpeaker}
+                onQuickExportTxt={handleQuickExportTxt}
+                onExportHourTxt={handleExportHourTxt}
+                compactTitle
+              />
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'timeline' && (
+          <div className="max-w-4xl mx-auto">
+            <TimelineView
+              dateKeys={dateKeys}
+              selectedDate={selectedDate}
+              onSelectDate={setSelectedDate}
+              segments={segments}
+              speakers={speakers}
+              availableClipIds={availableClipIds}
+              activePlayback={activePlayback}
+              onPlayFragment={setActivePlayback}
+              onStopFragment={() => setActivePlayback(null)}
+              summary={selectedSummary}
+              isSummarizing={isSummarizing}
+              onGenerateSummary={handleGenerateSummary}
+              onUpdateSegmentText={handleUpdateSegmentText}
+              onDeleteSegment={handleDeleteSegment}
+              onRenameSpeaker={handleRenameSpeaker}
+              onChangeSegmentSpeaker={handleChangeSegmentSpeaker}
+              onQuickExportTxt={handleQuickExportTxt}
+              onExportHourTxt={handleExportHourTxt}
+            />
+          </div>
+        )}
+
+        {activeTab === 'speakers' && (
+          <div className="max-w-5xl mx-auto">
+            <SpeakersView
+              speakers={speakers}
+              segments={segments}
+              onUpdateSpeaker={handleUpdateSpeaker}
+              onMergeSpeakers={handleMergeSpeakers}
+            />
+          </div>
+        )}
+
+        {activeTab === 'files' && (
+          <div className="max-w-4xl mx-auto">
+            <FilesView
+              dateKeys={dateKeys}
+              segments={segments}
+              speakers={speakers}
+              summaries={summaries}
+              audioClipMeta={audioClipMeta}
+              queue={queue}
+              autoSaveFileName={autoSaveHandle?.name || null}
+              pinEnabled={pinEnabled}
+              autoLockEnabled={autoLockEnabled}
+              onSetupPin={() => setPinModalMode('setup')}
+              onChangePin={() => setPinModalMode('change')}
+              onRemovePin={() => {
+                clearPin();
+                setPinEnabled(false);
+                setIsLocked(false);
+                showNotice('Toegangscode verwijderd');
+              }}
+              onToggleAutoLock={(enabled) => {
+                setAutoLockEnabled(enabled);
+                setAutoLockOnHide(enabled);
+              }}
+              onLockNow={() => setIsLocked(true)}
+              onPickAutoSaveFile={handlePickAutoSaveFile}
+              onClearAutoSaveFile={() => setAutoSaveHandle(null)}
+              onRetryQueue={handleRetryQueue}
+              onRemoveQueueItem={handleRemoveQueueItem}
+              onClearAudioOnly={handleClearAudioOnly}
+              onClearAll={handleClearAll}
+            />
+          </div>
+        )}
+      </main>
+
+      {/* Active Audio Fragment Playback Bar */}
+      {activePlayback && (
+        <div className="fixed bottom-[76px] lg:bottom-6 left-4 right-4 z-40 max-w-2xl mx-auto">
+          <AudioPlayerBar
+            target={activePlayback}
+            speakerLabel={activePlaybackSpeaker}
+            excerpt={activePlaybackSegment?.text}
+            onClose={() => setActivePlayback(null)}
+          />
+        </div>
+      )}
+
+      {/* 5-Digit PIN Lock Overlay (never interrupts ongoing recording) */}
+      {isLocked && pinEnabled && (
+        <PinLockScreen
+          mode="unlock"
+          isRecordingActive={recorder.status === 'recording'}
+          onSuccess={() => setIsLocked(false)}
+        />
+      )}
+
+      {pinModalMode && (
+        <PinLockScreen
+          mode={pinModalMode}
+          onSuccess={() => {
+            setPinEnabled(true);
+            setAutoLockEnabled(getAutoLockOnHide());
+            setPinModalMode(null);
+            showNotice(
+              pinModalMode === 'change' ? 'Toegangscode bijgewerkt' : 'Toegangscode ingesteld'
+            );
+          }}
+          onCancel={() => setPinModalMode(null)}
+        />
+      )}
+
+      {/* Mobile Fixed Bottom Tab Bar */}
+      <nav
+        aria-label="Hoofdnavigatie"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/92 dark:bg-zinc-900/92 backdrop-blur-md border-t border-zinc-200/80 dark:border-zinc-800 pb-safe"
+      >
+        <div className="grid grid-cols-4 items-center h-16">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+                  active
+                    ? 'text-orange-600 dark:text-orange-500'
+                    : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                <Icon className="w-5 h-5" strokeWidth={active ? 2.25 : 1.75} />
+                <span className="text-[11px] font-medium tracking-tight">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+    </div>
+  );
+}

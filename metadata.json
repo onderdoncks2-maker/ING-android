@@ -1,0 +1,6 @@
+{
+  "name": "Daglog",
+  "description": "Neem de hele dag gesprekken op, herken verschillende sprekers en exporteer transcripties direct als bestand.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
