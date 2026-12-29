@@ -25,6 +25,8 @@ const KEYPAD_ROWS: Array<Array<{ digit: string; letters: string }>> = [
 interface PinLockScreenProps {
   mode: 'unlock' | 'setup' | 'change';
   isRecordingActive?: boolean;
+  titleOverride?: string;
+  subtitleOverride?: string;
   onSuccess: () => void;
   onCancel?: () => void;
 }
@@ -32,6 +34,8 @@ interface PinLockScreenProps {
 export const PinLockScreen: React.FC<PinLockScreenProps> = ({
   mode,
   isRecordingActive = false,
+  titleOverride,
+  subtitleOverride,
   onSuccess,
   onCancel,
 }) => {
@@ -138,22 +142,24 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
   }, [onCancel, pressBackspace, pressDigit]);
 
   const title =
-    step === 'unlock'
+    titleOverride ||
+    (step === 'unlock'
       ? 'Voer je toegangscode in'
       : step === 'verifyOld'
       ? 'Huidige code invoeren'
       : step === 'enterNew'
       ? 'Kies een 5-cijferige code'
-      : 'Bevestig je nieuwe code';
+      : 'Bevestig je nieuwe code');
 
   const subtitle =
-    step === 'unlock'
+    subtitleOverride ||
+    (step === 'unlock'
       ? isRecordingActive
         ? 'Opname loopt op de achtergrond gewoon door.'
         : 'Daglog is vergrendeld.'
       : step === 'confirmNew'
       ? 'Voer dezelfde 5 cijfers nog een keer in.'
-      : 'Deze code wordt versleuteld lokaal bewaard.';
+      : 'Deze code wordt versleuteld lokaal bewaard.');
 
   return (
     <div className="fixed inset-0 z-50 bg-[#060608] text-zinc-100 flex flex-col items-center justify-between px-6 py-10 pt-safe pb-safe select-none">
