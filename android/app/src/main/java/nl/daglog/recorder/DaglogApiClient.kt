@@ -7,6 +7,11 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
+class RateLimitException(
+    message: String,
+    val retryAfterSec: Int = 30
+) : RuntimeException(message)
+
 object DaglogApiClient {
 
     fun transcribeClip(
@@ -65,8 +70,12 @@ object DaglogApiClient {
             val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
 
             if (code !in 200..299) {
-                val errMsg = runCatching { JSONObject(raw).optString("error") }
-                    .getOrNull()?.ifBlank { null } ?: "Serverfout ($code)"
+                val parsed = runCatching { JSONObject(raw) }.getOrNull()
+                val errMsg = parsed?.optString("error")?.ifBlank { null } ?: "Serverfout ($code)"
+                if (code == 429) {
+                    val retrySec = parsed?.optInt("retryAfterSec", 30)?.coerceAtLeast(30) ?: 30
+                    throw RateLimitException(errMsg, retrySec)
+                }
                 throw RuntimeException(errMsg)
             }
 

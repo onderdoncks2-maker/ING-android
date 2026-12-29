@@ -203,6 +203,98 @@ app.post('/api/identify-speaker', async (req, res) => {
   }
 });
 
+function parseTranscribeOutput(
+  rawText: string,
+  durationSec: number,
+  knownSpeakers: KnownSpeakerInput[],
+  diarize: boolean
+): DiarizedSegmentOutput[] {
+  const cleaned = rawText.trim();
+  if (!cleaned) return [];
+  if (/^(geen spraak|stilte|\[stilte\]|\[geen spraak\]|geen duidelijke spraak)$/i.test(cleaned)) {
+    return [];
+  }
+
+  const totalDur = Math.max(1, Math.round(durationSec || 1));
+
+  if (!diarize) {
+    return [
+      {
+        speakerId: knownSpeakers[0]?.id || 'speaker-1',
+        speakerLabel: knownSpeakers[0]?.name || 'Spreker 1',
+        voiceProfile: knownSpeakers[0]?.voiceProfile || '',
+        startOffsetSec: 0,
+        endOffsetSec: totalDur,
+        text: cleaned,
+      },
+    ];
+  }
+
+  const lines = cleaned
+    .split(/\r?\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const labelPattern = /^([A-Za-zÀ-ÿ0-9 _.-]{2,32}):\s+(.+)$/;
+  const parsedTurns: Array<{ label: string; text: string }> = [];
+
+  for (const line of lines) {
+    const match = line.match(labelPattern);
+    if (match) {
+      parsedTurns.push({ label: match[1].trim(), text: match[2].trim() });
+    } else if (parsedTurns.length > 0) {
+      parsedTurns[parsedTurns.length - 1].text += ` ${line}`;
+    } else {
+      parsedTurns.push({ label: knownSpeakers[0]?.name || 'Spreker 1', text: line });
+    }
+  }
+
+  if (parsedTurns.length === 0) return [];
+
+  const assignedMap = new Map<string, { id: string; name: string; voiceProfile: string }>();
+  let nextIdx = knownSpeakers.length + 1;
+  const totalChars = Math.max(
+    1,
+    parsedTurns.reduce((sum, t) => sum + t.text.length, 0)
+  );
+  let cursorSec = 0;
+
+  return parsedTurns.map((turn, idx) => {
+    const key = turn.label.toLowerCase();
+    let sp = assignedMap.get(key);
+    if (!sp) {
+      const matched = knownSpeakers.find(
+        (k) => k.name.toLowerCase() === key || k.id.toLowerCase() === key
+      );
+      if (matched) {
+        sp = { id: matched.id, name: matched.name, voiceProfile: matched.voiceProfile || '' };
+      } else {
+        const numMatch = turn.label.match(/^spreker\s*(\d+)$/i);
+        const generatedId = numMatch ? `speaker-${numMatch[1]}` : `speaker-${nextIdx++}`;
+        sp = { id: generatedId, name: turn.label, voiceProfile: '' };
+      }
+      assignedMap.set(key, sp);
+    }
+
+    const sliceDur =
+      idx === parsedTurns.length - 1
+        ? Math.max(1, totalDur - cursorSec)
+        : Math.max(1, Math.round((turn.text.length / totalChars) * totalDur));
+    const startOffsetSec = cursorSec;
+    const endOffsetSec = Math.min(totalDur, startOffsetSec + sliceDur);
+    cursorSec = endOffsetSec;
+
+    return {
+      speakerId: sp.id,
+      speakerLabel: sp.name,
+      voiceProfile: sp.voiceProfile,
+      startOffsetSec,
+      endOffsetSec: Math.max(startOffsetSec + 1, endOffsetSec),
+      text: turn.text,
+    };
+  });
+}
+
 app.post('/api/transcribe', async (req, res) => {
   try {
     const {
@@ -245,86 +337,35 @@ app.post('/api/transcribe', async (req, res) => {
       return;
     }
 
-    // Fast verbatim transcription via gemini-3.5-transcribe (v1beta)
-    if (!diarize) {
-      const interaction = await audioAi.interactions.create({
-        model: 'gemini-3.5-transcribe',
-        input: [
-          {
-            type: 'audio',
-            data: cleanBase64,
-            mime_type: safeMime,
-          },
-          {
-            type: 'text',
-            text:
-              languageHint === 'auto'
-                ? 'Transcribeer deze audio zo nauwkeurig mogelijk in de gesproken taal. Geef alleen de gesproken tekst terug; als er geen spraak is, geef een lege string terug.'
-                : `Transcribeer deze audio nauwkeurig (${languageHint === 'nl' ? 'Nederlands' : languageHint}). Geef alleen de gesproken tekst terug; als er geen spraak is, geef een lege string terug.`,
-          },
-        ],
-        store: false,
-      });
+    const langLabel =
+      languageHint === 'auto'
+        ? 'de gesproken taal'
+        : languageHint === 'nl'
+        ? 'Nederlands'
+        : languageHint === 'en'
+        ? 'Engels'
+        : languageHint;
 
-      const text = (interaction.output_text ?? '').trim();
-      const hasSpeech = text.length > 0 && !/^(geen spraak|stilte|\[stilte\]|\[geen spraak\])$/i.test(text);
-
-      res.json({
-        isSpeechDetected: hasSpeech,
-        language: languageHint,
-        topic: '',
-        segments: hasSpeech
-          ? [
-              {
-                speakerId: 'speaker-1',
-                speakerLabel: knownSpeakers[0]?.name || 'Spreker 1',
-                voiceProfile: knownSpeakers[0]?.voiceProfile || '',
-                startOffsetSec: 0,
-                endOffsetSec: Math.max(1, Math.round(durationSec)),
-                text,
-              },
-            ]
-          : [],
-        mode: 'verbatim',
-      });
-      return;
-    }
-
-    // Multimodal speaker diarization via gemini-helium
-    const speakerContext =
+    const knownNames =
       Array.isArray(knownSpeakers) && knownSpeakers.length > 0
         ? knownSpeakers
             .slice(0, 12)
-            .map((s) => `- id: "${s.id}", naam: "${s.name}"${s.voiceProfile ? `, stemprofiel: "${s.voiceProfile}"` : ''}`)
-            .join('\n')
-        : 'Nog geen bekende sprekers.';
+            .map((s) => s.name)
+            .join(', ')
+        : '';
 
-    const langDirective =
-      languageHint === 'auto'
-        ? 'Detecteer automatisch de gesproken taal (meestal Nederlands of Engels) en schrijf in die taal uit.'
-        : `De primaire taal is ${languageHint === 'nl' ? 'Nederlands' : languageHint === 'en' ? 'Engels' : languageHint}. Als iemand even een andere taal spreekt, schrijf die exact uit.`;
+    const promptText = diarize
+      ? [
+          `Transcribeer deze audio zo nauwkeurig mogelijk in ${langLabel}.`,
+          knownNames
+            ? `Gebruik indien herkenbaar deze sprekernamen: ${knownNames}. Gebruik anders "Spreker 1:", "Spreker 2:", enz. op een nieuwe regel per sprekerwissel.`
+            : 'Zet elke sprekerwissel op een nieuwe regel met "Spreker 1:", "Spreker 2:", enz.',
+          'Verzin GEEN tekst. Als er alleen stilte, ruis of muziek zonder duidelijke spraak is, geef exact een lege string terug.',
+        ].join(' ')
+      : `Transcribeer deze audio nauwkeurig (${langLabel}). Geef alleen de gesproken tekst terug; als er geen spraak is, geef een lege string terug.`;
 
-    const prompt = [
-      'Luister zeer aandachtig naar deze audio-opname van een of meer gesprekken.',
-      langDirective,
-      `Totale duur van deze audio: ongeveer ${Math.max(1, Math.round(durationSec))} seconden.`,
-      '',
-      'Eerder herkende sprekers van vandaag (hergebruik exact hetzelfde speakerId en speakerLabel als een stem duidelijk overeenkomt):',
-      speakerContext,
-      '',
-      'Regels:',
-      '1. Maak onderscheid tussen verschillende stemmen (toonhoogte, timbre, tempo, accent, positie). Gebruik voor een nieuwe stem een nieuw oplopend speakerId zoals "speaker-2", "speaker-3", enz., en speakerLabel "Spreker 2", "Spreker 3", enz.',
-      '2. Geef per spreker een korte stemomschrijving in voiceProfile (bijv. "Diepe mannenstem, rustig tempo") zodat we deze persoon in latere fragmenten beter kunnen herkennen.',
-      '3. Transcribeer letterlijk maar leesbaar (met hoofdletters en leestekens). Verzin GEEN tekst.',
-      '4. Als er alleen stilte, ruis, verkeer of muziek zonder duidelijke spraak is, zet isSpeechDetected op false en segments op [].',
-      '5. Geef startOffsetSec en endOffsetSec als realistische seconden binnen het fragment.',
-      '6. Geef in topic een korte titel van 2 tot 5 woorden over het onderwerp (of lege string als er geen spraak is).',
-    ].join('\n');
-
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction:
-        'Je bent een uiterst nauwkeurige Nederlandse transcriptie- en sprekerherkenningsexpert. Je retourneert altijd geldige JSON volgens het gevraagde schema. Hallucineer nooit tekst bij stilte of achtergrondgeluid.',
+    const interaction = await audioAi.interactions.create({
+      model: 'gemini-3.5-transcribe',
       input: [
         {
           type: 'audio',
@@ -333,76 +374,29 @@ app.post('/api/transcribe', async (req, res) => {
         },
         {
           type: 'text',
-          text: prompt,
+          text: promptText,
         },
       ],
-      generation_config: {
-        thinking_level: 'low',
-      },
       store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            isSpeechDetected: { type: 'boolean' },
-            language: { type: 'string' },
-            topic: { type: 'string' },
-            segments: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  speakerId: { type: 'string' },
-                  speakerLabel: { type: 'string' },
-                  voiceProfile: { type: 'string' },
-                  startOffsetSec: { type: 'number' },
-                  endOffsetSec: { type: 'number' },
-                  text: { type: 'string' },
-                },
-                required: ['speakerId', 'speakerLabel', 'voiceProfile', 'startOffsetSec', 'endOffsetSec', 'text'],
-              },
-            },
-          },
-          required: ['isSpeechDetected', 'language', 'topic', 'segments'],
-        },
-      },
     });
 
-    const rawJson = interaction.output_text?.trim() || '{}';
-    let parsed: DiarizationResult;
-    try {
-      parsed = JSON.parse(rawJson) as DiarizationResult;
-    } catch {
-      res.status(502).json({ error: 'Kon het transcriptie-antwoord niet uitlezen.' });
-      return;
-    }
-
-    const cleanSegments = Array.isArray(parsed.segments)
-      ? parsed.segments
-          .filter((s) => s && typeof s.text === 'string' && s.text.trim().length > 0)
-          .map((s, idx) => ({
-            speakerId: (s.speakerId || `speaker-${idx + 1}`).trim(),
-            speakerLabel: (s.speakerLabel || `Spreker ${idx + 1}`).trim(),
-            voiceProfile: (s.voiceProfile || '').trim(),
-            startOffsetSec: Math.max(0, Number(s.startOffsetSec) || 0),
-            endOffsetSec: Math.max(Number(s.startOffsetSec) || 0, Number(s.endOffsetSec) || 0),
-            text: s.text.trim(),
-          }))
-      : [];
+    const rawText = (interaction.output_text ?? '').trim();
+    const cleanSegments = parseTranscribeOutput(rawText, durationSec, knownSpeakers, diarize);
 
     res.json({
-      isSpeechDetected: Boolean(parsed.isSpeechDetected) && cleanSegments.length > 0,
-      language: parsed.language || languageHint,
-      topic: (parsed.topic || '').trim(),
+      isSpeechDetected: cleanSegments.length > 0,
+      language: languageHint,
+      topic: '',
       segments: cleanSegments,
-      mode: 'diarized',
+      mode: diarize ? 'diarized' : 'verbatim',
+      model: 'gemini-3.5-transcribe',
     });
   } catch (err) {
     console.error('[transcribe error]', err);
     const { status, message } = extractGeminiError(err);
-    res.status(status).json({ error: message });
+    res.status(status).json(
+      status === 429 ? { error: message, retryAfterSec: 30 } : { error: message }
+    );
   }
 });
 

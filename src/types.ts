@@ -87,7 +87,7 @@ export interface RecorderSettings {
 }
 
 export const DEFAULT_SETTINGS: RecorderSettings = {
-  chunkDurationSec: 300,
+  chunkDurationSec: 900,
   diarize: true,
   skipSilence: true,
   silenceThreshold: 0.015,

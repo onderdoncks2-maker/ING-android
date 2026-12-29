@@ -11,7 +11,8 @@ import { DEFAULT_SETTINGS } from '../types';
 
 const DB_NAME = 'daglog_db';
 const DB_VERSION = 2;
-const SETTINGS_KEY = 'daglog_settings_v2';
+const SETTINGS_KEY = 'daglog_settings_v3';
+const PREV_SETTINGS_KEY = 'daglog_settings_v2';
 const LEGACY_SETTINGS_KEY = 'daglog_settings_v1';
 
 const STORES = {
@@ -213,12 +214,21 @@ export async function clearAllData() {
 
 export function loadSettings(): RecorderSettings {
   try {
-    const rawV2 = localStorage.getItem(SETTINGS_KEY);
+    const rawV3 = localStorage.getItem(SETTINGS_KEY);
+    if (rawV3) {
+      const parsed = JSON.parse(rawV3) as Partial<RecorderSettings>;
+      return {
+        ...DEFAULT_SETTINGS,
+        ...parsed,
+      };
+    }
+    const rawV2 = localStorage.getItem(PREV_SETTINGS_KEY);
     if (rawV2) {
       const parsed = JSON.parse(rawV2) as Partial<RecorderSettings>;
       return {
         ...DEFAULT_SETTINGS,
         ...parsed,
+        chunkDurationSec: 900,
       };
     }
     const rawV1 = localStorage.getItem(LEGACY_SETTINGS_KEY);
@@ -227,6 +237,7 @@ export function loadSettings(): RecorderSettings {
       return {
         ...DEFAULT_SETTINGS,
         ...parsed,
+        chunkDurationSec: 900,
         darkMode: true,
       };
     }

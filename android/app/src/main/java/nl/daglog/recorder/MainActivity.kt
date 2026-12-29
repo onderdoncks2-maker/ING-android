@@ -298,6 +298,7 @@ private fun DaglogScreen(archive: LocalArchive) {
                 0 -> RecordTab(
                     snapshot = snapshot,
                     knownSpeakerCount = speakers.size,
+                    chunkSeconds = archive.chunkSeconds,
                     onStart = { requestStart() },
                     onPause = { sendServiceAction(RecordingForegroundService.ACTION_PAUSE) },
                     onResume = { sendServiceAction(RecordingForegroundService.ACTION_RESUME) },
@@ -377,6 +378,7 @@ private fun DaglogScreen(archive: LocalArchive) {
 private fun RecordTab(
     snapshot: ServiceSnapshot,
     knownSpeakerCount: Int,
+    chunkSeconds: Int,
     onStart: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -413,11 +415,31 @@ private fun RecordTab(
                 fontWeight = FontWeight.Medium,
                 color = InkLight
             )
-            if (snapshot.currentHourKey.isNotEmpty()) {
+            if (snapshot.runState == RecorderRunState.IDLE) {
                 Spacer(modifier = Modifier.height(6.dp))
+                val chunkLabel = if (chunkSeconds >= 60) "${chunkSeconds / 60} min" else "${chunkSeconds}s"
+                Text(
+                    text = "Automatische blokken van $chunkLabel · per uur gebundeld",
+                    fontSize = 12.sp,
+                    color = MutedZinc
+                )
+            } else {
+                Spacer(modifier = Modifier.height(6.dp))
+                val remMin = snapshot.nextChunkRemainingSec / 60L
+                val remSec = snapshot.nextChunkRemainingSec % 60L
+                Text(
+                    text = "Volgend blok over %02d:%02d".format(remMin, remSec),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = AccentOrange
+                )
+            }
+            if (snapshot.currentHourKey.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = "Uurblok ${LocalArchive.formatHourRange(snapshot.currentHourKey)}",
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     color = MutedZinc
                 )
             }
@@ -1136,7 +1158,7 @@ private fun FilesAndSettingsTab(
                         Text("Live sprekerscheck (15s)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Transcript wordt standaard elke 20 sec direct geschreven (15 sec met deze optie aan) en blijft netjes per uur gebundeld.",
+                            text = "Transcript wordt standaard elke 15 minuten (900s) uitgeschreven (15 sec met deze optie aan) en blijft netjes per uur gebundeld.",
                             fontSize = 12.sp,
                             color = MutedZinc
                         )

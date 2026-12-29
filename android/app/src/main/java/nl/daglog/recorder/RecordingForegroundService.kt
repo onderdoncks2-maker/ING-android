@@ -41,7 +41,8 @@ data class ServiceSnapshot(
     val peakDb: Int = 0,
     val activeSpeakerName: String = "",
     val activeSpeakerColorHex: Long = 0xFFFF6200,
-    val waveformBars: List<Float> = List(28) { 0.08f }
+    val waveformBars: List<Float> = List(28) { 0.08f },
+    val nextChunkRemainingSec: Long = 900L
 )
 
 class RecordingForegroundService : Service() {
@@ -59,6 +60,7 @@ class RecordingForegroundService : Service() {
     private var activeHourKey: String = ""
     private var activeChunkSeconds: Long = 0L
     private var totalElapsedSeconds: Long = 0L
+    private var lastRequestFinishedMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -238,6 +240,11 @@ class RecordingForegroundService : Service() {
         )
     }
 
+    private fun currentMaxChunkSec(): Long {
+        val fastLive = archive.liveSpeakerMode && archive.loadSpeakers().isNotEmpty()
+        return if (fastLive) 15L else archive.chunkSeconds.toLong()
+    }
+
     private fun startTimerLoop() {
         timerJob?.cancel()
         timerJob = scope.launch {
@@ -251,17 +258,19 @@ class RecordingForegroundService : Service() {
                 val nowHourKey = LocalArchive.hourKeyFor(System.currentTimeMillis())
                 val fastLive = archive.liveSpeakerMode && archive.loadSpeakers().isNotEmpty()
                 val maxChunkSec = if (fastLive) 15L else archive.chunkSeconds.toLong()
+                val remainingSec = (maxChunkSec - activeChunkSeconds).coerceAtLeast(0L)
 
                 if (nowHourKey != activeHourKey) {
                     val finishedRange = LocalArchive.formatHourRange(activeHourKey)
                     rotateChunk("Uurblok $finishedRange afgerond")
                 } else if (activeChunkSeconds >= maxChunkSec) {
-                    rotateChunk(if (fastLive) "Live sprekerscheck uitgevoerd" else "Transcript wordt direct bijgeschreven...")
+                    rotateChunk(if (fastLive) "Live sprekerscheck uitgevoerd" else "Blok van 15 min opgeslagen — wachtrij gestart")
                 } else {
                     _snapshot.value = _snapshot.value.copy(
                         elapsedSeconds = totalElapsedSeconds,
                         currentHourKey = activeHourKey,
-                        queueCount = archive.loadQueue().size
+                        queueCount = archive.loadQueue().size,
+                        nextChunkRemainingSec = remainingSec
                     )
                 }
 
@@ -285,6 +294,21 @@ class RecordingForegroundService : Service() {
                     continue
                 }
 
+                // Verplichte pauze van minimaal 10 seconden tussen elk transcriptieverzoek
+                val elapsedSinceLast = System.currentTimeMillis() - lastRequestFinishedMs
+                val waitMs = QUEUE_GAP_MS - elapsedSinceLast
+                if (lastRequestFinishedMs > 0L && waitMs > 0L) {
+                    var remainingGapSec = ((waitMs + 999L) / 1000L).toInt()
+                    while (remainingGapSec > 0) {
+                        _snapshot.value = _snapshot.value.copy(
+                            queueCount = archive.loadQueue().size,
+                            lastStatus = "Wachtrij-pauze: ${remainingGapSec}s voor volgend blok"
+                        )
+                        delay(1_000L)
+                        remainingGapSec--
+                    }
+                }
+
                 try {
                     val response = DaglogApiClient.transcribeClip(
                         serverUrl = archive.serverUrl,
@@ -293,6 +317,7 @@ class RecordingForegroundService : Service() {
                         knownSpeakers = archive.loadSpeakers(),
                         languageHint = archive.languageHint
                     )
+                    lastRequestFinishedMs = System.currentTimeMillis()
                     val added = archive.appendTranscribedResult(pending, response)
                     archive.removeJob(pending.id)
                     _events.value = System.currentTimeMillis()
@@ -311,7 +336,38 @@ class RecordingForegroundService : Service() {
                         activeSpeakerName = latestSpeaker?.name ?: _snapshot.value.activeSpeakerName,
                         activeSpeakerColorHex = latestSpeaker?.colorHex ?: _snapshot.value.activeSpeakerColorHex
                     )
+                } catch (e: RateLimitException) {
+                    lastRequestFinishedMs = System.currentTimeMillis()
+                    val nextAttempts = pending.attempts + 1
+                    val retrySec = maxOf(RATE_LIMIT_RETRY_SEC, e.retryAfterSec)
+                    val updated = archive.loadQueue().map {
+                        if (it.id == pending.id) {
+                            it.copy(
+                                attempts = nextAttempts,
+                                lastError = "Rate-limit (429) — herprobeert over ${retrySec}s"
+                            )
+                        } else it
+                    }
+                    archive.saveQueue(updated)
+                    if (nextAttempts >= MAX_RATE_LIMIT_ATTEMPTS) {
+                        _snapshot.value = _snapshot.value.copy(
+                            queueCount = updated.size,
+                            lastStatus = "Rate-limit (429) na $nextAttempts pogingen (${updated.size} in wachtrij)"
+                        )
+                        break
+                    }
+                    var remainingRetrySec = retrySec
+                    while (remainingRetrySec > 0) {
+                        _snapshot.value = _snapshot.value.copy(
+                            queueCount = updated.size,
+                            lastStatus = "Limiet bereikt (429) — herprobeert over ${remainingRetrySec}s (${updated.size} in wachtrij)"
+                        )
+                        delay(1_000L)
+                        remainingRetrySec--
+                    }
+                    continue
                 } catch (e: Exception) {
+                    lastRequestFinishedMs = System.currentTimeMillis()
                     // Bewaar in offline wachtrij en probeer later opnieuw
                     val updated = archive.loadQueue().map {
                         if (it.id == pending.id) {
@@ -403,12 +459,14 @@ class RecordingForegroundService : Service() {
     }
 
     private fun updateSnapshot(state: RecorderRunState, status: String) {
+        val remainingSec = (currentMaxChunkSec() - activeChunkSeconds).coerceAtLeast(0L)
         _snapshot.value = _snapshot.value.copy(
             runState = state,
             elapsedSeconds = totalElapsedSeconds,
             currentHourKey = activeHourKey,
             queueCount = archive.loadQueue().size,
-            lastStatus = status
+            lastStatus = status,
+            nextChunkRemainingSec = remainingSec
         )
     }
 
@@ -424,6 +482,9 @@ class RecordingForegroundService : Service() {
         const val CHANNEL_ID = "daglog_recording_channel"
         const val NOTIFICATION_ID = 1001
         const val WAVEFORM_BAR_COUNT = 28
+        private const val QUEUE_GAP_MS = 10_000L
+        private const val RATE_LIMIT_RETRY_SEC = 30
+        private const val MAX_RATE_LIMIT_ATTEMPTS = 10
         const val ACTION_START = "nl.daglog.recorder.START"
         const val ACTION_PAUSE = "nl.daglog.recorder.PAUSE"
         const val ACTION_RESUME = "nl.daglog.recorder.RESUME"

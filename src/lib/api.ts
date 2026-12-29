@@ -29,6 +29,18 @@ export function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+export class TranscribeApiError extends Error {
+  status: number;
+  retryAfterSec?: number;
+
+  constructor(message: string, status: number, retryAfterSec?: number) {
+    super(message);
+    this.name = 'TranscribeApiError';
+    this.status = status;
+    this.retryAfterSec = retryAfterSec;
+  }
+}
+
 export async function transcribeAudioChunk(params: {
   blob: Blob;
   mimeType: string;
@@ -58,13 +70,15 @@ export async function transcribeAudioChunk(params: {
 
   if (!response.ok) {
     let message = `Fout bij transcriberen (${response.status}).`;
+    let retryAfterSec: number | undefined;
     try {
-      const data = (await response.json()) as { error?: string };
+      const data = (await response.json()) as { error?: string; retryAfterSec?: number };
       if (data?.error) message = data.error;
+      if (typeof data?.retryAfterSec === 'number') retryAfterSec = data.retryAfterSec;
     } catch {
       // ignore json parse failure
     }
-    throw new Error(message);
+    throw new TranscribeApiError(message, response.status, retryAfterSec);
   }
 
   return (await response.json()) as TranscribeResponseDTO;

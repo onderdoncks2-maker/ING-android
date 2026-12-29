@@ -35,9 +35,9 @@ class LocalArchive(context: Context) {
         }
 
     var chunkSeconds: Int
-        get() = prefs.getInt("chunk_seconds", 20).coerceIn(10, 300)
+        get() = prefs.getInt("chunk_seconds_v2", 900).coerceIn(15, 900)
         set(value) {
-            prefs.edit().putInt("chunk_seconds", value.coerceIn(10, 300)).apply()
+            prefs.edit().putInt("chunk_seconds_v2", value.coerceIn(15, 900)).apply()
         }
 
     var languageHint: String

@@ -41,7 +41,7 @@ import {
   pickAutoSaveFile,
   type FileHandleLike,
 } from './lib/export';
-import { requestDaySummary, transcribeAudioChunk } from './lib/api';
+import { requestDaySummary, TranscribeApiError, transcribeAudioChunk } from './lib/api';
 import { useContinuousRecorder, type ReadyChunkPayload } from './hooks/useContinuousRecorder';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { RecordView } from './components/RecordView';
@@ -101,6 +101,7 @@ export default function App() {
   const [queueTrigger, setQueueTrigger] = useState(0);
   const [activePlayback, setActivePlayback] = useState<ActivePlaybackTarget | null>(null);
   const [pendingHourExports, setPendingHourExports] = useState<string[]>([]);
+  const [queueWaitNotice, setQueueWaitNotice] = useState<string | null>(null);
   const [pinEnabled, setPinEnabled] = useState<boolean>(() => hasPinConfigured());
   const [autoLockEnabled, setAutoLockEnabled] = useState<boolean>(() => getAutoLockOnHide());
   const [isLocked, setIsLocked] = useState<boolean>(() => hasPinConfigured());
@@ -111,6 +112,8 @@ export default function App() {
   const speakersRef = useRef<SpeakerProfile[]>([]);
   const segmentsRef = useRef<TranscriptSegment[]>([]);
   const processingRef = useRef(false);
+  const lastTranscribeFinishedAtRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
   const settingsRef = useRef(settings);
   const autoSaveHandleRef = useRef<FileHandleLike | null>(null);
 
@@ -135,6 +138,15 @@ export default function App() {
   useEffect(() => {
     autoSaveHandleRef.current = autoSaveHandle;
   }, [autoSaveHandle]);
+
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Auto-lock when app goes to background and user returns
   useEffect(() => {
@@ -294,13 +306,28 @@ export default function App() {
     setPendingHourExports((prev) => prev.filter((hk) => !readyHours.includes(hk)));
   }, [pendingHourExports, queue, showNotice]);
 
-  // Sequential queue processor so speaker profiles stay consistent across chunks
+  // Sequential queue processor with 10s gap between requests and 30s retry on HTTP 429
   useEffect(() => {
-    if (!hydrated || !isOnline || processingRef.current) return;
+    if (!hydrated || !isOnline || processingRef.current || retryTimerRef.current !== null) return;
 
     const nextChunk = queue.find((item) => item.status === 'queued');
     if (!nextChunk) return;
 
+    const minGapMs = 10_000;
+    const elapsedSinceLast = Date.now() - lastTranscribeFinishedAtRef.current;
+    const waitMs = lastTranscribeFinishedAtRef.current > 0 ? minGapMs - elapsedSinceLast : 0;
+    if (waitMs > 0) {
+      const waitSec = Math.ceil(waitMs / 1000);
+      setQueueWaitNotice(`Wachtrij-pauze: ${waitSec}s voor volgend blok`);
+      retryTimerRef.current = window.setTimeout(() => {
+        retryTimerRef.current = null;
+        setQueueWaitNotice(null);
+        setQueueTrigger((n) => n + 1);
+      }, waitMs);
+      return;
+    }
+
+    setQueueWaitNotice(null);
     processingRef.current = true;
     const processingItem: PendingChunk = {
       ...nextChunk,
@@ -410,6 +437,34 @@ export default function App() {
 
         showNotice(`${resolvedSegments.length} ${resolvedSegments.length === 1 ? 'regel' : 'regels'} toegevoegd`);
       } catch (err) {
+        lastTranscribeFinishedAtRef.current = Date.now();
+        if (
+          err instanceof TranscribeApiError &&
+          err.status === 429 &&
+          processingItem.attempts < 10
+        ) {
+          const retryDelayMs = Math.max(30_000, (err.retryAfterSec ?? 30) * 1000);
+          const retrySec = Math.round(retryDelayMs / 1000);
+          const retryItem: PendingChunk = {
+            ...processingItem,
+            status: 'queued',
+            errorMessage: `Limiet bereikt (429) — herprobeert automatisch over ${retrySec}s`,
+          };
+          await savePendingChunk(retryItem);
+          setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? retryItem : item)));
+          setQueueWaitNotice(
+            `Limiet bereikt (429) — herprobeert over ${retrySec}s (poging ${processingItem.attempts}/10)`
+          );
+          if (retryTimerRef.current !== null) {
+            window.clearTimeout(retryTimerRef.current);
+          }
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            setQueueWaitNotice(null);
+            setQueueTrigger((n) => n + 1);
+          }, retryDelayMs);
+          return;
+        }
         const msg = err instanceof Error ? err.message : 'Onbekende fout bij transcriberen.';
         const errored: PendingChunk = {
           ...processingItem,
@@ -420,8 +475,11 @@ export default function App() {
         setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? errored : item)));
         setErrorMessage(msg);
       } finally {
+        lastTranscribeFinishedAtRef.current = Date.now();
         processingRef.current = false;
-        setQueueTrigger((n) => n + 1);
+        if (retryTimerRef.current === null) {
+          setQueueTrigger((n) => n + 1);
+        }
       }
     })();
   }, [hydrated, isOnline, queue, queueTrigger, showNotice]);
@@ -566,6 +624,11 @@ export default function App() {
   }, [segments, selectedDate, speakers]);
 
   const handleRetryQueue = useCallback(async () => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    setQueueWaitNotice(null);
     const resetItems = queue.map((item) =>
       item.status === 'error' ? { ...item, status: 'queued' as const, errorMessage: undefined } : item
     );
@@ -783,7 +846,7 @@ export default function App() {
                 isOnline={isOnline}
                 settings={settings}
                 autoSaveFileName={autoSaveHandle?.name || null}
-                lastNotice={lastNotice}
+                lastNotice={queueWaitNotice || lastNotice}
                 errorMessage={errorMessage}
                 onStart={recorder.start}
                 onPause={recorder.pause}
