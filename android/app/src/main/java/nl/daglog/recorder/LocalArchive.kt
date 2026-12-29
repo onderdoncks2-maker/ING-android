@@ -95,6 +95,19 @@ class LocalArchive(context: Context) {
     }
 
     @Synchronized
+    fun mergeSpeakers(sourceId: String, targetId: String) {
+        if (sourceId == targetId) return
+        val speakers = loadSpeakers()
+        if (speakers.none { it.id == sourceId } || speakers.none { it.id == targetId }) return
+
+        val updatedSegments = loadSegments().map { entry ->
+            if (entry.speakerId == sourceId) entry.copy(speakerId = targetId) else entry
+        }
+        saveSegments(updatedSegments)
+        saveSpeakers(speakers.filterNot { it.id == sourceId })
+    }
+
+    @Synchronized
     fun loadSegments(): List<TranscriptEntry> {
         if (!segmentsFile.exists()) return emptyList()
         return runCatching {

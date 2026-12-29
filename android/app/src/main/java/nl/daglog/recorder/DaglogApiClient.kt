@@ -44,6 +44,7 @@ object DaglogApiClient {
             requestMethod = "POST"
             connectTimeout = 20_000
             readTimeout = 180_000
+            instanceFollowRedirects = false
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
         }
@@ -54,6 +55,12 @@ object DaglogApiClient {
             }
 
             val code = conn.responseCode
+            if (code in 300..399) {
+                throw RuntimeException("Server vraagt om login (HTTP $code) — gebruik de gepubliceerde Daglog-URL")
+            }
+            if (code == 404) {
+                throw RuntimeException("Server niet live (HTTP 404) — publiceer Daglog eerst en controleer de Server-URL")
+            }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
 
@@ -86,6 +93,31 @@ object DaglogApiClient {
             )
         } finally {
             conn.disconnect()
+        }
+    }
+
+    fun checkHealth(serverUrl: String): String {
+        val clean = serverUrl.trim().trimEnd('/')
+        if (clean.isEmpty()) return "Vul eerst een Server-URL in."
+        return runCatching {
+            val conn = (URL("$clean/api/health").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                instanceFollowRedirects = false
+            }
+            try {
+                when (val code = conn.responseCode) {
+                    in 200..299 -> "Verbonden met server."
+                    in 300..399 -> "Deze URL vraagt om login (HTTP $code). Gebruik de gepubliceerde app-URL."
+                    404 -> "Server nog niet live (HTTP 404). Publiceer eerst je app en vul die URL in."
+                    else -> "Server reageert met fout $code."
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrElse { err ->
+            "Kan server niet bereiken: ${err.message ?: "geen verbinding"}"
         }
     }
 }

@@ -368,8 +368,26 @@ async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
+      plugins: [
+        {
+          name: 'disable-hmr-ws-client',
+          transform(code: string, id: string) {
+            if (id.replace(/\\/g, '/').endsWith('vite/dist/client/client.mjs')) {
+              return {
+                code: code.replace(
+                  'transport.connect(createHMRHandler(handleMessage));',
+                  '/* HMR WebSocket disabled in middleware mode */'
+                ),
+                map: null,
+              };
+            }
+            return null;
+          },
+        },
+      ],
       server: {
         middlewareMode: true,
+        ws: false,
         hmr: false,
         watch: process.env.DISABLE_HMR === 'true' ? null : {},
       },

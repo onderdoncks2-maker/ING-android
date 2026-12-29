@@ -35,10 +35,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
@@ -47,8 +51,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -57,6 +64,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -66,6 +74,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +86,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private val BgCanvas = Color(0xFF09090B)
@@ -233,8 +245,18 @@ private fun DaglogScreen(archive: LocalArchive) {
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = {
+                        segments = archive.loadSegments()
                         speakers = archive.loadSpeakers()
                         selectedTab = 2
+                    },
+                    icon = { Icon(Icons.Default.People, contentDescription = "Sprekers") },
+                    label = { Text("Sprekers") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = {
+                        speakers = archive.loadSpeakers()
+                        selectedTab = 3
                     },
                     icon = { Icon(Icons.Default.Folder, contentDescription = "Bestanden") },
                     label = { Text("Bestanden") }
@@ -291,9 +313,22 @@ private fun DaglogScreen(archive: LocalArchive) {
                     onPlayEntry = { playEntry(it) }
                 )
 
-                2 -> FilesAndSettingsTab(
-                    archive = archive,
+                2 -> SpeakersTab(
                     speakers = speakers,
+                    segments = segments,
+                    onRename = { id, newName ->
+                        archive.renameSpeaker(id, newName)
+                        speakers = archive.loadSpeakers()
+                    },
+                    onMerge = { sourceId, targetId ->
+                        archive.mergeSpeakers(sourceId, targetId)
+                        speakers = archive.loadSpeakers()
+                        segments = archive.loadSegments()
+                    }
+                )
+
+                3 -> FilesAndSettingsTab(
+                    archive = archive,
                     pinEnabled = pinEnabled,
                     onSetupPin = { pinModalMode = PinMode.SETUP },
                     onChangePin = { pinModalMode = PinMode.CHANGE },
@@ -302,8 +337,7 @@ private fun DaglogScreen(archive: LocalArchive) {
                         PinStore.clearPin(context)
                         pinEnabled = false
                         isLocked = false
-                    },
-                    onSpeakersUpdated = { speakers = archive.loadSpeakers() }
+                    }
                 )
             }
         }
@@ -612,18 +646,206 @@ private fun TimelineTab(
 }
 
 @Composable
+private fun SpeakersTab(
+    speakers: List<SpeakerInfo>,
+    segments: List<TranscriptEntry>,
+    onRename: (String, String) -> Unit,
+    onMerge: (String, String) -> Unit
+) {
+    val totalDurationSec = remember(segments) {
+        segments.sumOf { (it.offsetEndSec - it.offsetStartSec).coerceAtLeast(1.0) }.coerceAtLeast(1.0)
+    }
+
+    if (speakers.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    imageVector = Icons.Default.People,
+                    contentDescription = null,
+                    tint = MutedZinc,
+                    modifier = Modifier.size(36.dp)
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Nog geen sprekers herkend",
+                    color = InkLight,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Zodra gesprekken worden uitgeschreven, verschijnen stemmen hier.",
+                    color = MutedZinc,
+                    fontSize = 13.sp
+                )
+            }
+        }
+        return
+    }
+
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Text(
+                text = "${speakers.size} ${if (speakers.size == 1) "spreker" else "sprekers"} herkend",
+                fontSize = 13.sp,
+                color = MutedZinc
+            )
+        }
+        items(speakers, key = { it.id }) { sp ->
+            val spSegments = remember(segments, sp.id) { segments.filter { it.speakerId == sp.id } }
+            val spSeconds = remember(spSegments) {
+                spSegments.sumOf { (it.offsetEndSec - it.offsetStartSec).coerceAtLeast(1.0) }
+            }
+            val fraction = (spSeconds / totalDurationSec).toFloat().coerceIn(0f, 1f)
+            val minutes = (spSeconds / 60.0).toInt()
+            val secs = (spSeconds % 60.0).toInt()
+            val durationLabel = if (minutes > 0) "${minutes}m ${secs}s" else "${secs}s"
+            val otherSpeakers = remember(speakers, sp.id) { speakers.filter { it.id != sp.id } }
+
+            var editing by remember(sp.id) { mutableStateOf(false) }
+            var draftName by remember(sp.id, sp.name) { mutableStateOf(sp.name) }
+            var mergeMenuOpen by remember(sp.id) { mutableStateOf(false) }
+
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(sp.colorHex))
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            if (editing) {
+                                OutlinedTextField(
+                                    value = draftName,
+                                    onValueChange = { draftName = it },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            } else {
+                                Column {
+                                    Text(
+                                        text = sp.name,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 15.sp,
+                                        color = InkLight
+                                    )
+                                    if (sp.voiceProfile.isNotBlank()) {
+                                        Text(
+                                            text = sp.voiceProfile,
+                                            fontSize = 12.sp,
+                                            color = MutedZinc
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (editing) {
+                            Row {
+                                IconButton(onClick = {
+                                    onRename(sp.id, draftName)
+                                    editing = false
+                                }) {
+                                    Icon(Icons.Default.Check, contentDescription = "Opslaan", tint = AccentOrange)
+                                }
+                                IconButton(onClick = {
+                                    draftName = sp.name
+                                    editing = false
+                                }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Annuleren", tint = MutedZinc)
+                                }
+                            }
+                        } else {
+                            IconButton(onClick = { editing = true }) {
+                                Icon(Icons.Default.Edit, contentDescription = "Hernoem spreker", tint = MutedZinc)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "${spSegments.size} ${if (spSegments.size == 1) "fragment" else "fragmenten"}",
+                            fontSize = 12.sp,
+                            color = MutedZinc
+                        )
+                        Text(
+                            text = "$durationLabel · ${(fraction * 100).toInt()}%",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = MutedZinc
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = Color(sp.colorHex),
+                        trackColor = Color(0xFF232329)
+                    )
+
+                    if (otherSpeakers.isNotEmpty() && !editing) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Box {
+                            TextButton(onClick = { mergeMenuOpen = true }) {
+                                Text("Voeg samen met andere spreker", fontSize = 12.sp, color = AccentOrange)
+                            }
+                            DropdownMenu(
+                                expanded = mergeMenuOpen,
+                                onDismissRequest = { mergeMenuOpen = false }
+                            ) {
+                                otherSpeakers.forEach { target ->
+                                    DropdownMenuItem(
+                                        text = { Text("Samenvoegen met ${target.name}") },
+                                        onClick = {
+                                            mergeMenuOpen = false
+                                            onMerge(sp.id, target.id)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun FilesAndSettingsTab(
     archive: LocalArchive,
-    speakers: List<SpeakerInfo>,
     pinEnabled: Boolean,
     onSetupPin: () -> Unit,
     onChangePin: () -> Unit,
     onLockNow: () -> Unit,
-    onRemovePin: () -> Unit,
-    onSpeakersUpdated: () -> Unit
+    onRemovePin: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var serverUrl by remember { mutableStateOf(archive.serverUrl) }
+    var serverStatus by remember { mutableStateOf<String?>(null) }
+    var checkingServer by remember { mutableStateOf(false) }
     var audioMb by remember { mutableStateOf(archive.getTotalAudioBytes() / (1024f * 1024f)) }
     val files = remember {
         archive.transcriptsDir.listFiles()?.sortedByDescending { it.name } ?: emptyList()
@@ -679,38 +901,37 @@ private fun FilesAndSettingsTab(
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = { archive.serverUrl = serverUrl },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
-                    ) {
-                        Text("Opslaan")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                archive.serverUrl = serverUrl
+                                serverStatus = "Server-URL opgeslagen."
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                        ) {
+                            Text("Opslaan")
+                        }
+                        OutlinedButton(
+                            enabled = !checkingServer,
+                            onClick = {
+                                archive.serverUrl = serverUrl
+                                checkingServer = true
+                                serverStatus = "Verbinding testen..."
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        DaglogApiClient.checkHealth(serverUrl)
+                                    }
+                                    serverStatus = result
+                                    checkingServer = false
+                                }
+                            }
+                        ) {
+                            Text(if (checkingServer) "Testen..." else "Test verbinding")
+                        }
                     }
-                }
-            }
-        }
-
-        if (speakers.isNotEmpty()) {
-            item {
-                Text("Sprekers hernoemen", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-            }
-            items(speakers, key = { it.id }) { sp ->
-                var draftName by remember(sp.id) { mutableStateOf(sp.name) }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = draftName,
-                        onValueChange = { draftName = it },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedButton(onClick = {
-                        archive.renameSpeaker(sp.id, draftName)
-                        onSpeakersUpdated()
-                    }) {
-                        Text("Bewaar")
+                    serverStatus?.let { msg ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(msg, fontSize = 12.sp, color = MutedZinc)
                     }
                 }
             }

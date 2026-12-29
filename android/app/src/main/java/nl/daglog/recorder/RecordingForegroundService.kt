@@ -260,9 +260,10 @@ class RecordingForegroundService : Service() {
                         } else it
                     }
                     archive.saveQueue(updated)
+                    val reason = (e.message ?: "Offline").take(110)
                     _snapshot.value = _snapshot.value.copy(
                         queueCount = updated.size,
-                        lastStatus = "Wacht op verbinding (${updated.size} in wachtrij)"
+                        lastStatus = "$reason (${updated.size} in wachtrij)"
                     )
                     break
                 }
