@@ -11,16 +11,9 @@ const app = express();
 
 app.use(express.json({ limit: '45mb' }));
 
-// Shared Gemini client for multimodal diarization and daily summaries
+// Shared Gemini client for multimodal audio transcription, diarization, and daily summaries
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
-
-// Dedicated v1beta client for gemini-3.5-transcribe
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
 
@@ -203,98 +196,6 @@ app.post('/api/identify-speaker', async (req, res) => {
   }
 });
 
-function parseTranscribeOutput(
-  rawText: string,
-  durationSec: number,
-  knownSpeakers: KnownSpeakerInput[],
-  diarize: boolean
-): DiarizedSegmentOutput[] {
-  const cleaned = rawText.trim();
-  if (!cleaned) return [];
-  if (/^(geen spraak|stilte|\[stilte\]|\[geen spraak\]|geen duidelijke spraak)$/i.test(cleaned)) {
-    return [];
-  }
-
-  const totalDur = Math.max(1, Math.round(durationSec || 1));
-
-  if (!diarize) {
-    return [
-      {
-        speakerId: knownSpeakers[0]?.id || 'speaker-1',
-        speakerLabel: knownSpeakers[0]?.name || 'Spreker 1',
-        voiceProfile: knownSpeakers[0]?.voiceProfile || '',
-        startOffsetSec: 0,
-        endOffsetSec: totalDur,
-        text: cleaned,
-      },
-    ];
-  }
-
-  const lines = cleaned
-    .split(/\r?\n+/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-
-  const labelPattern = /^([A-Za-zÀ-ÿ0-9 _.-]{2,32}):\s+(.+)$/;
-  const parsedTurns: Array<{ label: string; text: string }> = [];
-
-  for (const line of lines) {
-    const match = line.match(labelPattern);
-    if (match) {
-      parsedTurns.push({ label: match[1].trim(), text: match[2].trim() });
-    } else if (parsedTurns.length > 0) {
-      parsedTurns[parsedTurns.length - 1].text += ` ${line}`;
-    } else {
-      parsedTurns.push({ label: knownSpeakers[0]?.name || 'Spreker 1', text: line });
-    }
-  }
-
-  if (parsedTurns.length === 0) return [];
-
-  const assignedMap = new Map<string, { id: string; name: string; voiceProfile: string }>();
-  let nextIdx = knownSpeakers.length + 1;
-  const totalChars = Math.max(
-    1,
-    parsedTurns.reduce((sum, t) => sum + t.text.length, 0)
-  );
-  let cursorSec = 0;
-
-  return parsedTurns.map((turn, idx) => {
-    const key = turn.label.toLowerCase();
-    let sp = assignedMap.get(key);
-    if (!sp) {
-      const matched = knownSpeakers.find(
-        (k) => k.name.toLowerCase() === key || k.id.toLowerCase() === key
-      );
-      if (matched) {
-        sp = { id: matched.id, name: matched.name, voiceProfile: matched.voiceProfile || '' };
-      } else {
-        const numMatch = turn.label.match(/^spreker\s*(\d+)$/i);
-        const generatedId = numMatch ? `speaker-${numMatch[1]}` : `speaker-${nextIdx++}`;
-        sp = { id: generatedId, name: turn.label, voiceProfile: '' };
-      }
-      assignedMap.set(key, sp);
-    }
-
-    const sliceDur =
-      idx === parsedTurns.length - 1
-        ? Math.max(1, totalDur - cursorSec)
-        : Math.max(1, Math.round((turn.text.length / totalChars) * totalDur));
-    const startOffsetSec = cursorSec;
-    const endOffsetSec = Math.min(totalDur, startOffsetSec + sliceDur);
-    cursorSec = endOffsetSec;
-
-    return {
-      speakerId: sp.id,
-      speakerLabel: sp.name,
-      voiceProfile: sp.voiceProfile,
-      startOffsetSec,
-      endOffsetSec: Math.max(startOffsetSec + 1, endOffsetSec),
-      text: turn.text,
-    };
-  });
-}
-
 app.post('/api/transcribe', async (req, res) => {
   try {
     const {
@@ -337,6 +238,7 @@ app.post('/api/transcribe', async (req, res) => {
       return;
     }
 
+    const totalDur = Math.max(1, Math.round(durationSec || 1));
     const langLabel =
       languageHint === 'auto'
         ? 'de gesproken taal'
@@ -346,26 +248,48 @@ app.post('/api/transcribe', async (req, res) => {
         ? 'Engels'
         : languageHint;
 
-    const knownNames =
+    const knownSpeakerLines =
       Array.isArray(knownSpeakers) && knownSpeakers.length > 0
         ? knownSpeakers
             .slice(0, 12)
-            .map((s) => s.name)
-            .join(', ')
+            .map(
+              (s) =>
+                `- id: "${s.id}", label: "${s.name}"${s.voiceProfile ? `, stemprofiel: "${s.voiceProfile}"` : ''}`
+            )
+            .join('\n')
         : '';
 
-    const promptText = diarize
+    const systemInstruction = diarize
       ? [
-          `Transcribeer deze audio zo nauwkeurig mogelijk in ${langLabel}.`,
-          knownNames
-            ? `Gebruik indien herkenbaar deze sprekernamen: ${knownNames}. Gebruik anders "Spreker 1:", "Spreker 2:", enz. op een nieuwe regel per sprekerwissel.`
-            : 'Zet elke sprekerwissel op een nieuwe regel met "Spreker 1:", "Spreker 2:", enz.',
-          'Verzin GEEN tekst. Als er alleen stilte, ruis of muziek zonder duidelijke spraak is, geef exact een lege string terug.',
+          'Je bent een uiterst nauwkeurige Nederlandse audio-transcribent en sprekerdiarisator.',
+          'Luister zorgvuldig naar stemklank, toonhoogte, tempo en spreekstijl om verschillende personen betrouwbaar van elkaar te scheiden.',
+          'Start bij ELKE stemwisseling een nieuw object in segments.',
+          'Gebruik voor nieuwe of onbekende stemmen consequent "Spreker 1" (id: "speaker-1"), "Spreker 2" (id: "speaker-2"), "Spreker 3" (id: "speaker-3"), enz.',
+          'Houd binnen hetzelfde audiofragment voor dezelfde stem altijd EXACT hetzelfde nummer en label aan.',
+          'Verzin NOOIT tekst. Als er alleen stilte, ruis of muziek zonder verstaanbare spraak is, zet isSpeechDetected op false en segments op [].',
+          'Antwoord uitsluitend in geldige JSON volgens het schema.',
         ].join(' ')
-      : `Transcribeer deze audio nauwkeurig (${langLabel}). Geef alleen de gesproken tekst terug; als er geen spraak is, geef een lege string terug.`;
+      : [
+          'Je bent een nauwkeurige audio-transcribent.',
+          'Transcribeer alleen wat daadwerkelijk gezegd wordt en verzin nooit tekst.',
+          'Als er geen duidelijke spraak is, zet isSpeechDetected op false en segments op [].',
+          'Antwoord uitsluitend in geldige JSON volgens het schema.',
+        ].join(' ');
 
-    const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.5-transcribe',
+    const userPrompt = diarize
+      ? [
+          `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel}.`,
+          knownSpeakerLines
+            ? `Bekende sprekers (hergebruik exact hun id en label als de stem overeenkomt):\n${knownSpeakerLines}\nGeef eventuele andere stemmen het eerstvolgende nummer ("Spreker ...", bijv. "Spreker 1", "Spreker 2", "Spreker 3").`
+            : 'Label de stemmen consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), "Spreker 3" (speaker-3), enz.',
+          'Maak bij iedere sprekerwissel een apart segment met realistische startOffsetSec en endOffsetSec (in seconden vanaf 0 tot de totale duur).',
+          'Voeg indien zinvol een kort onderwerp (2-5 woorden) toe in het veld topic.',
+        ].join('\n\n')
+      : `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel} in één segment met speakerId "speaker-1" en speakerLabel "Spreker 1".`;
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: systemInstruction,
       input: [
         {
           type: 'audio',
@@ -374,28 +298,80 @@ app.post('/api/transcribe', async (req, res) => {
         },
         {
           type: 'text',
-          text: promptText,
+          text: userPrompt,
         },
       ],
+      generation_config: {
+        thinking_level: 'low',
+      },
       store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            isSpeechDetected: { type: 'boolean' },
+            language: { type: 'string' },
+            topic: { type: 'string' },
+            segments: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  speakerId: { type: 'string' },
+                  speakerLabel: { type: 'string' },
+                  voiceProfile: { type: 'string' },
+                  startOffsetSec: { type: 'number' },
+                  endOffsetSec: { type: 'number' },
+                  text: { type: 'string' },
+                },
+                required: ['speakerId', 'speakerLabel', 'startOffsetSec', 'endOffsetSec', 'text'],
+              },
+            },
+          },
+          required: ['isSpeechDetected', 'language', 'topic', 'segments'],
+        },
+      },
     });
 
-    const rawText = (interaction.output_text ?? '').trim();
-    const cleanSegments = parseTranscribeOutput(rawText, durationSec, knownSpeakers, diarize);
+    const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as Partial<DiarizationResult>;
+    const rawSegments = Array.isArray(parsed.segments) ? parsed.segments : [];
+    const cleanSegments: DiarizedSegmentOutput[] = rawSegments
+      .filter((s) => typeof s?.text === 'string' && s.text.trim().length > 0)
+      .map((s, idx) => {
+        const startOffsetSec = Math.max(0, Math.min(totalDur, Number(s.startOffsetSec) || 0));
+        const endOffsetSec = Math.max(
+          startOffsetSec + 1,
+          Math.min(totalDur + 5, Number(s.endOffsetSec) || startOffsetSec + 2)
+        );
+        const fallbackLabel = 'Spreker 1';
+        const rawLabel = (s.speakerLabel || fallbackLabel).trim();
+        const numMatch = rawLabel.match(/^spreker\s*(\d+)$/i);
+        const rawId = (s.speakerId || (numMatch ? `speaker-${numMatch[1]}` : 'speaker-1')).trim();
+        return {
+          speakerId: rawId || 'speaker-1',
+          speakerLabel: rawLabel || fallbackLabel,
+          voiceProfile: typeof s.voiceProfile === 'string' ? s.voiceProfile.trim() : '',
+          startOffsetSec,
+          endOffsetSec,
+          text: s.text.trim(),
+        };
+      });
 
     res.json({
-      isSpeechDetected: cleanSegments.length > 0,
-      language: languageHint,
-      topic: '',
+      isSpeechDetected: Boolean(parsed.isSpeechDetected) && cleanSegments.length > 0,
+      language: typeof parsed.language === 'string' && parsed.language.trim() ? parsed.language.trim() : languageHint,
+      topic: typeof parsed.topic === 'string' ? parsed.topic.trim() : '',
       segments: cleanSegments,
       mode: diarize ? 'diarized' : 'verbatim',
-      model: 'gemini-3.5-transcribe',
+      model: 'gemini-helium',
     });
   } catch (err) {
     console.error('[transcribe error]', err);
     const { status, message } = extractGeminiError(err);
     res.status(status).json(
-      status === 429 ? { error: message, retryAfterSec: 30 } : { error: message }
+      status === 429 ? { error: message, retryAfterSec: 60 } : { error: message }
     );
   }
 });

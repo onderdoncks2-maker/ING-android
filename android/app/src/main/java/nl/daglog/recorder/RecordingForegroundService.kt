@@ -76,6 +76,7 @@ class RecordingForegroundService : Service() {
             ACTION_RESUME -> resumeRecording()
             ACTION_STOP -> stopRecordingSession()
             ACTION_FLUSH_QUEUE -> triggerQueueWorker()
+            ACTION_RETRY_FAILED -> retryFailedAndStartWorker()
         }
         return START_STICKY
     }
@@ -306,7 +307,7 @@ class RecordingForegroundService : Service() {
                     continue
                 }
 
-                // Verplichte pauze van minimaal 10 seconden tussen elk transcriptieverzoek
+                // Verplichte pauze van minimaal 25 seconden tussen elk transcriptieverzoek (veilig onder 5/min)
                 val elapsedSinceLast = System.currentTimeMillis() - lastRequestFinishedMs
                 val waitMs = QUEUE_GAP_MS - elapsedSinceLast
                 if (lastRequestFinishedMs > 0L && waitMs > 0L) {
@@ -490,18 +491,33 @@ class RecordingForegroundService : Service() {
         super.onDestroy()
     }
 
+    private fun retryFailedAndStartWorker() {
+        val reset = archive.loadQueue().map {
+            it.copy(attempts = 0, lastError = "")
+        }
+        if (reset.isNotEmpty()) {
+            archive.saveQueue(reset)
+            _snapshot.value = _snapshot.value.copy(
+                queueCount = reset.size,
+                lastStatus = "Mislukte fragmenten worden één voor één opnieuw geprobeerd (${reset.size})"
+            )
+        }
+        triggerQueueWorker()
+    }
+
     companion object {
         const val CHANNEL_ID = "daglog_recording_channel"
         const val NOTIFICATION_ID = 1001
         const val WAVEFORM_BAR_COUNT = 28
-        private const val QUEUE_GAP_MS = 10_000L
-        private const val RATE_LIMIT_RETRY_SEC = 30
+        private const val QUEUE_GAP_MS = 25_000L
+        private const val RATE_LIMIT_RETRY_SEC = 60
         private const val MAX_RATE_LIMIT_ATTEMPTS = 10
         const val ACTION_START = "nl.daglog.recorder.START"
         const val ACTION_PAUSE = "nl.daglog.recorder.PAUSE"
         const val ACTION_RESUME = "nl.daglog.recorder.RESUME"
         const val ACTION_STOP = "nl.daglog.recorder.STOP"
         const val ACTION_FLUSH_QUEUE = "nl.daglog.recorder.FLUSH_QUEUE"
+        const val ACTION_RETRY_FAILED = "nl.daglog.recorder.RETRY_FAILED"
 
         private val _snapshot = MutableStateFlow(ServiceSnapshot())
         val snapshot: StateFlow<ServiceSnapshot> = _snapshot

@@ -353,10 +353,16 @@ export const FilesView: React.FC<FilesViewProps> = ({
             <button
               type="button"
               onClick={onRetryQueue}
-              className="min-h-[40px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium cursor-pointer shrink-0"
+              className={`min-h-[40px] inline-flex items-center gap-1.5 px-3 rounded-xl text-xs font-medium cursor-pointer shrink-0 ${
+                pendingErrors.length > 0
+                  ? 'bg-orange-600 hover:bg-orange-700 text-white'
+                  : 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
+              }`}
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              <span>Verwerk nu</span>
+              <span>
+                {pendingErrors.length > 0 ? 'Mislukte opnieuw proberen' : 'Verwerk nu'}
+              </span>
             </button>
           </div>
           <div className="divide-y divide-zinc-100 dark:divide-zinc-800">

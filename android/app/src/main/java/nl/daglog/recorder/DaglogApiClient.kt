@@ -9,7 +9,7 @@ import java.net.URL
 
 class RateLimitException(
     message: String,
-    val retryAfterSec: Int = 30
+    val retryAfterSec: Int = 60
 ) : RuntimeException(message)
 
 object DaglogApiClient {
@@ -73,7 +73,7 @@ object DaglogApiClient {
                 val parsed = runCatching { JSONObject(raw) }.getOrNull()
                 val errMsg = parsed?.optString("error")?.ifBlank { null } ?: "Serverfout ($code)"
                 if (code == 429) {
-                    val retrySec = parsed?.optInt("retryAfterSec", 30)?.coerceAtLeast(30) ?: 30
+                    val retrySec = parsed?.optInt("retryAfterSec", 60)?.coerceAtLeast(60) ?: 60
                     throw RateLimitException(errMsg, retrySec)
                 }
                 throw RuntimeException(errMsg)

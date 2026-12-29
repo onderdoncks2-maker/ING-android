@@ -51,6 +51,7 @@ interface RecordViewProps {
   onUpdateSettings: (patch: Partial<RecorderSettings>) => void;
   onPickAutoSaveFile: () => void;
   onClearAutoSaveFile: () => void;
+  onRetryQueue: () => void;
   onDismissError: () => void;
 }
 
@@ -88,6 +89,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
   onUpdateSettings,
   onPickAutoSaveFile,
   onClearAutoSaveFile,
+  onRetryQueue,
   onDismissError,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -362,11 +364,20 @@ export const RecordView: React.FC<RecordViewProps> = ({
         </div>
 
         {(processingCount > 0 || queueCount > 0 || errorCount > 0 || lastNotice) && (
-          <div className="mt-4 pt-3 border-t border-zinc-100 dark:border-zinc-800 text-xs text-zinc-600 dark:text-zinc-300 flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
+          <div className="mt-4 pt-3 border-t border-zinc-100 dark:border-zinc-800 text-xs text-zinc-600 dark:text-zinc-300 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-2">
             {processingCount > 0 && <span>Bezig met uitschrijven ({processingCount})</span>}
             {queueCount > processingCount && <span>Wachtrij: {queueCount - processingCount}</span>}
             {errorCount > 0 && (
-              <span className="text-red-700 dark:text-red-400">Mislukt: {errorCount}</span>
+              <>
+                <span className="text-red-700 dark:text-red-400">Mislukt: {errorCount}</span>
+                <button
+                  type="button"
+                  onClick={onRetryQueue}
+                  className="px-2.5 py-1 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-medium cursor-pointer transition-colors"
+                >
+                  Mislukte opnieuw proberen
+                </button>
+              </>
             )}
             {processingCount === 0 && lastNotice && <span>{lastNotice}</span>}
           </div>

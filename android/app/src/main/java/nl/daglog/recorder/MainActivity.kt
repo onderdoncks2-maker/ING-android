@@ -309,7 +309,7 @@ private fun DaglogScreen(archive: LocalArchive) {
                     onPause = { sendServiceAction(RecordingForegroundService.ACTION_PAUSE) },
                     onResume = { sendServiceAction(RecordingForegroundService.ACTION_RESUME) },
                     onStop = { sendServiceAction(RecordingForegroundService.ACTION_STOP) },
-                    onFlushQueue = { sendServiceAction(RecordingForegroundService.ACTION_FLUSH_QUEUE) }
+                    onFlushQueue = { sendServiceAction(RecordingForegroundService.ACTION_RETRY_FAILED) }
                 )
 
                 1 -> TimelineTab(
@@ -339,6 +339,8 @@ private fun DaglogScreen(archive: LocalArchive) {
                 3 -> FilesAndSettingsTab(
                     archive = archive,
                     lastExportedAudioPath = snapshot.lastExportedAudioPath,
+                    queueCount = maxOf(snapshot.queueCount, archive.loadQueue().size),
+                    onRetryFailedQueue = { sendServiceAction(RecordingForegroundService.ACTION_RETRY_FAILED) },
                     pinEnabled = pinEnabled,
                     biometricSupported = biometricSupported,
                     biometricEnabled = biometricEnabled,
@@ -584,8 +586,11 @@ private fun RecordTab(
 
             if (snapshot.queueCount > 0) {
                 Spacer(modifier = Modifier.height(20.dp))
-                OutlinedButton(onClick = onFlushQueue) {
-                    Text("Verwerk wachtrij (${snapshot.queueCount})")
+                Button(
+                    onClick = onFlushQueue,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                ) {
+                    Text("Mislukte opnieuw proberen (${snapshot.queueCount})")
                 }
             }
         }
@@ -1065,6 +1070,8 @@ private fun SpeakersTab(
 private fun FilesAndSettingsTab(
     archive: LocalArchive,
     lastExportedAudioPath: String,
+    queueCount: Int,
+    onRetryFailedQueue: () -> Unit,
     pinEnabled: Boolean,
     biometricSupported: Boolean,
     biometricEnabled: Boolean,
@@ -1298,6 +1305,37 @@ private fun FilesAndSettingsTab(
                     storageFeedback?.let { msg ->
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(msg, fontSize = 12.sp, color = MutedZinc)
+                    }
+                }
+            }
+        }
+        if (queueCount > 0) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            text = "Wachtrij voor transcriptie ($queueCount)",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            color = InkLight
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Fragmenten worden één voor één met 25s pauze verwerkt. Bij rate-limit (429) volgt automatisch 60s wachttijd.",
+                            fontSize = 12.sp,
+                            color = MutedZinc
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = onRetryFailedQueue,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                        ) {
+                            Text("Mislukte opnieuw proberen")
+                        }
                     }
                 }
             }

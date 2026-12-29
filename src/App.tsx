@@ -353,7 +353,7 @@ export default function App() {
     const nextChunk = queue.find((item) => item.status === 'queued');
     if (!nextChunk) return;
 
-    const minGapMs = 10_000;
+    const minGapMs = 25_000;
     const elapsedSinceLast = Date.now() - lastTranscribeFinishedAtRef.current;
     const waitMs = lastTranscribeFinishedAtRef.current > 0 ? minGapMs - elapsedSinceLast : 0;
     if (waitMs > 0) {
@@ -483,7 +483,7 @@ export default function App() {
           err.status === 429 &&
           processingItem.attempts < 10
         ) {
-          const retryDelayMs = Math.max(30_000, (err.retryAfterSec ?? 30) * 1000);
+          const retryDelayMs = Math.max(60_000, (err.retryAfterSec ?? 60) * 1000);
           const retrySec = Math.round(retryDelayMs / 1000);
           const retryItem: PendingChunk = {
             ...processingItem,
@@ -670,7 +670,9 @@ export default function App() {
     }
     setQueueWaitNotice(null);
     const resetItems = queue.map((item) =>
-      item.status === 'error' ? { ...item, status: 'queued' as const, errorMessage: undefined } : item
+      item.status === 'error'
+        ? { ...item, status: 'queued' as const, attempts: 0, errorMessage: undefined }
+        : item
     );
     setQueue(resetItems);
     for (const item of resetItems) {
@@ -897,6 +899,7 @@ export default function App() {
                 onUpdateSettings={handleUpdateSettings}
                 onPickAutoSaveFile={handlePickAutoSaveFile}
                 onClearAutoSaveFile={() => setAutoSaveHandle(null)}
+                onRetryQueue={handleRetryQueue}
                 onDismissError={() => setErrorMessage(null)}
               />
             </div>
