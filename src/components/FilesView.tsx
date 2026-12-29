@@ -10,6 +10,8 @@ import {
   ChevronUp,
   Volume2,
   Lock,
+  FolderOpen,
+  Fingerprint,
 } from 'lucide-react';
 import type { AudioClipMeta, DaySummary, PendingChunk, SpeakerProfile, TranscriptSegment } from '../types';
 import {
@@ -27,6 +29,7 @@ import {
   type ExportFormat,
 } from '../lib/export';
 import { PWAInstallButton } from './PWAInstallButton';
+import { getDutchArchivePathInfo, supportsDirectoryArchive } from '../lib/audioArchive';
 
 interface FilesViewProps {
   dateKeys: string[];
@@ -36,15 +39,22 @@ interface FilesViewProps {
   audioClipMeta: AudioClipMeta[];
   queue: PendingChunk[];
   autoSaveFileName: string | null;
+  audioArchiveDirName: string | null;
   pinEnabled: boolean;
   autoLockEnabled: boolean;
+  biometricSupported: boolean;
+  biometricEnabled: boolean;
   onSetupPin: () => void;
   onChangePin: () => void;
   onRemovePin: () => void;
   onToggleAutoLock: (enabled: boolean) => void;
+  onToggleBiometric: () => void;
   onLockNow: () => void;
   onPickAutoSaveFile: () => void;
   onClearAutoSaveFile: () => void;
+  onPickAudioArchiveDir: () => void;
+  onClearAudioArchiveDir: () => void;
+  onDownloadHourAudio: (hourKey: string) => void;
   onRetryQueue: () => void;
   onRemoveQueueItem: (id: string) => void;
   onClearAudioOnly: () => void;
@@ -59,15 +69,22 @@ export const FilesView: React.FC<FilesViewProps> = ({
   audioClipMeta,
   queue,
   autoSaveFileName,
+  audioArchiveDirName,
   pinEnabled,
   autoLockEnabled,
+  biometricSupported,
+  biometricEnabled,
   onSetupPin,
   onChangePin,
   onRemovePin,
   onToggleAutoLock,
+  onToggleBiometric,
   onLockNow,
   onPickAutoSaveFile,
   onClearAutoSaveFile,
+  onPickAudioArchiveDir,
+  onClearAudioArchiveDir,
+  onDownloadHourAudio,
   onRetryQueue,
   onRemoveQueueItem,
   onClearAudioOnly,
@@ -78,7 +95,9 @@ export const FilesView: React.FC<FilesViewProps> = ({
   const [expandedDays, setExpandedDays] = useState<Set<string>>(() => new Set(dateKeys.slice(0, 1)));
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
   const canAutoSave = supportsFileSystemAccess();
+  const canPickAudioDir = supportsDirectoryArchive();
   const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+  const todayArchiveInfo = useMemo(() => getDutchArchivePathInfo(new Date(), 'audio/webm'), []);
 
   const summaryMap = useMemo(
     () => new Map(summaries.map((s) => [s.dateKey, s])),
@@ -201,52 +220,87 @@ export const FilesView: React.FC<FilesViewProps> = ({
         )}
       </div>
 
-      {/* Stored Audio Summary */}
-      {audioClipMeta.length > 0 && (
-        <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      {/* Stored Audio Summary & Dutch Folder Structure */}
+      <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <Volume2 className="w-5 h-5 text-zinc-700 dark:text-zinc-300 shrink-0 mt-0.5" />
+            <Volume2 className="w-5 h-5 text-orange-600 dark:text-orange-500 shrink-0 mt-0.5" />
             <div>
               <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 Bewaard audio-archief
               </h3>
               <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
-                {audioClipMeta.length} {audioClipMeta.length === 1 ? 'fragment' : 'fragmenten'} · {formatBytes(totalAudioBytes)} lokaal opgeslagen voor terugluisteren
+                {audioClipMeta.length > 0
+                  ? `${audioClipMeta.length} ${audioClipMeta.length === 1 ? 'fragment' : 'fragmenten'} · ${formatBytes(totalAudioBytes)} lokaal opgeslagen`
+                  : 'Opgenomen audioblokken worden overzichtelijk per maand, dag en uur benoemd.'}
               </p>
             </div>
           </div>
 
-          {confirmAudioClear ? (
-            <div className="flex items-center gap-2 text-xs shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  onClearAudioOnly();
-                  setConfirmAudioClear(false);
-                }}
-                className="min-h-[38px] px-3 rounded-xl bg-red-600 text-white font-medium cursor-pointer"
-              >
-                Wis audio (behoud tekst)
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmAudioClear(false)}
-                className="min-h-[38px] px-3 rounded-xl bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200 font-medium cursor-pointer"
-              >
-                Annuleer
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmAudioClear(true)}
-              className="min-h-[40px] px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0"
-            >
-              Ruim audio op
-            </button>
-          )}
-        </section>
-      )}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {canPickAudioDir && (
+              audioArchiveDirName ? (
+                <button
+                  type="button"
+                  onClick={onClearAudioArchiveDir}
+                  className="min-h-[38px] px-3 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700 cursor-pointer"
+                >
+                  Ontkoppel map ({audioArchiveDirName})
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onPickAudioArchiveDir}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-orange-600 text-white text-xs font-medium hover:bg-orange-700 cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>Kies opslagmap</span>
+                </button>
+              )
+            )}
+            {audioClipMeta.length > 0 && (
+              confirmAudioClear ? (
+                <div className="flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearAudioOnly();
+                      setConfirmAudioClear(false);
+                    }}
+                    className="min-h-[38px] px-3 rounded-xl bg-red-600 text-white font-medium cursor-pointer"
+                  >
+                    Wis audio
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmAudioClear(false)}
+                    className="min-h-[38px] px-3 rounded-xl bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200 font-medium cursor-pointer"
+                  >
+                    Annuleer
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmAudioClear(true)}
+                  className="min-h-[38px] px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  Ruim audio op
+                </button>
+              )
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-[#F7F7F5] dark:bg-zinc-950/70 border border-zinc-200/70 dark:border-zinc-800 px-4 py-3 text-xs space-y-1">
+          <div className="font-mono font-medium text-orange-600 dark:text-orange-400 break-all">
+            {todayArchiveInfo.relativeDir}
+          </div>
+          <div className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+            Bestandsnaam bv. {todayArchiveInfo.fileName} (Android: Muziek/{todayArchiveInfo.relativeDir})
+          </div>
+        </div>
+      </section>
 
       {/* Live auto-append file option */}
       {canAutoSave && (
@@ -423,7 +477,17 @@ export const FilesView: React.FC<FilesViewProps> = ({
                                 {hr.audioBytes > 0 ? ` · ${formatBytes(hr.audioBytes)} audio` : ''}
                               </span>
                             </div>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {hr.audioBytes > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => onDownloadHourAudio(hr.hourKey)}
+                                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 rounded-lg border border-orange-500/40 bg-orange-500/10 text-xs font-medium text-orange-700 dark:text-orange-400 hover:bg-orange-500/20 cursor-pointer"
+                                >
+                                  <Volume2 className="w-3 h-3" />
+                                  <span>Audio</span>
+                                </button>
+                              )}
                               {(['txt', 'md', 'srt'] as const).map((fmt) => (
                                 <button
                                   key={fmt}
@@ -510,6 +574,33 @@ export const FilesView: React.FC<FilesViewProps> = ({
             )}
           </div>
         </div>
+
+        {pinEnabled && biometricSupported && (
+          <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800 flex items-center justify-between gap-4">
+            <div className="flex items-start gap-2.5">
+              <Fingerprint className="w-4 h-4 text-orange-600 dark:text-orange-500 shrink-0 mt-0.5" />
+              <div>
+                <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                  Vingerafdruk als alternatief
+                </div>
+                <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Ontgrendel met je vingerafdruk of gezichtsherkenning in plaats van beide pincodes.
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleBiometric}
+              className={`min-h-[36px] px-3 rounded-xl text-xs font-medium shrink-0 cursor-pointer transition-colors ${
+                biometricEnabled
+                  ? 'border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                  : 'bg-orange-600 text-white hover:bg-orange-700'
+              }`}
+            >
+              {biometricEnabled ? 'Schakel uit' : 'Activeer'}
+            </button>
+          </div>
+        )}
 
         {pinEnabled && (
           <label className="pt-3 border-t border-zinc-100 dark:border-zinc-800 flex items-center justify-between gap-4 cursor-pointer">

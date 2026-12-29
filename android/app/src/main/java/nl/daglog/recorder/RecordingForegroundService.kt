@@ -42,7 +42,8 @@ data class ServiceSnapshot(
     val activeSpeakerName: String = "",
     val activeSpeakerColorHex: Long = 0xFFFF6200,
     val waveformBars: List<Float> = List(28) { 0.08f },
-    val nextChunkRemainingSec: Long = 900L
+    val nextChunkRemainingSec: Long = 900L,
+    val lastExportedAudioPath: String = ""
 )
 
 class RecordingForegroundService : Service() {
@@ -162,6 +163,17 @@ class RecordingForegroundService : Service() {
             )
             archive.enqueueJob(job)
             triggerQueueWorker()
+
+            scope.launch {
+                val exported = runCatching {
+                    SharedAudioStore.exportClip(this@RecordingForegroundService, file, startMs)
+                }.getOrNull()
+                if (exported != null) {
+                    _snapshot.value = _snapshot.value.copy(
+                        lastExportedAudioPath = exported.displayPath
+                    )
+                }
+            }
         }
     }
 

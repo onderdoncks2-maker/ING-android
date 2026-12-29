@@ -12,9 +12,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -37,8 +37,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
@@ -81,7 +83,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -98,7 +102,7 @@ private val InkLight = Color(0xFFF4F4F5)
 private val AccentOrange = Color(0xFFFF6200)
 private val MutedZinc = Color(0xFF91919A)
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val archive = LocalArchive(this)
@@ -133,6 +137,8 @@ private fun DaglogScreen(archive: LocalArchive) {
     var pinEnabled by remember { mutableStateOf(PinStore.hasPin(context)) }
     var isLocked by remember { mutableStateOf(PinStore.hasPin(context)) }
     var pinModalMode by remember { mutableStateOf<PinMode?>(null) }
+    val biometricSupported = remember { BiometricHelper.canAuthenticate(context) }
+    var biometricEnabled by remember { mutableStateOf(PinStore.isBiometricEnabled(context)) }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
@@ -332,13 +338,21 @@ private fun DaglogScreen(archive: LocalArchive) {
 
                 3 -> FilesAndSettingsTab(
                     archive = archive,
+                    lastExportedAudioPath = snapshot.lastExportedAudioPath,
                     pinEnabled = pinEnabled,
+                    biometricSupported = biometricSupported,
+                    biometricEnabled = biometricEnabled,
+                    onToggleBiometric = { enabled ->
+                        biometricEnabled = enabled
+                        PinStore.setBiometricEnabled(context, enabled)
+                    },
                     onSetupPin = { pinModalMode = PinMode.SETUP },
                     onChangePin = { pinModalMode = PinMode.CHANGE },
                     onLockNow = { isLocked = true },
                     onRemovePin = {
                         PinStore.clearPin(context)
                         pinEnabled = false
+                        biometricEnabled = true
                         isLocked = false
                     }
                 )
@@ -347,9 +361,21 @@ private fun DaglogScreen(archive: LocalArchive) {
     }
 
     if (isLocked && pinEnabled) {
+        val activity = context as? FragmentActivity
+        val canUseFingerprint = biometricSupported && biometricEnabled && activity != null
         PinLockScreen(
             mode = PinMode.UNLOCK,
             isRecordingActive = snapshot.runState == RecorderRunState.RECORDING,
+            biometricAvailable = canUseFingerprint,
+            onRequestBiometric = if (canUseFingerprint) {
+                {
+                    BiometricHelper.promptUnlock(
+                        activity = activity!!,
+                        onSuccess = { isLocked = false },
+                        onError = { /* gebruiker kan alsnog beide pincodes invoeren */ }
+                    )
+                }
+            } else null,
             onVerifyCode1 = { PinStore.verifyCode1(context, it) },
             onVerifyCode2 = { PinStore.verifyCode2(context, it) },
             onSavePins = { c1, c2 -> PinStore.savePins(context, c1, c2) },
@@ -1038,18 +1064,43 @@ private fun SpeakersTab(
 @Composable
 private fun FilesAndSettingsTab(
     archive: LocalArchive,
+    lastExportedAudioPath: String,
     pinEnabled: Boolean,
+    biometricSupported: Boolean,
+    biometricEnabled: Boolean,
+    onToggleBiometric: (Boolean) -> Unit,
     onSetupPin: () -> Unit,
     onChangePin: () -> Unit,
     onLockNow: () -> Unit,
     onRemovePin: () -> Unit
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var serverUrl by remember { mutableStateOf(archive.serverUrl) }
     var serverStatus by remember { mutableStateOf<String?>(null) }
     var checkingServer by remember { mutableStateOf(false) }
     var audioMb by remember { mutableStateOf(archive.getTotalAudioBytes() / (1024f * 1024f)) }
+    var hasStoragePermission by remember { mutableStateOf(SharedAudioStore.hasWritePermission(context)) }
+    var exportedCount by remember(lastExportedAudioPath) {
+        mutableIntStateOf(SharedAudioStore.getExportedCount(context))
+    }
+    var storageFeedback by remember { mutableStateOf<String?>(null) }
+    var syncingAudio by remember { mutableStateOf(false) }
+    val todayFolderPath = remember { SharedAudioStore.getTodayDisplayPath() }
+    val exampleInfo = remember { SharedAudioStore.buildPathInfo(System.currentTimeMillis()) }
+
+    val storagePermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasStoragePermission = granted
+        storageFeedback = if (granted) {
+            "Opslagtoestemming gegeven. Nieuwe opnames worden direct bewaard."
+        } else {
+            "Opslagtoestemming geweigerd. Zonder toestemming kunnen opnames op oudere Android-versies niet in Muziek/Daglog worden gezet."
+        }
+    }
+
     val files = remember {
         archive.transcriptsDir.listFiles()?.sortedByDescending { it.name } ?: emptyList()
     }
@@ -1084,6 +1135,169 @@ private fun FilesAndSettingsTab(
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
                             ) { Text("Stel 2 codes in") }
                         }
+                    }
+
+                    if (pinEnabled && biometricSupported) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = "Vingerafdruk als alternatief",
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 13.sp,
+                                    color = InkLight
+                                )
+                                Text(
+                                    text = "Ontgrendel met je vingerafdruk in plaats van beide pincodes.",
+                                    fontSize = 11.sp,
+                                    color = MutedZinc
+                                )
+                            }
+                            Switch(
+                                checked = biometricEnabled,
+                                onCheckedChange = onToggleBiometric
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Audiobestanden op toestel",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        color = InkLight
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Alle opnames worden automatisch opgeslagen in de Bestanden-app onder:",
+                        fontSize = 12.sp,
+                        color = MutedZinc
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF0B0B0E),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = todayFolderPath,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = AccentOrange
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Bestandsnaam bv. ${exampleInfo.fileName}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = MutedZinc
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (exportedCount > 0) {
+                            "$exportedCount opnames zichtbaar in Muziek/Daglog."
+                        } else {
+                            "Nieuwe blokken van 15 min verschijnen hier direct zonder elkaar te overschrijven."
+                        },
+                        fontSize = 12.sp,
+                        color = MutedZinc
+                    )
+                    if (lastExportedAudioPath.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Laatst bewaard: $lastExportedAudioPath",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = MutedZinc
+                        )
+                    }
+
+                    if (SharedAudioStore.requiresRuntimeWritePermission() && !hasStoragePermission) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = {
+                                storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Geef opslagtoestemming")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                storageFeedback = SharedAudioStore.openArchiveFolder(context)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Open map")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(todayFolderPath))
+                                storageFeedback = "Pad gekopieerd: $todayFolderPath"
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Kopieer pad")
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedButton(
+                        enabled = !syncingAudio && hasStoragePermission,
+                        onClick = {
+                            syncingAudio = true
+                            storageFeedback = "Bestaande opnames overzetten..."
+                            scope.launch {
+                                val count = withContext(Dispatchers.IO) {
+                                    SharedAudioStore.syncExistingClips(context, archive)
+                                }
+                                exportedCount = SharedAudioStore.getExportedCount(context)
+                                syncingAudio = false
+                                storageFeedback = if (count > 0) {
+                                    "$count opnames gekopieerd naar Muziek/Daglog."
+                                } else {
+                                    "Alle bestaande opnames staan al in Muziek/Daglog."
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (syncingAudio) "Overzetten..." else "Zet bestaande opnames in map")
+                    }
+
+                    storageFeedback?.let { msg ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(msg, fontSize = 12.sp, color = MutedZinc)
                     }
                 }
             }

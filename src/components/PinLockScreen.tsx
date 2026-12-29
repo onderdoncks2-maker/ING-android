@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Delete, ShieldCheck } from 'lucide-react';
+import { Delete, Fingerprint, ShieldCheck } from 'lucide-react';
 import {
   CODE1_LENGTH,
   CODE2_LENGTH,
@@ -39,6 +39,8 @@ const KEYPAD_ROWS: Array<Array<{ digit: string; letters: string }>> = [
 interface PinLockScreenProps {
   mode: 'unlock' | 'setup' | 'change';
   isRecordingActive?: boolean;
+  biometricAvailable?: boolean;
+  onBiometricUnlock?: () => Promise<{ ok: boolean; error?: string }>;
   titleOverride?: string;
   subtitleOverride?: string;
   onSuccess: () => void;
@@ -52,6 +54,8 @@ function lengthForStep(step: PinStep): number {
 export const PinLockScreen: React.FC<PinLockScreenProps> = ({
   mode,
   isRecordingActive = false,
+  biometricAvailable = false,
+  onBiometricUnlock,
   titleOverride,
   subtitleOverride,
   onSuccess,
@@ -233,10 +237,28 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
     (step === 'unlock1' || step === 'unlock2'
       ? isRecordingActive
         ? 'Opname loopt op de achtergrond gewoon door.'
+        : biometricAvailable
+        ? 'Gebruik je vingerafdruk of voer beide codes in.'
         : 'Beide codes zijn nodig om Daglog te openen.'
       : step === 'confirmCode1' || step === 'confirmCode2'
       ? `Voer dezelfde ${activeLength} cijfers nog een keer in.`
       : 'Beide codes worden versleuteld lokaal bewaard.');
+
+  const handleBiometricClick = useCallback(async () => {
+    if (!onBiometricUnlock || busy) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await onBiometricUnlock();
+      if (res.ok) {
+        onSuccess();
+      } else if (res.error) {
+        setErrorMsg(res.error);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, onBiometricUnlock, onSuccess]);
 
   return (
     <div className="fixed inset-0 z-50 bg-[#060608] text-zinc-100 flex flex-col items-center justify-between px-6 py-10 pt-safe pb-safe select-none">
@@ -320,6 +342,17 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
                 className="px-3 py-2 text-xs font-medium text-zinc-400 hover:text-zinc-200 cursor-pointer"
               >
                 Annuleer
+              </button>
+            ) : mode === 'unlock' && biometricAvailable && onBiometricUnlock ? (
+              <button
+                type="button"
+                onClick={() => void handleBiometricClick()}
+                disabled={busy}
+                aria-label="Ontgrendel met vingerafdruk"
+                title="Ontgrendel met vingerafdruk"
+                className="w-14 h-14 rounded-full bg-[#FF6200]/15 hover:bg-[#FF6200]/25 text-[#FF6200] flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Fingerprint className="w-7 h-7 stroke-[1.75]" />
               </button>
             ) : (
               <ShieldCheck className="w-6 h-6 text-[#FF6200]/70" aria-hidden="true" />

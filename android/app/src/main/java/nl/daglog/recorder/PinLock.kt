@@ -39,6 +39,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.runtime.LaunchedEffect
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import java.security.MessageDigest
 import java.security.SecureRandom
 
@@ -48,6 +54,7 @@ object PinStore {
     private const val KEY_HASH_1 = "pin_hash_1"
     private const val KEY_SALT_2 = "pin_salt_2"
     private const val KEY_HASH_2 = "pin_hash_2"
+    private const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
 
     const val CODE1_LENGTH = 6
     const val CODE2_LENGTH = 8
@@ -95,9 +102,72 @@ object PinStore {
         return hash(code2, salt, "2") == expected
     }
 
+    fun isBiometricEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_BIOMETRIC_ENABLED, true)
+    }
+
+    fun setBiometricEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_BIOMETRIC_ENABLED, enabled)
+            .apply()
+    }
+
     fun clearPin(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
         context.getSharedPreferences("daglog_pin_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    }
+}
+
+object BiometricHelper {
+    private const val ALLOWED_AUTHENTICATORS =
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK
+
+    fun canAuthenticate(context: Context): Boolean {
+        val manager = BiometricManager.from(context)
+        return manager.canAuthenticate(ALLOWED_AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    fun promptUnlock(
+        activity: FragmentActivity,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val executor = ContextCompat.getMainExecutor(activity)
+        val prompt = BiometricPrompt(
+            activity,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    super.onAuthenticationSucceeded(result)
+                    onSuccess()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    super.onAuthenticationError(errorCode, errString)
+                    if (errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                        errorCode != BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        onError(errString.toString())
+                    }
+                }
+            }
+        )
+
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Ontgrendel Daglog")
+            .setSubtitle("Gebruik je vingerafdruk als alternatief voor beide pincodes")
+            .setNegativeButtonText("Gebruik pincodes")
+            .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
+            .build()
+
+        runCatching {
+            prompt.authenticate(info)
+        }.onFailure { err ->
+            onError(err.message ?: "Vingerafdruk niet beschikbaar.")
+        }
     }
 }
 
@@ -115,6 +185,8 @@ private val KeypadRows = listOf(
 fun PinLockScreen(
     mode: PinMode,
     isRecordingActive: Boolean,
+    biometricAvailable: Boolean = false,
+    onRequestBiometric: (() -> Unit)? = null,
     onVerifyCode1: (String) -> Boolean,
     onVerifyCode2: (String) -> Boolean,
     onSavePins: (String, String) -> Unit,
@@ -138,8 +210,16 @@ fun PinLockScreen(
     var pendingCode1 by remember { mutableStateOf("") }
     var pendingCode2 by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var autoPrompted by remember(mode) { mutableStateOf(false) }
 
     val activeLength = if (step.endsWith("2")) PinStore.CODE2_LENGTH else PinStore.CODE1_LENGTH
+
+    LaunchedEffect(mode, biometricAvailable) {
+        if (mode == PinMode.UNLOCK && biometricAvailable && onRequestBiometric != null && !autoPrompted) {
+            autoPrompted = true
+            onRequestBiometric()
+        }
+    }
 
     fun onDigitPressed(d: String) {
         if (digits.length >= activeLength) return
@@ -345,17 +425,37 @@ fun PinLockScreen(
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 Box(modifier = Modifier.size(76.dp), contentAlignment = Alignment.Center) {
-                    if (onCancel != null) {
-                        TextButton(onClick = onCancel) {
-                            Text("Annuleer", color = muted, fontSize = 12.sp)
+                    when {
+                        onCancel != null -> {
+                            TextButton(onClick = onCancel) {
+                                Text("Annuleer", color = muted, fontSize = 12.sp)
+                            }
                         }
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.Shield,
-                            contentDescription = null,
-                            tint = orange.copy(alpha = 0.7f),
-                            modifier = Modifier.size(22.dp)
-                        )
+                        mode == PinMode.UNLOCK && biometricAvailable && onRequestBiometric != null -> {
+                            Box(
+                                modifier = Modifier
+                                    .size(60.dp)
+                                    .clip(CircleShape)
+                                    .background(orange.copy(alpha = 0.14f))
+                                    .clickable { onRequestBiometric() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Fingerprint,
+                                    contentDescription = "Ontgrendel met vingerafdruk",
+                                    tint = orange,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            }
+                        }
+                        else -> {
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = null,
+                                tint = orange.copy(alpha = 0.7f),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
 

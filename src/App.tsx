@@ -16,6 +16,7 @@ import {
   formatDutchDate,
   formatHourRange,
   formatShortTime,
+  getAudioClip,
   getLocalDateKey,
   getLocalHourKey,
   getSegmentHourKey,
@@ -52,11 +53,22 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { AudioPlayerBar, type ActivePlaybackTarget } from './components/AudioFragmentPlayer';
 import { PinLockScreen } from './components/PinLockScreen';
 import {
+  authenticateBiometricUnlock,
+  clearBiometricUnlock,
   clearPin,
   getAutoLockOnHide,
   hasPinConfigured,
+  isBiometricEnabled,
+  isBiometricSupported,
+  registerBiometricUnlock,
   setAutoLockOnHide,
 } from './lib/pinLock';
+import {
+  downloadAudioClipBlob,
+  pickAudioArchiveDirectory,
+  saveClipToDirectory,
+  type DirectoryHandleLike,
+} from './lib/audioArchive';
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -98,6 +110,7 @@ export default function App() {
   const [lastNotice, setLastNotice] = useState<string | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [autoSaveHandle, setAutoSaveHandle] = useState<FileHandleLike | null>(null);
+  const [audioArchiveDir, setAudioArchiveDir] = useState<DirectoryHandleLike | null>(null);
   const [queueTrigger, setQueueTrigger] = useState(0);
   const [activePlayback, setActivePlayback] = useState<ActivePlaybackTarget | null>(null);
   const [pendingHourExports, setPendingHourExports] = useState<string[]>([]);
@@ -106,6 +119,8 @@ export default function App() {
   const [autoLockEnabled, setAutoLockEnabled] = useState<boolean>(() => getAutoLockOnHide());
   const [isLocked, setIsLocked] = useState<boolean>(() => hasPinConfigured());
   const [pinModalMode, setPinModalMode] = useState<'setup' | 'change' | null>(null);
+  const [biometricSupported, setBiometricSupported] = useState(false);
+  const [biometricEnabled, setBiometricEnabled] = useState<boolean>(() => isBiometricEnabled());
 
   const isOnline = useOnlineStatus();
 
@@ -116,6 +131,7 @@ export default function App() {
   const retryTimerRef = useRef<number | null>(null);
   const settingsRef = useRef(settings);
   const autoSaveHandleRef = useRef<FileHandleLike | null>(null);
+  const audioArchiveDirRef = useRef<DirectoryHandleLike | null>(null);
 
   useEffect(() => {
     speakersRef.current = speakers;
@@ -138,6 +154,20 @@ export default function App() {
   useEffect(() => {
     autoSaveHandleRef.current = autoSaveHandle;
   }, [autoSaveHandle]);
+
+  useEffect(() => {
+    audioArchiveDirRef.current = audioArchiveDir;
+  }, [audioArchiveDir]);
+
+  useEffect(() => {
+    let active = true;
+    void isBiometricSupported().then((supported) => {
+      if (active) setBiometricSupported(supported);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -223,7 +253,17 @@ export default function App() {
     } catch {
       // Ignore IndexedDB quota errors without interrupting transcription
     }
-  }, []);
+
+    const dirHandle = audioArchiveDirRef.current;
+    if (dirHandle) {
+      try {
+        const savedPath = await saveClipToDirectory(dirHandle, clip);
+        showNotice(`Audio bewaard: ${savedPath}`);
+      } catch {
+        setErrorMessage('Kon audiobestand niet automatisch opslaan in de gekozen map.');
+      }
+    }
+  }, [showNotice]);
 
   const enqueueChunk = useCallback(
     async (chunk: PendingChunk) => {
@@ -933,13 +973,17 @@ export default function App() {
               audioClipMeta={audioClipMeta}
               queue={queue}
               autoSaveFileName={autoSaveHandle?.name || null}
+              audioArchiveDirName={audioArchiveDir?.name || null}
               pinEnabled={pinEnabled}
               autoLockEnabled={autoLockEnabled}
+              biometricSupported={biometricSupported}
+              biometricEnabled={biometricEnabled}
               onSetupPin={() => setPinModalMode('setup')}
               onChangePin={() => setPinModalMode('change')}
               onRemovePin={() => {
                 clearPin();
                 setPinEnabled(false);
+                setBiometricEnabled(false);
                 setIsLocked(false);
                 showNotice('Toegangscode verwijderd');
               }}
@@ -947,9 +991,55 @@ export default function App() {
                 setAutoLockEnabled(enabled);
                 setAutoLockOnHide(enabled);
               }}
+              onToggleBiometric={() => {
+                if (biometricEnabled) {
+                  clearBiometricUnlock();
+                  setBiometricEnabled(false);
+                  showNotice('Vingerafdruk uitgeschakeld');
+                } else {
+                  void registerBiometricUnlock().then((res) => {
+                    if (res.ok) {
+                      setBiometricEnabled(true);
+                      showNotice('Vingerafdruk geactiveerd');
+                    } else if (res.error) {
+                      setErrorMessage(res.error);
+                    }
+                  });
+                }
+              }}
               onLockNow={() => setIsLocked(true)}
               onPickAutoSaveFile={handlePickAutoSaveFile}
               onClearAutoSaveFile={() => setAutoSaveHandle(null)}
+              onPickAudioArchiveDir={() => {
+                void pickAudioArchiveDirectory().then((handle) => {
+                  if (handle) {
+                    audioArchiveDirRef.current = handle;
+                    setAudioArchiveDir(handle);
+                    showNotice(`Audiomap gekoppeld: ${handle.name}/Daglog`);
+                  }
+                });
+              }}
+              onClearAudioArchiveDir={() => {
+                audioArchiveDirRef.current = null;
+                setAudioArchiveDir(null);
+              }}
+              onDownloadHourAudio={(hourKey) => {
+                const matching = audioClipMeta
+                  .filter((c) => c.hourKey === hourKey)
+                  .sort((a, b) => a.startTimeIso.localeCompare(b.startTimeIso));
+                if (matching.length === 0) return;
+                void (async () => {
+                  for (const meta of matching) {
+                    const clip = await getAudioClip(meta.id);
+                    if (clip) {
+                      downloadAudioClipBlob(clip);
+                    }
+                  }
+                  showNotice(
+                    `${matching.length} ${matching.length === 1 ? 'audiobestand' : 'audiobestanden'} gedownload`
+                  );
+                })();
+              }}
               onRetryQueue={handleRetryQueue}
               onRemoveQueueItem={handleRemoveQueueItem}
               onClearAudioOnly={handleClearAudioOnly}
@@ -971,11 +1061,13 @@ export default function App() {
         </div>
       )}
 
-      {/* 5-Digit PIN Lock Overlay (never interrupts ongoing recording) */}
+      {/* Dual PIN / Fingerprint Lock Overlay (never interrupts ongoing recording) */}
       {isLocked && pinEnabled && (
         <PinLockScreen
           mode="unlock"
           isRecordingActive={recorder.status === 'recording'}
+          biometricAvailable={biometricSupported && biometricEnabled}
+          onBiometricUnlock={authenticateBiometricUnlock}
           onSuccess={() => setIsLocked(false)}
         />
       )}
