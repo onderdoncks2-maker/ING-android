@@ -739,7 +739,7 @@ private fun FilesAndSettingsTab(
         items(files, key = { it.name }) { file: File ->
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = Color.White,
+                color = SurfaceCard,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
