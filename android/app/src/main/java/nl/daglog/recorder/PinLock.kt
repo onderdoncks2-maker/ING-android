@@ -43,40 +43,61 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 object PinStore {
-    private const val PREFS = "daglog_pin_prefs"
-    private const val KEY_SALT = "pin_salt"
-    private const val KEY_HASH = "pin_hash"
+    private const val PREFS = "daglog_pin_prefs_v2"
+    private const val KEY_SALT_1 = "pin_salt_1"
+    private const val KEY_HASH_1 = "pin_hash_1"
+    private const val KEY_SALT_2 = "pin_salt_2"
+    private const val KEY_HASH_2 = "pin_hash_2"
 
-    private fun hash(pin: String, salt: String): String {
+    const val CODE1_LENGTH = 6
+    const val CODE2_LENGTH = 8
+
+    private fun hash(pin: String, salt: String, slot: String): String {
         val md = MessageDigest.getInstance("SHA-256")
-        val bytes = md.digest("$salt:$pin:daglog".toByteArray(Charsets.UTF_8))
+        val bytes = md.digest("$salt:$slot:$pin:daglog".toByteArray(Charsets.UTF_8))
         return Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    private fun generateSalt(): String {
+        val saltBytes = ByteArray(16)
+        SecureRandom().nextBytes(saltBytes)
+        return Base64.encodeToString(saltBytes, Base64.NO_WRAP)
     }
 
     fun hasPin(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return prefs.contains(KEY_HASH) && prefs.contains(KEY_SALT)
+        return prefs.contains(KEY_HASH_1) && prefs.contains(KEY_SALT_1) &&
+            prefs.contains(KEY_HASH_2) && prefs.contains(KEY_SALT_2)
     }
 
-    fun savePin(context: Context, pin: String) {
-        val saltBytes = ByteArray(16)
-        SecureRandom().nextBytes(saltBytes)
-        val salt = Base64.encodeToString(saltBytes, Base64.NO_WRAP)
+    fun savePins(context: Context, code1: String, code2: String) {
+        val salt1 = generateSalt()
+        val salt2 = generateSalt()
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_SALT, salt)
-            .putString(KEY_HASH, hash(pin, salt))
+            .putString(KEY_SALT_1, salt1)
+            .putString(KEY_HASH_1, hash(code1, salt1, "1"))
+            .putString(KEY_SALT_2, salt2)
+            .putString(KEY_HASH_2, hash(code2, salt2, "2"))
             .apply()
     }
 
-    fun verifyPin(context: Context, pin: String): Boolean {
+    fun verifyCode1(context: Context, code1: String): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val salt = prefs.getString(KEY_SALT, null) ?: return false
-        val expected = prefs.getString(KEY_HASH, null) ?: return false
-        return hash(pin, salt) == expected
+        val salt = prefs.getString(KEY_SALT_1, null) ?: return false
+        val expected = prefs.getString(KEY_HASH_1, null) ?: return false
+        return hash(code1, salt, "1") == expected
+    }
+
+    fun verifyCode2(context: Context, code2: String): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val salt = prefs.getString(KEY_SALT_2, null) ?: return false
+        val expected = prefs.getString(KEY_HASH_2, null) ?: return false
+        return hash(code2, salt, "2") == expected
     }
 
     fun clearPin(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+        context.getSharedPreferences("daglog_pin_prefs", Context.MODE_PRIVATE).edit().clear().apply()
     }
 }
 
@@ -94,99 +115,148 @@ private val KeypadRows = listOf(
 fun PinLockScreen(
     mode: PinMode,
     isRecordingActive: Boolean,
-    onVerify: (String) -> Boolean,
-    onSaveNew: (String) -> Unit,
+    onVerifyCode1: (String) -> Boolean,
+    onVerifyCode2: (String) -> Boolean,
+    onSavePins: (String, String) -> Unit,
     onUnlocked: () -> Unit,
     onCancel: (() -> Unit)? = null
 ) {
     val bg = Color(0xFF060608)
     val orange = Color(0xFFFF6200)
     val muted = Color(0xFF91919A)
-    val pinLen = 5
 
     var step by remember(mode) {
         mutableStateOf(
             when (mode) {
-                PinMode.UNLOCK -> "unlock"
-                PinMode.CHANGE -> "verifyOld"
-                PinMode.SETUP -> "enterNew"
+                PinMode.UNLOCK -> "unlock1"
+                PinMode.CHANGE -> "verifyOld1"
+                PinMode.SETUP -> "newCode1"
             }
         )
     }
     var digits by remember { mutableStateOf("") }
-    var pendingNew by remember { mutableStateOf("") }
+    var pendingCode1 by remember { mutableStateOf("") }
+    var pendingCode2 by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
+    val activeLength = if (step.endsWith("2")) PinStore.CODE2_LENGTH else PinStore.CODE1_LENGTH
+
     fun onDigitPressed(d: String) {
-        if (digits.length >= pinLen) return
+        if (digits.length >= activeLength) return
         errorMsg = null
         val next = digits + d
         digits = next
-        if (next.length == pinLen) {
+        if (next.length == activeLength) {
             when (step) {
-                "unlock" -> {
-                    if (onVerify(next)) {
+                "unlock1" -> {
+                    if (onVerifyCode1(next)) {
+                        digits = ""
+                        step = "unlock2"
+                    } else {
+                        errorMsg = "Code 1 is onjuist. Probeer opnieuw."
+                        digits = ""
+                    }
+                }
+                "unlock2" -> {
+                    if (onVerifyCode2(next)) {
                         digits = ""
                         onUnlocked()
                     } else {
-                        errorMsg = "Onjuiste code. Probeer opnieuw."
+                        errorMsg = "Code 2 is onjuist. Begin opnieuw bij code 1."
                         digits = ""
+                        step = "unlock1"
                     }
                 }
-                "verifyOld" -> {
-                    if (onVerify(next)) {
+                "verifyOld1" -> {
+                    if (onVerifyCode1(next)) {
                         digits = ""
-                        step = "enterNew"
+                        step = "verifyOld2"
                     } else {
-                        errorMsg = "Huidige code klopt niet."
+                        errorMsg = "Huidige code 1 klopt niet."
                         digits = ""
                     }
                 }
-                "enterNew" -> {
-                    pendingNew = next
+                "verifyOld2" -> {
+                    if (onVerifyCode2(next)) {
+                        digits = ""
+                        step = "newCode1"
+                    } else {
+                        errorMsg = "Huidige code 2 klopt niet. Begin opnieuw bij code 1."
+                        digits = ""
+                        step = "verifyOld1"
+                    }
+                }
+                "newCode1" -> {
+                    pendingCode1 = next
                     digits = ""
-                    step = "confirmNew"
+                    step = "confirmCode1"
                 }
-                "confirmNew" -> {
-                    if (next == pendingNew) {
-                        onSaveNew(next)
+                "confirmCode1" -> {
+                    if (next == pendingCode1) {
+                        digits = ""
+                        step = "newCode2"
+                    } else {
+                        errorMsg = "Code 1 komt niet overeen. Kies opnieuw."
+                        pendingCode1 = ""
+                        digits = ""
+                        step = "newCode1"
+                    }
+                }
+                "newCode2" -> {
+                    pendingCode2 = next
+                    digits = ""
+                    step = "confirmCode2"
+                }
+                "confirmCode2" -> {
+                    if (next == pendingCode2) {
+                        onSavePins(pendingCode1, next)
                         digits = ""
                         onUnlocked()
                     } else {
-                        errorMsg = "Codes komen niet overeen. Kies opnieuw."
-                        pendingNew = ""
+                        errorMsg = "Code 2 komt niet overeen. Kies opnieuw."
+                        pendingCode2 = ""
                         digits = ""
-                        step = "enterNew"
+                        step = "newCode2"
                     }
                 }
             }
         }
     }
 
+    val stepBadge = if (step.endsWith("2")) "STAP 2 VAN 2 · 8 CIJFERS" else "STAP 1 VAN 2 · 6 CIJFERS"
+
     val title = when (step) {
-        "unlock" -> "Voer je toegangscode in"
-        "verifyOld" -> "Huidige code invoeren"
-        "enterNew" -> "Kies een 5-cijferige code"
-        else -> "Bevestig je nieuwe code"
+        "unlock1" -> "Voer code 1 in (6 cijfers)"
+        "unlock2" -> "Voer code 2 in (8 cijfers)"
+        "verifyOld1" -> "Huidige code 1 invoeren"
+        "verifyOld2" -> "Huidige code 2 invoeren"
+        "newCode1" -> "Kies code 1 (6 cijfers)"
+        "confirmCode1" -> "Bevestig code 1 (6 cijfers)"
+        "newCode2" -> "Kies code 2 (8 cijfers)"
+        else -> "Bevestig code 2 (8 cijfers)"
     }
 
     val subtitle = when {
-        step == "unlock" && isRecordingActive -> "Opname loopt op de achtergrond gewoon door."
-        step == "unlock" -> "Daglog is vergrendeld."
-        step == "confirmNew" -> "Voer dezelfde 5 cijfers nog een keer in."
-        else -> "Deze code wordt versleuteld lokaal bewaard."
+        (step == "unlock1" || step == "unlock2") && isRecordingActive ->
+            "Opname loopt op de achtergrond gewoon door."
+        step == "unlock1" || step == "unlock2" ->
+            "Beide codes zijn nodig om Daglog te openen."
+        step == "confirmCode1" || step == "confirmCode2" ->
+            "Voer dezelfde $activeLength cijfers nog een keer in."
+        else ->
+            "Beide codes worden versleuteld lokaal bewaard."
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(bg)
-            .padding(horizontal = 24.dp, vertical = 42.dp),
+            .padding(horizontal = 20.dp, vertical = 40.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
             Box(
                 modifier = Modifier
                     .size(64.dp)
@@ -218,14 +288,16 @@ fun PinLockScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(18.dp))
+            Text(stepBadge, color = orange, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
+            Spacer(modifier = Modifier.height(6.dp))
             Text(title, color = Color(0xFFF4F4F5), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             Spacer(modifier = Modifier.height(6.dp))
             Text(subtitle, color = muted, fontSize = 12.sp)
 
-            Spacer(modifier = Modifier.height(28.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                repeat(pinLen) { idx ->
+            Spacer(modifier = Modifier.height(26.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(if (activeLength > 6) 10.dp else 14.dp)) {
+                repeat(activeLength) { idx ->
                     val filled = idx < digits.length
                     Box(
                         modifier = Modifier

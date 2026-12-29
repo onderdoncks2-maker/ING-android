@@ -729,7 +729,7 @@ export default function App() {
               }}
               className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
               aria-label={pinEnabled ? 'Vergrendel app' : 'Stel toegangscode in'}
-              title={pinEnabled ? 'Vergrendel app' : 'Stel 5-cijferige code in'}
+              title={pinEnabled ? 'Vergrendel app' : 'Stel 2 codes in (6 + 8 cijfers)'}
             >
               <Lock className="w-4 h-4" />
             </button>

@@ -349,8 +349,9 @@ private fun DaglogScreen(archive: LocalArchive) {
         PinLockScreen(
             mode = PinMode.UNLOCK,
             isRecordingActive = snapshot.runState == RecorderRunState.RECORDING,
-            onVerify = { PinStore.verifyPin(context, it) },
-            onSaveNew = { PinStore.savePin(context, it) },
+            onVerifyCode1 = { PinStore.verifyCode1(context, it) },
+            onVerifyCode2 = { PinStore.verifyCode2(context, it) },
+            onSavePins = { c1, c2 -> PinStore.savePins(context, c1, c2) },
             onUnlocked = { isLocked = false }
         )
     }
@@ -359,8 +360,9 @@ private fun DaglogScreen(archive: LocalArchive) {
         PinLockScreen(
             mode = mode,
             isRecordingActive = snapshot.runState == RecorderRunState.RECORDING,
-            onVerify = { PinStore.verifyPin(context, it) },
-            onSaveNew = { PinStore.savePin(context, it) },
+            onVerifyCode1 = { PinStore.verifyCode1(context, it) },
+            onVerifyCode2 = { PinStore.verifyCode2(context, it) },
+            onSavePins = { c1, c2 -> PinStore.savePins(context, c1, c2) },
             onUnlocked = {
                 pinEnabled = true
                 pinModalMode = null
@@ -1041,7 +1043,7 @@ private fun FilesAndSettingsTab(
                     Text("App vergrendelen met code", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = if (pinEnabled) "Beveiligd met een 5-cijferige code." else "Stel een 5-cijferige code in voor extra privacy.",
+                        text = if (pinEnabled) "Beveiligd met 2 codes (6 en 8 cijfers)." else "Stel 2 codes in (eerst 6, dan 8 cijfers) voor extra privacy.",
                         fontSize = 12.sp,
                         color = MutedZinc
                     )
@@ -1058,7 +1060,7 @@ private fun FilesAndSettingsTab(
                             Button(
                                 onClick = onSetupPin,
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
-                            ) { Text("Stel code in") }
+                            ) { Text("Stel 2 codes in") }
                         }
                     }
                 }
@@ -1134,7 +1136,7 @@ private fun FilesAndSettingsTab(
                         Text("Live sprekerscheck (15s)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Controleert elke 15 sec wie er spreekt zodra er sprekers bekend zijn. Gebruikt iets meer batterij en data.",
+                            text = "Transcript wordt standaard elke 20 sec direct geschreven (15 sec met deze optie aan) en blijft netjes per uur gebundeld.",
                             fontSize = 12.sp,
                             color = MutedZinc
                         )

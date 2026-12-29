@@ -468,8 +468,8 @@ export const FilesView: React.FC<FilesViewProps> = ({
               </h3>
               <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
                 {pinEnabled
-                  ? 'Beveiligd met een 5-cijferige code. Opnames blijven gewoon doorlopen tijdens vergrendeling.'
-                  : 'Stel een 5-cijferige toegangscode in zodat niemand zomaar je gesprekken kan openen.'}
+                  ? 'Beveiligd met 2 codes (6 en 8 cijfers). Opnames blijven gewoon doorlopen tijdens vergrendeling.'
+                  : 'Stel 2 toegangscodes in (eerst 6, dan 8 cijfers) zodat niemand zomaar je gesprekken kan openen.'}
               </p>
             </div>
           </div>
@@ -505,7 +505,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 onClick={onSetupPin}
                 className="min-h-[40px] px-4 rounded-xl bg-orange-600 text-white text-xs font-medium hover:bg-orange-700 cursor-pointer"
               >
-                Stel 5-cijferige code in
+                Stel 2 codes in (6 + 8)
               </button>
             )}
           </div>

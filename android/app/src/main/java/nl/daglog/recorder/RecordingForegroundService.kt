@@ -250,13 +250,13 @@ class RecordingForegroundService : Service() {
 
                 val nowHourKey = LocalArchive.hourKeyFor(System.currentTimeMillis())
                 val fastLive = archive.liveSpeakerMode && archive.loadSpeakers().isNotEmpty()
-                val maxChunkSec = if (fastLive) 15L else archive.chunkMinutes * 60L
+                val maxChunkSec = if (fastLive) 15L else archive.chunkSeconds.toLong()
 
                 if (nowHourKey != activeHourKey) {
                     val finishedRange = LocalArchive.formatHourRange(activeHourKey)
                     rotateChunk("Uurblok $finishedRange afgerond")
                 } else if (activeChunkSeconds >= maxChunkSec) {
-                    rotateChunk(if (fastLive) "Live sprekerscheck uitgevoerd" else "Blok doorgestuurd voor transcriptie")
+                    rotateChunk(if (fastLive) "Live sprekerscheck uitgevoerd" else "Transcript wordt direct bijgeschreven...")
                 } else {
                     _snapshot.value = _snapshot.value.copy(
                         elapsedSeconds = totalElapsedSeconds,

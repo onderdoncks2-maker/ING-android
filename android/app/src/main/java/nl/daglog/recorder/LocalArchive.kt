@@ -34,10 +34,10 @@ class LocalArchive(context: Context) {
             prefs.edit().putString("server_url", value.trim().trimEnd('/')).apply()
         }
 
-    var chunkMinutes: Int
-        get() = prefs.getInt("chunk_minutes", 5).coerceIn(1, 15)
+    var chunkSeconds: Int
+        get() = prefs.getInt("chunk_seconds", 20).coerceIn(10, 300)
         set(value) {
-            prefs.edit().putInt("chunk_minutes", value.coerceIn(1, 15)).apply()
+            prefs.edit().putInt("chunk_seconds", value.coerceIn(10, 300)).apply()
         }
 
     var languageHint: String
