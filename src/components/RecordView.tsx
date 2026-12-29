@@ -14,7 +14,8 @@ import {
   AlertCircle,
   Clock,
 } from 'lucide-react';
-import type { RecorderSettings } from '../types';
+import type { RecorderSettings, SpeakerProfile } from '../types';
+import type { LiveSpeakerState } from '../hooks/useContinuousRecorder';
 import { formatDuration, formatTimer } from '../lib/storage';
 import { supportsFileSystemAccess } from '../lib/export';
 
@@ -24,6 +25,10 @@ interface RecordViewProps {
   chunkSeconds: number;
   secondsToNextHour: number;
   bars: number[];
+  estimatedDb: number;
+  peakDb: number;
+  liveSpeaker: LiveSpeakerState | null;
+  knownSpeakers: SpeakerProfile[];
   wakeLockActive: boolean;
   skippedSilentChunks: number;
   todaySeconds: number;
@@ -57,6 +62,10 @@ export const RecordView: React.FC<RecordViewProps> = ({
   chunkSeconds,
   secondsToNextHour,
   bars,
+  estimatedDb,
+  peakDb,
+  liveSpeaker,
+  knownSpeakers,
   wakeLockActive,
   skippedSilentChunks,
   todaySeconds,
@@ -154,26 +163,120 @@ export const RecordView: React.FC<RecordViewProps> = ({
           </p>
         </div>
 
-        {/* Live Waveform */}
-        <div
-          className="mt-6 h-16 flex items-center justify-center gap-[3px] px-2"
-          aria-hidden="true"
-        >
-          {bars.map((value, idx) => (
-            <div
-              key={idx}
-              className={`w-1.5 rounded-full transition-transform duration-75 ${
-                isActive
-                  ? 'bg-orange-600 dark:bg-orange-500'
-                  : 'bg-zinc-200 dark:bg-zinc-800'
-              }`}
-              style={{
-                height: '100%',
-                transform: `scaleY(${isActive ? Math.max(0.1, value) : 0.1})`,
-              }}
-            />
-          ))}
-        </div>
+        {/* Live Waveform + Geluidsniveau */}
+        {(() => {
+          const avgLevel =
+            isActive && bars.length > 0
+              ? bars.reduce((sum, v) => sum + v, 0) / bars.length
+              : 0;
+          const peakLevel = isActive && bars.length > 0 ? Math.max(...bars) : 0;
+          const displayLevel = Math.min(1, peakLevel * 0.65 + avgLevel * 0.35);
+          const loudness = !isActive
+            ? { label: isPaused ? 'Gepauzeerd' : 'Geen microfoon actief', color: 'text-zinc-500 dark:text-zinc-400', dot: 'bg-zinc-400 dark:bg-zinc-600' }
+            : displayLevel < 0.14
+            ? { label: 'Stil', color: 'text-zinc-500 dark:text-zinc-400', dot: 'bg-zinc-500' }
+            : displayLevel < 0.38
+            ? { label: 'Zacht geluid', color: 'text-amber-600 dark:text-amber-400', dot: 'bg-amber-400' }
+            : displayLevel < 0.72
+            ? { label: 'Normaal geluid', color: 'text-orange-600 dark:text-orange-400', dot: 'bg-orange-500' }
+            : { label: 'Hard geluid', color: 'text-red-600 dark:text-red-400', dot: 'bg-red-500' };
+
+          return (
+            <div className="mt-6">
+              <div
+                className="h-16 flex items-center justify-center gap-[3px] px-2"
+                aria-hidden="true"
+              >
+                {bars.map((value, idx) => {
+                  const barColor = !isActive
+                    ? 'bg-zinc-200 dark:bg-zinc-800'
+                    : value < 0.16
+                    ? 'bg-zinc-400 dark:bg-zinc-700'
+                    : value < 0.4
+                    ? 'bg-amber-400 dark:bg-amber-400'
+                    : value < 0.72
+                    ? 'bg-orange-600 dark:bg-orange-500'
+                    : 'bg-red-500 dark:bg-red-500';
+                  return (
+                    <div
+                      key={idx}
+                      className={`w-1.5 rounded-full transition-transform duration-75 ${barColor}`}
+                      style={{
+                        height: '100%',
+                        transform: `scaleY(${isActive ? Math.max(0.1, value) : 0.1})`,
+                      }}
+                    />
+                  );
+                })}
+              </div>
+
+              <div className="mt-2.5 flex items-center justify-between gap-3 px-1">
+                <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${loudness.color}`}>
+                  <span className={`w-2 h-2 rounded-full ${loudness.dot}`} />
+                  {loudness.label}
+                </span>
+                <div className="flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
+                  <span className="font-mono font-medium text-zinc-900 dark:text-zinc-100">
+                    {isActive ? `~${estimatedDb} dB` : '-- dB'}
+                  </span>
+                  {peakDb > 0 && (
+                    <span className="font-mono text-zinc-500 dark:text-zinc-400">
+                      (piek ~{peakDb})
+                    </span>
+                  )}
+                  <div className="w-20 h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-100 ${
+                        displayLevel < 0.38
+                          ? 'bg-amber-400'
+                          : displayLevel < 0.72
+                          ? 'bg-orange-500'
+                          : 'bg-red-500'
+                      }`}
+                      style={{ width: `${Math.round(displayLevel * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {isActive && (
+                <div className="mt-3 rounded-xl bg-zinc-100 dark:bg-zinc-950/70 border border-zinc-200/70 dark:border-zinc-800 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                  {knownSpeakers.length === 0 ? (
+                    <span className="text-zinc-500 dark:text-zinc-400">
+                      Live sprekerherkenning start zodra er sprekers in je lijst staan.
+                    </span>
+                  ) : liveSpeaker ? (
+                    <>
+                      <span className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200 min-w-0">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{
+                            backgroundColor:
+                              knownSpeakers.find((s) => s.id === liveSpeaker.speakerId)?.color ||
+                              '#f97316',
+                          }}
+                        />
+                        <span className="truncate">
+                          Aan het woord:{' '}
+                          <strong className="font-semibold text-zinc-900 dark:text-zinc-50">
+                            {liveSpeaker.speakerLabel}
+                          </strong>
+                        </span>
+                      </span>
+                      <span className="text-[11px] text-zinc-500 dark:text-zinc-400 shrink-0">
+                        {liveSpeaker.confidence}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="text-zinc-500 dark:text-zinc-400">
+                      Luisteren naar bekende sprekers…
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Chunk Progress Hairline */}
         <div className="mt-3 h-1 w-full rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden">

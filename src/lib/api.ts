@@ -93,3 +93,37 @@ export async function requestDaySummary(params: {
 
   return (await response.json()) as Omit<DaySummary, 'dateKey' | 'generatedAt'>;
 }
+
+export interface LiveSpeakerResponseDTO {
+  isSpeechDetected: boolean;
+  speakerId: string;
+  speakerLabel: string;
+  confidence: 'hoog' | 'gemiddeld' | 'laag';
+}
+
+export async function identifyLiveSpeaker(params: {
+  blob: Blob;
+  mimeType: string;
+  knownSpeakers: SpeakerProfile[];
+}): Promise<LiveSpeakerResponseDTO> {
+  const audioBase64 = await blobToBase64(params.blob);
+  const response = await fetch('/api/identify-speaker', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      audioBase64,
+      mimeType: params.mimeType,
+      knownSpeakers: params.knownSpeakers.map((s) => ({
+        id: s.id,
+        name: s.name,
+        voiceProfile: s.voiceProfile,
+      })),
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Kon live spreker niet bepalen (${response.status}).`);
+  }
+
+  return (await response.json()) as LiveSpeakerResponseDTO;
+}

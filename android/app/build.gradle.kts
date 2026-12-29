@@ -8,28 +8,57 @@ android {
     namespace = "nl.daglog.recorder"
     compileSdk = 35
 
+    val envVersionCode = System.getenv("DAGLOG_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+    val envVersionName = System.getenv("DAGLOG_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+
+    val ksPath = System.getenv("DAGLOG_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val ksFile = ksPath?.let { file(it) }?.takeIf { it.exists() }
+    val ksPass = System.getenv("DAGLOG_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    val keyAliasEnv = System.getenv("DAGLOG_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    val keyPass = System.getenv("DAGLOG_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    val hasPersistentKeystore = ksFile != null && ksPass != null && keyAliasEnv != null && keyPass != null
+
     defaultConfig {
         applicationId = "nl.daglog.recorder"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = envVersionCode
+        versionName = envVersionName
 
         // Standaardbackend-URL (pas aan in de app-instellingen naar jouw gepubliceerde Daglog-URL)
         buildConfigField(
             "String",
             "DEFAULT_SERVER_URL",
-            "\"https://ais-pre-dgggroycby6cb5ynqq6dsa-981124323664.europe-west2.run.app\""
+            "\"https://daglog.ai.studio\""
         )
     }
 
+    signingConfigs {
+        if (hasPersistentKeystore) {
+            create("persistent") {
+                storeFile = ksFile
+                storePassword = ksPass
+                keyAlias = keyAliasEnv
+                keyPassword = keyPass
+            }
+        }
+    }
+
     buildTypes {
+        getByName("debug") {
+            if (hasPersistentKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasPersistentKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
         }
     }
 

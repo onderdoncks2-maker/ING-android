@@ -35,7 +35,13 @@ data class ServiceSnapshot(
     val elapsedSeconds: Long = 0L,
     val currentHourKey: String = "",
     val queueCount: Int = 0,
-    val lastStatus: String = "Klaar om op te nemen"
+    val lastStatus: String = "Klaar om op te nemen",
+    val currentLevel: Float = 0f,
+    val currentDb: Int = 0,
+    val peakDb: Int = 0,
+    val activeSpeakerName: String = "",
+    val activeSpeakerColorHex: Long = 0xFFFF6200,
+    val waveformBars: List<Float> = List(28) { 0.08f }
 )
 
 class RecordingForegroundService : Service() {
@@ -45,6 +51,7 @@ class RecordingForegroundService : Service() {
     private var recorder: MediaRecorder? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var timerJob: Job? = null
+    private var meterJob: Job? = null
     private var queueJob: Job? = null
 
     private var activeFile: File? = null
@@ -91,6 +98,7 @@ class RecordingForegroundService : Service() {
         startNewChunk()
         updateSnapshot(RecorderRunState.RECORDING, "Opname actief — veilig in broekzak")
         startTimerLoop()
+        startMeterLoop()
         triggerQueueWorker()
     }
 
@@ -166,6 +174,7 @@ class RecordingForegroundService : Service() {
     private fun pauseRecording() {
         if (_snapshot.value.runState != RecorderRunState.RECORDING) return
         runCatching { recorder?.pause() }
+        resetMeter()
         updateSnapshot(RecorderRunState.PAUSED, "Opname gepauzeerd")
         refreshNotification("Opname gepauzeerd")
     }
@@ -174,16 +183,59 @@ class RecordingForegroundService : Service() {
         if (_snapshot.value.runState != RecorderRunState.PAUSED) return
         runCatching { recorder?.resume() }
         updateSnapshot(RecorderRunState.RECORDING, "Opname hervat")
+        startMeterLoop()
         refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
     }
 
     private fun stopRecordingSession() {
         timerJob?.cancel()
+        meterJob?.cancel()
         finishCurrentChunkAndQueue()
         releaseWakeLock()
+        resetMeter()
         updateSnapshot(RecorderRunState.IDLE, "Opname opgeslagen")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun startMeterLoop() {
+        meterJob?.cancel()
+        meterJob = scope.launch {
+            val rolling = ArrayDeque<Float>(WAVEFORM_BAR_COUNT).apply {
+                repeat(WAVEFORM_BAR_COUNT) { addLast(0.08f) }
+            }
+            while (true) {
+                delay(100)
+                if (_snapshot.value.runState != RecorderRunState.RECORDING) {
+                    continue
+                }
+                val rawAmp = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
+                // Perceptual curve (sqrt) makes soft speech clearly visible while keeping loud peaks distinct
+                val norm = (kotlin.math.sqrt((rawAmp.coerceIn(0, 28_000) / 28_000.0))).toFloat().coerceIn(0f, 1f)
+                val barVal = norm.coerceAtLeast(0.08f)
+                val ratio = (rawAmp.coerceAtLeast(1) / 32_767.0)
+                val dbfs = 20.0 * kotlin.math.log10(ratio)
+                val estDb = (92.0 + dbfs).toInt().coerceIn(25, 96)
+                val nextPeak = maxOf(_snapshot.value.peakDb, estDb)
+                if (rolling.size >= WAVEFORM_BAR_COUNT) rolling.removeFirst()
+                rolling.addLast(barVal)
+                _snapshot.value = _snapshot.value.copy(
+                    currentLevel = norm,
+                    currentDb = estDb,
+                    peakDb = nextPeak,
+                    waveformBars = rolling.toList()
+                )
+            }
+        }
+    }
+
+    private fun resetMeter() {
+        _snapshot.value = _snapshot.value.copy(
+            currentLevel = 0f,
+            currentDb = 0,
+            peakDb = 0,
+            waveformBars = List(WAVEFORM_BAR_COUNT) { 0.08f }
+        )
     }
 
     private fun startTimerLoop() {
@@ -197,13 +249,14 @@ class RecordingForegroundService : Service() {
                 activeChunkSeconds++
 
                 val nowHourKey = LocalArchive.hourKeyFor(System.currentTimeMillis())
-                val maxChunkSec = archive.chunkMinutes * 60L
+                val fastLive = archive.liveSpeakerMode && archive.loadSpeakers().isNotEmpty()
+                val maxChunkSec = if (fastLive) 15L else archive.chunkMinutes * 60L
 
                 if (nowHourKey != activeHourKey) {
                     val finishedRange = LocalArchive.formatHourRange(activeHourKey)
                     rotateChunk("Uurblok $finishedRange afgerond")
                 } else if (activeChunkSeconds >= maxChunkSec) {
-                    rotateChunk("Blok doorgestuurd voor transcriptie")
+                    rotateChunk(if (fastLive) "Live sprekerscheck uitgevoerd" else "Blok doorgestuurd voor transcriptie")
                 } else {
                     _snapshot.value = _snapshot.value.copy(
                         elapsedSeconds = totalElapsedSeconds,
@@ -243,6 +296,10 @@ class RecordingForegroundService : Service() {
                     val added = archive.appendTranscribedResult(pending, response)
                     archive.removeJob(pending.id)
                     _events.value = System.currentTimeMillis()
+                    val latestEntry = added.lastOrNull()
+                    val latestSpeaker = latestEntry?.let { entry ->
+                        archive.loadSpeakers().find { it.id == entry.speakerId }
+                    }
                     val msg = if (added.isNotEmpty()) {
                         "${added.size} regels opgeslagen in ${LocalArchive.formatHourRange(pending.hourKey)}"
                     } else {
@@ -250,7 +307,9 @@ class RecordingForegroundService : Service() {
                     }
                     _snapshot.value = _snapshot.value.copy(
                         queueCount = archive.loadQueue().size,
-                        lastStatus = msg
+                        lastStatus = msg,
+                        activeSpeakerName = latestSpeaker?.name ?: _snapshot.value.activeSpeakerName,
+                        activeSpeakerColorHex = latestSpeaker?.colorHex ?: _snapshot.value.activeSpeakerColorHex
                     )
                 } catch (e: Exception) {
                     // Bewaar in offline wachtrij en probeer later opnieuw
@@ -355,6 +414,7 @@ class RecordingForegroundService : Service() {
 
     override fun onDestroy() {
         timerJob?.cancel()
+        meterJob?.cancel()
         releaseWakeLock()
         scope.cancel()
         super.onDestroy()
@@ -363,6 +423,7 @@ class RecordingForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "daglog_recording_channel"
         const val NOTIFICATION_ID = 1001
+        const val WAVEFORM_BAR_COUNT = 28
         const val ACTION_START = "nl.daglog.recorder.START"
         const val ACTION_PAUSE = "nl.daglog.recorder.PAUSE"
         const val ACTION_RESUME = "nl.daglog.recorder.RESUME"

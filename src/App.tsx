@@ -260,6 +260,8 @@ export default function App() {
 
   const recorder = useContinuousRecorder({
     settings,
+    knownSpeakers: speakers,
+    isOnline,
     onChunkReady: handleChunkReady,
     onHourBoundary: handleHourBoundary,
     onError: (msg) => setErrorMessage(msg),
@@ -766,6 +768,10 @@ export default function App() {
                 chunkSeconds={recorder.chunkSeconds}
                 secondsToNextHour={recorder.secondsToNextHour}
                 bars={recorder.bars}
+                estimatedDb={recorder.estimatedDb}
+                peakDb={recorder.peakDb}
+                liveSpeaker={recorder.liveSpeaker}
+                knownSpeakers={speakers}
                 wakeLockActive={recorder.wakeLockActive}
                 skippedSilentChunks={recorder.skippedSilentChunks}
                 todaySeconds={todaySeconds}

@@ -59,8 +59,31 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Vaste ondertekeningssleutel voorbereiden
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            KS_FILE="$RUNNER_TEMP/daglog-signing.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$KS_FILE"
+            echo "DAGLOG_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+            echo "Vaste ondertekeningssleutel actief: updates kunnen altijd zonder verwijderen geinstalleerd worden."
+          else
+            echo "::notice::Geen ANDROID_KEYSTORE_* secrets ingesteld; er wordt tijdelijk een debug-sleutel gebruikt."
+          fi
+
       - name: Debug APK bouwen
         working-directory: android
+        env:
+          DAGLOG_VERSION_CODE: ${{ github.run_number }}
+          DAGLOG_VERSION_NAME: 1.0.${{ github.run_number }}
+          DAGLOG_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          DAGLOG_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          DAGLOG_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: APK opslaan als download

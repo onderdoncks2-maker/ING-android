@@ -63,6 +63,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -296,6 +297,7 @@ private fun DaglogScreen(archive: LocalArchive) {
             when (selectedTab) {
                 0 -> RecordTab(
                     snapshot = snapshot,
+                    knownSpeakerCount = speakers.size,
                     onStart = { requestStart() },
                     onPause = { sendServiceAction(RecordingForegroundService.ACTION_PAUSE) },
                     onResume = { sendServiceAction(RecordingForegroundService.ACTION_RESUME) },
@@ -372,6 +374,7 @@ private fun DaglogScreen(archive: LocalArchive) {
 @Composable
 private fun RecordTab(
     snapshot: ServiceSnapshot,
+    knownSpeakerCount: Int,
     onStart: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -416,7 +419,63 @@ private fun RecordTab(
                     color = MutedZinc
                 )
             }
-            Spacer(modifier = Modifier.height(28.dp))
+
+            Spacer(modifier = Modifier.height(20.dp))
+            AudioLevelWaveform(
+                isRecording = snapshot.runState == RecorderRunState.RECORDING,
+                level = snapshot.currentLevel,
+                currentDb = snapshot.currentDb,
+                peakDb = snapshot.peakDb,
+                bars = snapshot.waveformBars
+            )
+            if (snapshot.runState == RecorderRunState.RECORDING) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF0B0B0E),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        when {
+                            knownSpeakerCount == 0 -> {
+                                Text(
+                                    text = "Live sprekerherkenning start zodra er sprekers in je lijst staan.",
+                                    fontSize = 12.sp,
+                                    color = MutedZinc
+                                )
+                            }
+                            snapshot.activeSpeakerName.isNotBlank() -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(snapshot.activeSpeakerColorHex))
+                                )
+                                Text(
+                                    text = "Aan het woord: ${snapshot.activeSpeakerName}",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = InkLight
+                                )
+                            }
+                            else -> {
+                                Text(
+                                    text = "Luisteren naar bekende sprekers...",
+                                    fontSize = 12.sp,
+                                    color = MutedZinc
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(24.dp))
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(18.dp),
@@ -517,6 +576,126 @@ private fun RecordTab(
                     colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
                 ) {
                     Text("Batterijbesparing uitschakelen")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioLevelWaveform(
+    isRecording: Boolean,
+    level: Float,
+    currentDb: Int,
+    peakDb: Int,
+    bars: List<Float>
+) {
+    val quietGray = Color(0xFF3F3F46)
+    val softAmber = Color(0xFFF59E0B)
+    val loudRed = Color(0xFFEF4444)
+
+    val levelLabel = when {
+        !isRecording -> "Geen microfoon actief"
+        level < 0.08f -> "Stil"
+        level < 0.30f -> "Zacht geluid"
+        level < 0.65f -> "Normaal geluid"
+        else -> "Hard geluid"
+    }
+    val levelColor = when {
+        !isRecording -> MutedZinc
+        level < 0.08f -> MutedZinc
+        level < 0.30f -> softAmber
+        level < 0.65f -> AccentOrange
+        else -> loudRed
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF0B0B0E))
+                .padding(horizontal = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            bars.forEach { value ->
+                val clamped = if (isRecording) value.coerceIn(0.08f, 1f) else 0.08f
+                val barColor = when {
+                    !isRecording -> Color(0xFF27272A)
+                    clamped < 0.12f -> quietGray
+                    clamped < 0.35f -> softAmber
+                    clamped < 0.68f -> AccentOrange
+                    else -> loudRed
+                }
+                val barHeightDp = (4f + clamped * 32f).dp
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(barHeightDp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(barColor)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(levelColor)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = levelLabel,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = levelColor
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (isRecording) "~$currentDb dB" else "-- dB",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkLight
+                )
+                if (peakDb > 0) {
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "(piek ~$peakDb)",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = MutedZinc
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .width(64.dp)
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Color(0xFF232329))
+                ) {
+                    val fillWidth = (if (isRecording) level.coerceIn(0f, 1f) else 0f) * 64f
+                    Box(
+                        modifier = Modifier
+                            .width(fillWidth.dp)
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(levelColor)
+                    )
                 }
             }
         }
@@ -933,6 +1112,40 @@ private fun FilesAndSettingsTab(
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(msg, fontSize = 12.sp, color = MutedZinc)
                     }
+                }
+            }
+        }
+
+        item {
+            var liveMode by remember { mutableStateOf(archive.liveSpeakerMode) }
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Live sprekerscheck (15s)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Controleert elke 15 sec wie er spreekt zodra er sprekers bekend zijn. Gebruikt iets meer batterij en data.",
+                            fontSize = 12.sp,
+                            color = MutedZinc
+                        )
+                    }
+                    Switch(
+                        checked = liveMode,
+                        onCheckedChange = {
+                            liveMode = it
+                            archive.liveSpeakerMode = it
+                        }
+                    )
                 }
             }
         }

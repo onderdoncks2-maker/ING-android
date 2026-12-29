@@ -96,6 +96,113 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
+app.post('/api/identify-speaker', async (req, res) => {
+  try {
+    const {
+      audioBase64,
+      mimeType,
+      knownSpeakers = [],
+    } = req.body as {
+      audioBase64?: string;
+      mimeType?: string;
+      knownSpeakers?: KnownSpeakerInput[];
+    };
+
+    if (!Array.isArray(knownSpeakers) || knownSpeakers.length === 0) {
+      res.json({
+        isSpeechDetected: false,
+        speakerId: '',
+        speakerLabel: '',
+        confidence: 'laag',
+      });
+      return;
+    }
+
+    if (!audioBase64 || typeof audioBase64 !== 'string') {
+      res.status(400).json({ error: 'Geen audiodata ontvangen.' });
+      return;
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'Geen GEMINI_API_KEY geconfigureerd op de server.' });
+      return;
+    }
+
+    const safeMime = normalizeMimeType(mimeType);
+    const cleanBase64 = audioBase64.includes(',') ? audioBase64.split(',')[1] : audioBase64;
+    if (cleanBase64.length < 120) {
+      res.json({ isSpeechDetected: false, speakerId: '', speakerLabel: '', confidence: 'laag' });
+      return;
+    }
+
+    const speakerContext = knownSpeakers
+      .slice(0, 12)
+      .map((s) => `- id: "${s.id}", naam: "${s.name}"${s.voiceProfile ? `, stemprofiel: "${s.voiceProfile}"` : ''}`)
+      .join('\n');
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'Je identificeert razendsnel welke bekende spreker je hoort in een kort audiofragment. Antwoord uitsluitend in geldige JSON volgens het schema.',
+      input: [
+        {
+          type: 'audio',
+          data: cleanBase64,
+          mime_type: safeMime,
+        },
+        {
+          type: 'text',
+          text: [
+            'Luister naar dit korte live fragment en bepaal wie het meest aan het woord is.',
+            'Bekende sprekers:',
+            speakerContext,
+            '',
+            'Als er geen duidelijke spraak is, zet isSpeechDetected op false.',
+            'Als er wel spraak is maar de stem komt met geen enkele bekende spreker overeen, zet speakerId op "unknown" en speakerLabel op "Onbekende spreker".',
+            'Anders: hergebruik exact het speakerId en de naam uit de lijst.',
+          ].join('\n'),
+        },
+      ],
+      generation_config: {
+        thinking_level: 'low',
+      },
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            isSpeechDetected: { type: 'boolean' },
+            speakerId: { type: 'string' },
+            speakerLabel: { type: 'string' },
+            confidence: { type: 'string', enum: ['hoog', 'gemiddeld', 'laag'] },
+          },
+          required: ['isSpeechDetected', 'speakerId', 'speakerLabel', 'confidence'],
+        },
+      },
+    });
+
+    const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as {
+      isSpeechDetected?: boolean;
+      speakerId?: string;
+      speakerLabel?: string;
+      confidence?: string;
+    };
+
+    res.json({
+      isSpeechDetected: Boolean(parsed.isSpeechDetected),
+      speakerId: (parsed.speakerId || '').trim(),
+      speakerLabel: (parsed.speakerLabel || '').trim(),
+      confidence: parsed.confidence || 'gemiddeld',
+    });
+  } catch (err) {
+    console.error('[identify-speaker error]', err);
+    const { status, message } = extractGeminiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
 app.post('/api/transcribe', async (req, res) => {
   try {
     const {

@@ -46,6 +46,12 @@ class LocalArchive(context: Context) {
             prefs.edit().putString("language_hint", value).apply()
         }
 
+    var liveSpeakerMode: Boolean
+        get() = prefs.getBoolean("live_speaker_mode", false)
+        set(value) {
+            prefs.edit().putBoolean("live_speaker_mode", value).apply()
+        }
+
     fun getAudioFile(fileName: String): File = File(audioDir, fileName)
 
     fun getHourlyTranscriptFile(hourKey: String): File {
