@@ -2276,6 +2276,33 @@ private fun AudioLevelWaveform(
 }
 
 @Composable
+private fun FilterTabButton(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) AccentBlue else SurfaceCard,
+        border = if (selected) null else GlassStroke,
+        modifier = Modifier.height(36.dp)
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = text,
+                color = if (selected) Color.White else InkLight,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+}
+
+@Composable
 private fun TimelineTab(
     segments: List<TranscriptEntry>,
     speakers: List<SpeakerInfo>,
@@ -2306,9 +2333,17 @@ private fun TimelineTab(
     var auditSuggestions by remember { mutableStateOf<List<SpeakerAuditSuggestion>>(emptyList()) }
     var selectedSuggestionIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var auditDoneMessage by remember { mutableStateOf<String?>(null) }
-    val filtered = remember(segments, searchQuery, speakerMap, speakers) {
+    var sourceFilter by remember { mutableStateOf("all") }
+    val sourceFilteredSegments = remember(segments, sourceFilter) {
+        when (sourceFilter) {
+            "live" -> segments.filter { it.source != "upload" }
+            "upload" -> segments.filter { it.source == "upload" }
+            else -> segments
+        }
+    }
+    val filtered = remember(sourceFilteredSegments, searchQuery, speakerMap, speakers) {
         val terms = extractSearchTerms(searchQuery)
-        if (terms.isEmpty()) segments
+        if (terms.isEmpty()) sourceFilteredSegments
         else {
             val knownSpeakerNames = speakers.map { normalizeSearchText(it.name).trim() }
                 .filter { it.isNotBlank() }
@@ -2395,6 +2430,30 @@ private fun TimelineTab(
     val transcriptEntries = remember(filtered) {
         filtered.filter { it.entryType != "call" }
     }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        FilterTabButton(
+            text = "Alle Tijdlijn",
+            selected = sourceFilter == "all",
+            onClick = { sourceFilter = "all" }
+        )
+        FilterTabButton(
+            text = "Live Opnames",
+            selected = sourceFilter == "live",
+            onClick = { sourceFilter = "live" }
+        )
+        FilterTabButton(
+            text = "Geïmporteerde Bestanden",
+            selected = sourceFilter == "upload",
+            onClick = { sourceFilter = "upload" }
+        )
+    }
+    Spacer(modifier = Modifier.height(8.dp))
 
     OutlinedTextField(
         value = searchQuery,

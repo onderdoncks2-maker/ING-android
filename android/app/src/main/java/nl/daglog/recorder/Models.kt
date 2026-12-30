@@ -34,7 +34,8 @@ data class TranscriptEntry(
     val entryType: String = "transcript", // "transcript" of "call"
     val callDirection: String = "",       // "incoming", "outgoing", "missed", ""
     val phoneNumber: String = "",
-    val endTimeIso: String = ""
+    val endTimeIso: String = "",
+    val source: String = "mic"            // "mic" or "upload"
 )
 
 data class PendingAudioJob(

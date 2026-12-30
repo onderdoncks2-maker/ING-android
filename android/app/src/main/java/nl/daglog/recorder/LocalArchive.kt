@@ -677,13 +677,16 @@ class LocalArchive(context: Context) {
         return runCatching {
             val arr = JSONArray(segmentsFile.readText())
             var migratedAny = false
-            val list = (0 until arr.length()).map { i ->
+            val rawList = (0 until arr.length()).map { i ->
                 val obj = arr.getJSONObject(i)
+                val rawId = obj.getString("id")
+                val clipName = obj.getString("clipFileName")
+                val defaultSource = if (rawId.startsWith("upload") || clipName.startsWith("upload")) "upload" else "mic"
                 val rawEntry = TranscriptEntry(
-                    id = obj.getString("id"),
+                    id = rawId,
                     dateKey = obj.getString("dateKey"),
                     hourKey = obj.getString("hourKey"),
-                    clipFileName = obj.getString("clipFileName"),
+                    clipFileName = clipName,
                     speakerId = obj.getString("speakerId"),
                     startTimeIso = obj.getString("startTimeIso"),
                     offsetStartSec = obj.optDouble("offsetStartSec", 0.0),
@@ -696,7 +699,8 @@ class LocalArchive(context: Context) {
                     entryType = obj.optString("entryType", "transcript"),
                     callDirection = obj.optString("callDirection", ""),
                     phoneNumber = obj.optString("phoneNumber", ""),
-                    endTimeIso = obj.optString("endTimeIso", "")
+                    endTimeIso = obj.optString("endTimeIso", ""),
+                    source = obj.optString("source", defaultSource)
                 )
 
                 val normalized = if (needsUtcMigration) {
@@ -750,16 +754,33 @@ class LocalArchive(context: Context) {
                 normalized
             }.sortedWith(segmentChronologicalComparator)
 
-            if (needsUtcMigration) {
-                prefs.edit().putBoolean("migrated_utc_timestamps_v1", true).apply()
-                if (migratedAny) {
-                    saveSegmentsWithoutBackup(list)
-                    rebuildHourlyTranscripts(
-                        list.map { canonicalHourKey(it) }.toSet(),
-                        list,
-                        loadSpeakers()
-                    )
+            // Deduplicate segments by ID or signature
+            val seenIds = mutableSetOf<String>()
+            val seenSignatures = mutableSetOf<String>()
+            val deduped = mutableListOf<TranscriptEntry>()
+            for (seg in rawList) {
+                val chunkKey = seg.id.trim()
+                val sig = "${seg.startTimeIso}|${seg.text.trim().lowercase()}"
+                if (chunkKey.isNotEmpty() && seenIds.contains(chunkKey)) continue
+                if (seenSignatures.contains(sig)) continue
+                if (chunkKey.isNotEmpty()) seenIds.add(chunkKey)
+                seenSignatures.add(sig)
+                deduped.add(seg)
+            }
+
+            val list = deduped.sortedWith(segmentChronologicalComparator)
+            val sizeChanged = list.size != rawList.size
+
+            if (needsUtcMigration || sizeChanged) {
+                if (needsUtcMigration) {
+                    prefs.edit().putBoolean("migrated_utc_timestamps_v1", true).apply()
                 }
+                saveSegmentsWithoutBackup(list)
+                rebuildHourlyTranscripts(
+                    list.map { canonicalHourKey(it) }.toSet(),
+                    list,
+                    loadSpeakers()
+                )
             }
             list
         }.getOrDefault(emptyList())
@@ -794,6 +815,7 @@ class LocalArchive(context: Context) {
                     if (e.callDirection.isNotBlank()) put("callDirection", e.callDirection)
                     if (e.phoneNumber.isNotBlank()) put("phoneNumber", e.phoneNumber)
                     if (e.endTimeIso.isNotBlank()) put("endTimeIso", e.endTimeIso)
+                    if (e.source != "mic") put("source", e.source)
                 }
             )
         }
@@ -874,7 +896,8 @@ class LocalArchive(context: Context) {
                 topic = if (idx == 0) result.topic else "",
                 locationLabel = job.locationLabel,
                 latitude = job.latitude,
-                longitude = job.longitude
+                longitude = job.longitude,
+                source = if (job.id.startsWith("upload") || job.clipFileName.startsWith("upload")) "upload" else "mic"
             )
             added.add(entry)
             pendingTxtLines.add(
