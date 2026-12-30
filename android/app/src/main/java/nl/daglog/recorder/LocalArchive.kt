@@ -901,6 +901,7 @@ class LocalArchive(context: Context) {
 
         // Sla eerst speakers.json en segments.json atomisch op zodat .txt nooit vooruit kan lopen op de tijdlijn
         saveSpeakers(speakers)
+        existingSegments.removeAll { it.clipFileName == job.clipFileName && it.entryType != "call" }
         existingSegments.addAll(added)
         saveSegments(existingSegments.sortedWith(segmentChronologicalComparator))
 

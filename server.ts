@@ -796,7 +796,7 @@ async function createInteractionWithFallback(
       const info = extractGeminiError(err);
       if (!isRetryableModelError(err)) throw err;
       markModelCooldown(model, info.quotaType);
-      console.warn(
+      console.info(
         `[gemini fallback] ${model} failed (${info.status}${info.quotaType ? `/${info.quotaType}` : ''}) — trying next free model`
       );
     }
@@ -2513,7 +2513,7 @@ app.post('/api/transcribe', async (req, res) => {
           throw primaryCascadeErr;
         }
         if (!isModelInCooldown(TRANSCRIBE_AUDIO_MODEL)) {
-          console.warn(
+          console.info(
             `[gemini fallback] General models exhausted — trying ${TRANSCRIBE_AUDIO_MODEL} (v1beta)`
           );
           try {
@@ -2553,7 +2553,7 @@ app.post('/api/transcribe', async (req, res) => {
             lastProviderError = audioErr;
             const info = extractGeminiError(audioErr);
             markModelCooldown(TRANSCRIBE_AUDIO_MODEL, info.quotaType);
-            console.warn(`[gemini fallback] ${TRANSCRIBE_AUDIO_MODEL} failed — checking Deepgram/Groq`);
+            console.info(`[gemini fallback] ${TRANSCRIBE_AUDIO_MODEL} failed — checking Deepgram/Groq`);
           }
         }
       }

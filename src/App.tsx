@@ -99,6 +99,11 @@ export default function App() {
   const [hydrated, setHydrated] = useState(false);
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [importProgress, setImportProgress] = useState<{
+    fileName: string;
+    stepText: string;
+    percent: number;
+  } | null>(null);
   const [lastNotice, setLastNotice] = useState<string | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [autoSaveHandle, setAutoSaveHandle] = useState<FileHandleLike | null>(null);
@@ -652,10 +657,10 @@ export default function App() {
           await saveSpeakers(newSpeakersToSave);
         }
 
-        await saveSegments(resolvedSegments);
-        setSegments((prev) =>
-          [...prev, ...resolvedSegments].sort(compareSegmentsChronologically)
-        );
+        const cleanPrev = segmentsRef.current.filter((s) => s.chunkId !== processingItem.id);
+        const combined = [...cleanPrev, ...resolvedSegments].sort(compareSegmentsChronologically);
+        await saveSegments(combined);
+        setSegments(combined);
         setSelectedDate(resolvedSegments[0]?.dateKey || processingItem.dateKey);
 
         const lastResolved = resolvedSegments[resolvedSegments.length - 1];
@@ -748,15 +753,32 @@ export default function App() {
       if (files.length === 0) return;
       setErrorMessage(null);
       let addedParts = 0;
+      const totalFiles = files.length;
 
-      for (const file of files) {
+      for (let fIdx = 0; fIdx < totalFiles; fIdx++) {
+        const file = files[fIdx];
+        const filePctBase = Math.round((fIdx / totalFiles) * 100);
+        const filePctStep = Math.round(100 / totalFiles);
+
         try {
-          if (file.size > 8 * 1024 * 1024) {
-            showNotice(`"${file.name}" wordt automatisch opgedeeld in blokken (geen groottelimiet)...`);
-          }
+          setImportProgress({
+            fileName: file.name,
+            stepText: 'Bestand inlezen (0% - 30%) - Origineel blijft ongewijzigd',
+            percent: filePctBase + Math.round(filePctStep * 0.2),
+          });
+
           const parts = await prepareImportedAudioFile(file);
+
+          setImportProgress({
+            fileName: file.name,
+            stepText: `Opdelen in ${parts.length} blokken (30% - 70%)`,
+            percent: filePctBase + Math.round(filePctStep * 0.6),
+          });
+
           const baseMs = file.lastModified > 0 ? file.lastModified : Date.now();
-          for (const part of parts) {
+          const totalP = parts.length;
+          for (let pIdx = 0; pIdx < totalP; pIdx++) {
+            const part = parts[pIdx];
             const startIso = new Date(baseMs + part.offsetFromStartSec * 1000).toISOString();
             const chunk: PendingChunk = {
               id: makeId('upload'),
@@ -772,6 +794,16 @@ export default function App() {
             };
             await enqueueChunk(chunk);
             addedParts += 1;
+            const chunkPct = Math.round(
+              filePctBase +
+                filePctStep * 0.7 +
+                ((pIdx + 1) / totalP) * (filePctStep * 0.3)
+            );
+            setImportProgress({
+              fileName: file.name,
+              stepText: `Wachtrij & Uitschrijven (${pIdx + 1}/${totalP} blokken)`,
+              percent: Math.min(99, chunkPct),
+            });
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Kon audiobestand niet inlezen.';
@@ -779,11 +811,12 @@ export default function App() {
         }
       }
 
+      setImportProgress(null);
       if (addedParts > 0) {
         showNotice(
           addedParts === 1
-            ? '1 audioblok toegevoegd aan wachtrij'
-            : `${addedParts} audioblokken toegevoegd aan wachtrij`
+            ? '1 audioblok toegevoegd aan wachtrij (origineel ongewijzigd)'
+            : `${addedParts} audioblokken toegevoegd aan wachtrij (origineel ongewijzigd)`
         );
       }
     },
@@ -1935,6 +1968,36 @@ export default function App() {
           }}
           onCancel={() => setPinModalMode(null)}
         />
+      )}
+
+      {importProgress && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="liquid-glass w-full max-w-md p-6 rounded-3xl space-y-4 shadow-2xl bg-white/90 dark:bg-zinc-900/90 border border-white/20">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                Audio importeren & uitschrijven
+              </h3>
+              <span className="text-xs font-bold text-[#007AFF] dark:text-[#0A84FF]">
+                {importProgress.percent}%
+              </span>
+            </div>
+            <p className="text-xs text-zinc-600 dark:text-zinc-300 truncate">
+              {importProgress.fileName}
+            </p>
+            <div className="w-full bg-zinc-200 dark:bg-zinc-800 rounded-full h-2.5 overflow-hidden">
+              <div
+                className="bg-[#007AFF] dark:bg-[#0A84FF] h-2.5 rounded-full transition-all duration-300"
+                style={{ width: `${importProgress.percent}%` }}
+              />
+            </div>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 font-medium">
+              {importProgress.stepText}
+            </p>
+            <p className="text-[11px] text-zinc-400 dark:text-zinc-500 italic">
+              Het originele bestand op je apparaat blijft volledig ongewijzigd (alleen-lezen).
+            </p>
+          </div>
+        </div>
       )}
 
       {/* Mobile Fixed Bottom Tab Bar */}

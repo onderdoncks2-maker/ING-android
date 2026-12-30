@@ -2374,13 +2374,13 @@ private fun TimelineTab(
             val dateA = a.substringBefore("T")
             val dateB = b.substringBefore("T")
             val dateCmp = dateB.compareTo(dateA) // nieuwste dag bovenaan
-            if (dateCmp != 0) dateCmp else a.compareTo(b) // binnen elke dag oplopend op uur
+            if (dateCmp != 0) dateCmp else b.compareTo(a) // binnen elke dag aflopend op uur (nieuwste uur bovenaan)
         }
         filtered
             .groupBy { LocalArchive.canonicalHourKey(it) }
             .toSortedMap(hourChronoComparator)
             .mapValues { (_, items) ->
-                items.sortedWith(LocalArchive.segmentChronologicalComparator)
+                items.sortedWith(LocalArchive.segmentChronologicalComparator).reversed()
             }
     }
 

@@ -177,23 +177,28 @@ export async function loadAllData() {
     loadAllAudioClipMeta(),
   ]);
 
-  let normalizedAny = false;
-  const segments = rawSegments.map((seg) => {
-    const ms = Date.parse(seg.startTimeIso);
-    if (!Number.isFinite(ms)) return seg;
-    const fixedDate = getLocalDateKey(seg.startTimeIso);
-    const fixedHour = getLocalHourKey(seg.startTimeIso);
-    if (fixedDate !== seg.dateKey || fixedHour !== seg.hourKey) {
-      normalizedAny = true;
-      return { ...seg, dateKey: fixedDate, hourKey: fixedHour };
+  // Deduplicate segments by chunkId (keeping latest) or signature (startTimeIso + text)
+  const seenChunkIds = new Set<string>();
+  const seenSignatures = new Set<string>();
+  const dedupedSegments: TranscriptSegment[] = [];
+  const sortedRaw = [...rawSegments].sort((a, b) => b.startTimeIso.localeCompare(a.startTimeIso) || b.id.localeCompare(a.id));
+  for (const seg of sortedRaw) {
+    const chunkKey = seg.chunkId ? seg.chunkId.trim() : '';
+    const sig = `${seg.startTimeIso}|${seg.text.trim().toLowerCase()}`;
+    if (chunkKey) {
+      if (seenChunkIds.has(chunkKey)) continue;
+      seenChunkIds.add(chunkKey);
+    } else {
+      if (seenSignatures.has(sig)) continue;
+      seenSignatures.add(sig);
     }
-    return seg;
-  });
+    dedupedSegments.push(seg);
+  }
+  dedupedSegments.sort(compareSegmentsChronologically);
+  const segments = dedupedSegments;
 
-  const beforeOrderIds = segments.map((s) => s.id);
-  segments.sort(compareSegmentsChronologically);
-  const orderChanged = segments.some((s, i) => s.id !== beforeOrderIds[i]);
-  if ((normalizedAny || orderChanged) && segments.length > 0) {
+  const orderChanged = segments.length !== rawSegments.length || segments.some((s, i) => s.id !== rawSegments[i]?.id);
+  if (orderChanged && segments.length > 0) {
     void saveSegments(segments).catch(() => {});
   }
 

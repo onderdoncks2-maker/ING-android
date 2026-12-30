@@ -247,6 +247,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchScope, setSearchScope] = useState<'all' | 'day'>('all');
   const [speakerFilter, setSpeakerFilter] = useState<string>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'live' | 'upload'>('all');
   const [collapsedHours, setCollapsedHours] = useState<Set<string>>(() => new Set());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState('');
@@ -295,11 +296,16 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   const isSearchingAll = searchQuery.trim().length > 0 && searchScope === 'all';
 
   const baseSegments = useMemo(() => {
-    const source = isSearchingAll
+    let source = isSearchingAll
       ? segments
       : segments.filter((seg) => seg.dateKey === selectedDate);
+    if (sourceFilter === 'live') {
+      source = source.filter((seg) => seg.source !== 'upload');
+    } else if (sourceFilter === 'upload') {
+      source = source.filter((seg) => seg.source === 'upload');
+    }
     return [...source].sort(compareSegmentsChronologically);
-  }, [segments, selectedDate, isSearchingAll]);
+  }, [segments, selectedDate, isSearchingAll, sourceFilter]);
 
   const availableSpeakers = useMemo(() => {
     const ids = new Set(baseSegments.map((s) => s.speakerId));
@@ -378,13 +384,13 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
       grp.totalSec += seg.durationSec;
     }
     for (const grp of groups) {
-      grp.items.sort(compareSegmentsChronologically);
+      grp.items.sort((a, b) => compareSegmentsChronologically(b, a));
     }
     groups.sort((a, b) => {
       if (a.dateKey !== b.dateKey) {
         return b.dateKey.localeCompare(a.dateKey);
       }
-      return a.hourKey.localeCompare(b.hourKey);
+      return b.hourKey.localeCompare(a.hourKey);
     });
     return groups;
   }, [filtered]);
@@ -645,6 +651,43 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
           ))}
         </div>
       )}
+
+      {/* Source Filter Tabs (All / Live / Imported) */}
+      <div className="flex items-center gap-1.5 p-1 rounded-2xl liquid-glass w-fit">
+        <button
+          type="button"
+          onClick={() => setSourceFilter('all')}
+          className={`min-h-[36px] px-3 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap transition-colors ${
+            sourceFilter === 'all'
+              ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+              : 'text-zinc-600 dark:text-zinc-400'
+          }`}
+        >
+          Alle Tijdlijn
+        </button>
+        <button
+          type="button"
+          onClick={() => setSourceFilter('live')}
+          className={`min-h-[36px] px-3 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap transition-colors ${
+            sourceFilter === 'live'
+              ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+              : 'text-zinc-600 dark:text-zinc-400'
+          }`}
+        >
+          Live Opnames
+        </button>
+        <button
+          type="button"
+          onClick={() => setSourceFilter('upload')}
+          className={`min-h-[36px] px-3 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap transition-colors ${
+            sourceFilter === 'upload'
+              ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+              : 'text-zinc-600 dark:text-zinc-400'
+          }`}
+        >
+          Geïmporteerde Bestanden
+        </button>
+      </div>
 
       {/* Search & Scope Bar (always visible when any recording exists) */}
       {segments.length > 0 && (
