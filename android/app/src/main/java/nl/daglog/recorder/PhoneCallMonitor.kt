@@ -52,7 +52,7 @@ class PhoneCallMonitor(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val cb = CallStateCallbackApi31 { state -> handleCallState(state) }
                 api31Callback = cb
-                telephonyManager.registerTelephonyCallback(context.mainExecutor, cb)
+                telephonyManager?.registerTelephonyCallback(context.mainExecutor, cb)
             } else {
                 @Suppress("DEPRECATION")
                 val listener = object : PhoneStateListener() {
@@ -63,7 +63,7 @@ class PhoneCallMonitor(
                 }
                 legacyListener = listener
                 @Suppress("DEPRECATION")
-                telephonyManager.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+                telephonyManager?.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
             }
             true
         }.getOrDefault(false)
@@ -75,11 +75,11 @@ class PhoneCallMonitor(
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val cb = api31Callback as? TelephonyCallback
-                if (cb != null) telephonyManager.unregisterTelephonyCallback(cb)
+                if (cb != null) telephonyManager?.unregisterTelephonyCallback(cb)
             } else {
                 @Suppress("DEPRECATION")
                 legacyListener?.let {
-                    telephonyManager.listen(it, PhoneStateListener.LISTEN_NONE)
+                    telephonyManager?.listen(it, PhoneStateListener.LISTEN_NONE)
                 }
             }
         }
