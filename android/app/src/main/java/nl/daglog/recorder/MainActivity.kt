@@ -1140,6 +1140,13 @@ private fun RecordTab(
             }
 
             if (snapshot.queueCount > 0) {
+                val queuedJobs = remember(snapshot.queueCount, snapshot.lastStatus) { archive.loadQueue() }
+                val hasFailed = queuedJobs.any { it.attempts > 0 || it.lastError.isNotBlank() }
+                val actionLabel = if (hasFailed) {
+                    "Mislukte opnieuw proberen (${snapshot.queueCount})"
+                } else {
+                    "Wachtrij verwerken (${snapshot.queueCount})"
+                }
                 Spacer(modifier = Modifier.height(20.dp))
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1153,14 +1160,14 @@ private fun RecordTab(
                             Text("Bundel & verwerk wachtrij (${snapshot.queueCount})")
                         }
                         OutlinedButton(onClick = onFlushQueue) {
-                            Text("Mislukte opnieuw proberen")
+                            Text(if (hasFailed) "Mislukte opnieuw proberen" else "Wachtrij nu verwerken")
                         }
                     } else {
                         Button(
                             onClick = onFlushQueue,
                             colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                         ) {
-                            Text("Mislukte opnieuw proberen (${snapshot.queueCount})")
+                            Text(actionLabel)
                         }
                     }
                 }
@@ -2884,6 +2891,9 @@ private fun FilesAndSettingsTab(
         if (queueCount > 0) {
             item {
                 var confirmClearQ by remember { mutableStateOf(false) }
+                val queueDetails = remember(queueCount) { archive.loadQueue() }
+                val lastErrText = queueDetails.firstOrNull { it.lastError.isNotBlank() }?.lastError.orEmpty()
+                val hasFailedItem = queueDetails.any { it.attempts > 0 || it.lastError.isNotBlank() }
                 Card(
                     shape = RoundedCornerShape(24.dp),
                     colors = CardDefaults.cardColors(containerColor = SurfaceCard),
@@ -2897,6 +2907,14 @@ private fun FilesAndSettingsTab(
                             fontSize = 14.sp,
                             color = InkLight
                         )
+                        if (lastErrText.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Laatste melding: $lastErrText",
+                                fontSize = 12.sp,
+                                color = RecordRed
+                            )
+                        }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = "Staan er veel kleine blokken in de wachtrij door eerdere rate-limits? Tik op 'Bundel & verwerk' om ze automatisch samen te voegen tot blokken van ~10 min zodat ze snel uitgeschreven worden.",
@@ -2916,7 +2934,7 @@ private fun FilesAndSettingsTab(
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = onRetryFailedQueue) {
-                                Text("Mislukte opnieuw", fontSize = 12.sp)
+                                Text(if (hasFailedItem) "Mislukte opnieuw" else "Verwerk nu", fontSize = 12.sp)
                             }
                             if (confirmClearQ) {
                                 Button(

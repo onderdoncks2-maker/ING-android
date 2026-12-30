@@ -75,6 +75,8 @@ class RecordingForegroundService : Service() {
     private var activeChunkLocation: CapturedLocation = CapturedLocation()
     private var pausedByCall: Boolean = false
     private var callResumeJob: Job? = null
+    @Volatile
+    private var pendingExportCount: Int = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -383,14 +385,20 @@ class RecordingForegroundService : Service() {
             archive.enqueueJob(job)
             triggerQueueWorker()
 
+            pendingExportCount++
             scope.launch {
-                val exported = runCatching {
-                    SharedAudioStore.exportClip(this@RecordingForegroundService, file, startMs)
-                }.getOrNull()
-                if (exported != null) {
-                    _snapshot.value = _snapshot.value.copy(
-                        lastExportedAudioPath = exported.displayPath
-                    )
+                try {
+                    val exported = runCatching {
+                        SharedAudioStore.exportClip(this@RecordingForegroundService, file, startMs)
+                    }.getOrNull()
+                    if (exported != null) {
+                        _snapshot.value = _snapshot.value.copy(
+                            lastExportedAudioPath = exported.displayPath
+                        )
+                    }
+                } finally {
+                    pendingExportCount = (pendingExportCount - 1).coerceAtLeast(0)
+                    stopSelfIfIdle()
                 }
             }
         }
@@ -447,9 +455,32 @@ class RecordingForegroundService : Service() {
         releaseWakeLock()
         resetMeter()
         _snapshot.value = _snapshot.value.copy(activeLocationLabel = "")
-        updateSnapshot(RecorderRunState.IDLE, "Opname opgeslagen")
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        stopSelf()
+        val remainingQ = archive.loadQueue().size
+        if (remainingQ > 0 || queueJob?.isActive == true || pendingExportCount > 0) {
+            val statusText = if (remainingQ > 0) {
+                "Opname opgeslagen — verwerken ($remainingQ in wachtrij)..."
+            } else {
+                "Opname opslaan..."
+            }
+            updateSnapshot(RecorderRunState.IDLE, statusText)
+            refreshNotification(statusText)
+            triggerQueueWorker()
+            stopSelfIfIdle()
+        } else {
+            updateSnapshot(RecorderRunState.IDLE, "Opname opgeslagen")
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+        }
+    }
+
+    private fun stopSelfIfIdle() {
+        if (_snapshot.value.runState == RecorderRunState.IDLE &&
+            queueJob?.isActive != true &&
+            pendingExportCount <= 0
+        ) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+        }
     }
 
     private fun startMeterLoop() {
@@ -649,6 +680,8 @@ class RecordingForegroundService : Service() {
                     break
                 }
             }
+            queueJob = null
+            stopSelfIfIdle()
         }
     }
 
