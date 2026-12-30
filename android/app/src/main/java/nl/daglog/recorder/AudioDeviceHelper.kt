@@ -122,7 +122,7 @@ class AudioDeviceHelper(
         }
 
         val chosen = when (mode) {
-            "builtin" -> usable.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+            "builtin", "device" -> usable.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
                 ?: usable.maxByOrNull { rankDevice(it) }
             "headset" -> usable.filter { isHeadsetType(it.type) }.maxByOrNull { rankDevice(it) }
                 ?: usable.maxByOrNull { rankDevice(it) }

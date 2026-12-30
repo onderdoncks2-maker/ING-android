@@ -104,40 +104,71 @@ export const FilesView: React.FC<FilesViewProps> = ({
   const importInputRef = React.useRef<HTMLInputElement>(null);
   const [updateCheckStatus, setUpdateCheckStatus] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [webUpdateAvailable, setWebUpdateAvailable] = useState(false);
   const canAutoSave = supportsFileSystemAccess();
   const canPickAudioDir = supportsDirectoryArchive();
   const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
   const todayArchiveInfo = useMemo(() => getDutchArchivePathInfo(new Date(), 'audio/webm'), []);
 
-  const handleCheckWebUpdate = async () => {
-    setCheckingUpdate(true);
-    setUpdateCheckStatus('Controleren op nieuwe versie...');
+  const checkForWebUpdateSilently = React.useCallback(async () => {
     try {
       if ('serviceWorker' in navigator) {
         const reg = await navigator.serviceWorker.getRegistration();
         if (reg) {
           await reg.update();
           if (reg.waiting) {
-            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-            setUpdateCheckStatus('Nieuwe versie gevonden — app wordt vernieuwd...');
-            window.setTimeout(() => window.location.reload(), 600);
-            return;
+            setWebUpdateAvailable(true);
+            return true;
           }
         }
       }
       const res = await fetch('/api/app-version', { cache: 'no-store' });
       if (res.ok) {
-        const data = (await res.json()) as { versionName?: string; versionCode?: number; webVersion?: string };
-        const androidInfo =
-          data.versionCode && data.versionCode > 0
-            ? ` · Android build #${data.versionCode} (${data.versionName || ''})`
-            : '';
-        setUpdateCheckStatus(`Je gebruikt de nieuwste webversie (${__APP_VERSION__})${androidInfo}.`);
-      } else {
-        setUpdateCheckStatus(`Huidige versie: ${__APP_VERSION__} (build ${__APP_BUILD__}).`);
+        const data = (await res.json()) as { webVersion?: string };
+        if (data.webVersion && data.webVersion !== __APP_VERSION__) {
+          setWebUpdateAvailable(true);
+          return true;
+        }
       }
+      setWebUpdateAvailable(false);
+      return false;
     } catch {
-      setUpdateCheckStatus('Kon niet controleren op updates (mogelijk offline).');
+      return false;
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void checkForWebUpdateSilently();
+    const timer = window.setInterval(() => {
+      void checkForWebUpdateSilently();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [checkForWebUpdateSilently]);
+
+  const handleCheckWebUpdate = async () => {
+    if (webUpdateAvailable) {
+      setUpdateCheckStatus('App wordt bijgewerkt...');
+      try {
+        if ('serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg?.waiting) {
+            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          }
+        }
+      } catch {
+        // Reload fallback below
+      }
+      window.setTimeout(() => window.location.reload(), 400);
+      return;
+    }
+
+    setCheckingUpdate(true);
+    setUpdateCheckStatus(null);
+    try {
+      const hasNew = await checkForWebUpdateSilently();
+      if (hasNew) {
+        setUpdateCheckStatus('Nieuwe versie beschikbaar.');
+      }
     } finally {
       setCheckingUpdate(false);
     }
@@ -797,9 +828,6 @@ export const FilesView: React.FC<FilesViewProps> = ({
           <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
             Daglog versie {__APP_VERSION__}
           </h3>
-          <p className="mt-0.5 text-xs font-mono text-zinc-500 dark:text-zinc-400">
-            Build {__APP_BUILD__} · automatische update-controle actief
-          </p>
           {updateCheckStatus && (
             <p className="mt-1.5 text-xs text-emerald-600 dark:text-emerald-400">
               {updateCheckStatus}
@@ -810,10 +838,16 @@ export const FilesView: React.FC<FilesViewProps> = ({
           type="button"
           onClick={() => void handleCheckWebUpdate()}
           disabled={checkingUpdate}
-          className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0 disabled:opacity-50"
+          className={`min-h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-xl text-xs font-semibold cursor-pointer shrink-0 disabled:opacity-50 transition ${
+            webUpdateAvailable
+              ? 'bg-[#30D158] text-white hover:brightness-110'
+              : 'border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+          }`}
         >
           <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
-          <span>{checkingUpdate ? 'Controleren...' : 'Controleer update'}</span>
+          <span>
+            {checkingUpdate ? 'Controleren...' : webUpdateAvailable ? 'Updaten' : 'Up to date'}
+          </span>
         </button>
       </section>
 

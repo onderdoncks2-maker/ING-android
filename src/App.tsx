@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Mic, AlignLeft, Users, FolderDown, Moon, Sun, WifiOff, Lock, MapPin } from 'lucide-react';
+import { Mic, AlignLeft, Users, ArrowLeft, Moon, Sun, WifiOff, Lock, MapPin } from 'lucide-react';
 import {
   SPEAKER_PALETTE,
   type AppTab,
@@ -859,7 +859,6 @@ export default function App() {
     { id: 'record', label: 'Opnemen', icon: Mic },
     { id: 'timeline', label: 'Tijdlijn', icon: AlignLeft },
     { id: 'speakers', label: 'Sprekers', icon: Users },
-    { id: 'files', label: 'Bestanden', icon: FolderDown },
   ];
 
   return (
@@ -1006,6 +1005,7 @@ export default function App() {
                 onClearAutoSaveFile={() => setAutoSaveHandle(null)}
                 onRetryQueue={handleRetryQueue}
                 onDismissError={() => setErrorMessage(null)}
+                onOpenFiles={() => setActiveTab('files')}
               />
             </div>
 
@@ -1072,7 +1072,20 @@ export default function App() {
         )}
 
         {activeTab === 'files' && (
-          <div className="max-w-4xl mx-auto">
+          <div className="max-w-4xl mx-auto space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setActiveTab('record')}
+                className="inline-flex items-center gap-1.5 text-sm font-medium text-[#007AFF] dark:text-[#0A84FF] hover:opacity-80 transition cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>Terug naar opnemen</span>
+              </button>
+              <span className="text-xs font-medium text-black/50 dark:text-white/55">
+                Bestanden &amp; instellingen
+              </span>
+            </div>
             <FilesView
               dateKeys={dateKeys}
               segments={segments}
@@ -1202,7 +1215,7 @@ export default function App() {
         aria-label="Hoofdnavigatie"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 liquid-glass-strong border-x-0 border-b-0 pb-safe"
       >
-        <div className="grid grid-cols-4 items-center h-16">
+        <div className="grid grid-cols-3 items-center h-16">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;

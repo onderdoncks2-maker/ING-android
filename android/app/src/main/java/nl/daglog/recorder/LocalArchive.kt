@@ -30,7 +30,7 @@ class LocalArchive(context: Context) {
 
     var serverUrl: String
         get() = prefs.getString("server_url", BuildConfig.DEFAULT_SERVER_URL)
-            ?.trimEnd('/') ?: BuildConfig.DEFAULT_SERVER_URL
+            ?.trim()?.trimEnd('/')?.takeUnless { it.isEmpty() } ?: BuildConfig.DEFAULT_SERVER_URL
         set(value) {
             prefs.edit().putString("server_url", value.trim().trimEnd('/')).apply()
         }

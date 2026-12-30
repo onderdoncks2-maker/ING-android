@@ -15,6 +15,8 @@ import {
   Clock,
   Headphones,
   RefreshCw,
+  FolderDown,
+  Smartphone,
 } from 'lucide-react';
 import type { RecorderSettings, SpeakerProfile } from '../types';
 import type { AudioInputOption, LiveSpeakerState } from '../hooks/useContinuousRecorder';
@@ -61,6 +63,7 @@ interface RecordViewProps {
   onClearAutoSaveFile: () => void;
   onRetryQueue: () => void;
   onDismissError: () => void;
+  onOpenFiles: () => void;
 }
 
 export const RecordView: React.FC<RecordViewProps> = ({
@@ -103,6 +106,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
   onClearAutoSaveFile,
   onRetryQueue,
   onDismissError,
+  onOpenFiles,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [showSettings, setShowSettings] = useState(false);
@@ -444,6 +448,18 @@ export const RecordView: React.FC<RecordViewProps> = ({
       {/* Collapsible Recording Settings */}
       {showSettings && (
         <section className="liquid-glass rounded-[28px] p-5 sm:p-6 space-y-5">
+          <button
+            type="button"
+            onClick={() => {
+              setShowSettings(false);
+              onOpenFiles();
+            }}
+            className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-2xl bg-[#007AFF] dark:bg-[#0A84FF] px-4 py-2.5 text-sm font-semibold text-white hover:brightness-110 transition cursor-pointer"
+          >
+            <FolderDown className="w-4 h-4 shrink-0" />
+            <span>Bestanden, back-up &amp; instellingen</span>
+          </button>
+
           <div>
             <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-900 dark:text-zinc-100">
               <Clock className="w-4 h-4 text-zinc-500" />
@@ -500,27 +516,31 @@ export const RecordView: React.FC<RecordViewProps> = ({
               </button>
             </div>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              In <strong>Automatisch</strong> kiest Daglog direct de beste verbonden microfoon (USB, Bluetooth-oortjes of headset) zodra deze is aangesloten.
+              Bij automatisch kiest Daglog de beste aangesloten microfoon.
             </p>
-            <div className="grid grid-cols-3 gap-1 p-1 bg-zinc-100 dark:bg-zinc-800 rounded-xl">
+            <div className="grid grid-cols-3 gap-1.5 p-1 bg-zinc-100 dark:bg-zinc-800 rounded-xl">
               {(
                 [
-                  { id: 'auto', label: 'Automatisch' },
-                  { id: 'headset', label: 'Oortjes' },
-                  { id: 'device', label: 'Kies zelf' },
+                  { id: 'auto', title: 'Auto' },
+                  { id: 'headset', title: 'Oortjes' },
+                  { id: 'device', title: 'Telefoon' },
                 ] as const
               ).map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
+                  aria-label={opt.title}
+                  title={opt.title}
                   onClick={() => onUpdateSettings({ micMode: opt.id })}
-                  className={`min-h-[38px] rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  className={`h-10 w-full flex items-center justify-center rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                     settings.micMode === opt.id
-                      ? 'bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                      ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white shadow-xs'
                       : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
                   }`}
                 >
-                  {opt.label}
+                  {opt.id === 'auto' && <span>Auto</span>}
+                  {opt.id === 'headset' && <Headphones className="w-4 h-4" />}
+                  {opt.id === 'device' && <Smartphone className="w-4 h-4" />}
                 </button>
               ))}
             </div>

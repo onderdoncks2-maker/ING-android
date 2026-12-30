@@ -2,6 +2,7 @@ package nl.daglog.recorder
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
@@ -27,6 +28,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -63,6 +65,7 @@ import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
@@ -192,6 +195,8 @@ private fun DaglogScreen(archive: LocalArchive) {
     var biometricEnabled by remember { mutableStateOf(PinStore.isBiometricEnabled(context)) }
     val appScope = rememberCoroutineScope()
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var latestUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var dismissedUpdateCode by remember { mutableIntStateOf(-1) }
     var downloadingUpdate by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableIntStateOf(0) }
     var updateDialogError by remember { mutableStateOf<String?>(null) }
@@ -248,23 +253,67 @@ private fun DaglogScreen(archive: LocalArchive) {
         }
     }
 
-    val linkBackupFolderLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    fun handlePickedBackupTreeUri(uri: Uri?) {
+        if (uri == null) return
         linkedBackupFolder = SharedArchiveBackup.persistLinkedTreeUri(context, uri)
         backupFeedback = "Back-upmap gekoppeld. Gegevens controleren..."
         runBackupSyncAndRestore(showFeedback = true)
     }
 
+    val linkBackupFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        handlePickedBackupTreeUri(uri)
+    }
+
+    val fallbackFolderPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            handlePickedBackupTreeUri(result.data?.data)
+        }
+    }
+
+    fun openBackupFolderPicker() {
+        runCatching {
+            // Launch met null zodat Android op elk toestel (ook zonder bestaande Documents/Daglog-map) de mapkiezer opent
+            linkBackupFolderLauncher.launch(null)
+        }.onFailure { firstErr ->
+            runCatching {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                    )
+                }
+                fallbackFolderPickerLauncher.launch(intent)
+            }.onFailure { err ->
+                val detail = (err.message ?: firstErr.message ?: err.javaClass.simpleName).take(80)
+                backupFeedback = "Kon mapkiezer niet openen ($detail)."
+                Toast.makeText(context, backupFeedback, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         refreshHeaderLocation()
         runBackupSyncAndRestore(showFeedback = false)
-        val found = withContext(Dispatchers.IO) {
-            AppUpdater.checkForUpdate(archive)
-        }
-        if (found != null) {
-            availableUpdate = found
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            val found = withContext(Dispatchers.IO) {
+                AppUpdater.checkForUpdate(archive)
+            }
+            latestUpdate = found
+            if (found != null && found.versionCode != dismissedUpdateCode) {
+                availableUpdate = found
+            } else if (found == null) {
+                availableUpdate = null
+            }
+            kotlinx.coroutines.delay(60_000L)
         }
     }
 
@@ -505,16 +554,6 @@ private fun DaglogScreen(archive: LocalArchive) {
                         icon = { Icon(Icons.Default.People, contentDescription = "Sprekers") },
                         label = { Text("Sprekers") }
                     )
-                    NavigationBarItem(
-                        selected = selectedTab == 3,
-                        onClick = {
-                            speakers = archive.loadSpeakers()
-                            selectedTab = 3
-                        },
-                        colors = navColors,
-                        icon = { Icon(Icons.Default.Folder, contentDescription = "Bestanden") },
-                        label = { Text("Bestanden") }
-                    )
                 }
             }
         }
@@ -621,13 +660,7 @@ private fun DaglogScreen(archive: LocalArchive) {
                     playingEntryId = playingEntryId,
                     archive = archive,
                     linkedBackupFolder = linkedBackupFolder,
-                    onLinkBackupFolder = {
-                        runCatching {
-                            linkBackupFolderLauncher.launch(SharedArchiveBackup.buildInitialDocumentsHintUri())
-                        }.onFailure {
-                            backupFeedback = "Kon mapkiezer niet openen."
-                        }
-                    },
+                    onLinkBackupFolder = { openBackupFolderPicker() },
                     onPlayEntry = { playEntry(it) }
                 )
 
@@ -673,17 +706,19 @@ private fun DaglogScreen(archive: LocalArchive) {
                     lastBackupLabel = lastBackupLabel,
                     backupFeedback = backupFeedback,
                     syncingBackup = syncingBackup,
-                    onLinkBackupFolder = {
-                        runCatching {
-                            linkBackupFolderLauncher.launch(SharedArchiveBackup.buildInitialDocumentsHintUri())
-                        }.onFailure {
-                            backupFeedback = "Kon mapkiezer niet openen."
-                        }
-                    },
+                    onLinkBackupFolder = { openBackupFolderPicker() },
                     onSyncBackupNow = {
                         backupFeedback = "Back-up synchroniseren..."
                         runBackupSyncAndRestore(showFeedback = true)
-                    }
+                    },
+                    latestUpdate = latestUpdate,
+                    onUpdateChanged = { info ->
+                        latestUpdate = info
+                        if (info == null) {
+                            availableUpdate = null
+                        }
+                    },
+                    onBackToRecord = { selectedTab = 0 }
                 )
             }
         }
@@ -730,7 +765,12 @@ private fun DaglogScreen(archive: LocalArchive) {
 
     availableUpdate?.let { update ->
         AlertDialog(
-            onDismissRequest = { if (!downloadingUpdate) availableUpdate = null },
+            onDismissRequest = {
+                if (!downloadingUpdate) {
+                    dismissedUpdateCode = update.versionCode
+                    availableUpdate = null
+                }
+            },
             containerColor = DialogSurface,
             shape = RoundedCornerShape(28.dp),
             title = {
@@ -811,7 +851,10 @@ private fun DaglogScreen(archive: LocalArchive) {
             dismissButton = {
                 TextButton(
                     enabled = !downloadingUpdate,
-                    onClick = { availableUpdate = null }
+                    onClick = {
+                        dismissedUpdateCode = update.versionCode
+                        availableUpdate = null
+                    }
                 ) {
                     Text("Later", color = MutedZinc)
                 }
@@ -893,10 +936,8 @@ private fun RecordTab(
     var importingAudio by remember { mutableStateOf(false) }
     var importFeedback by remember { mutableStateOf<String?>(null) }
 
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+    fun handlePickedAudioUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         importingAudio = true
         importFeedback = "Audio importeren..."
         scope.launch {
@@ -919,6 +960,62 @@ private fun RecordTab(
                 onTriggerQueue()
             } else if (errMsg != null) {
                 importFeedback = errMsg
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        handlePickedAudioUris(uris)
+    }
+
+    val fallbackImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val data = result.data
+            val picked = mutableListOf<Uri>()
+            val clip = data?.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { picked.add(it) }
+                }
+            } else {
+                data?.data?.let { picked.add(it) }
+            }
+            handlePickedAudioUris(picked)
+        }
+    }
+
+    fun launchAudioPicker() {
+        runCatching {
+            importLauncher.launch(arrayOf("audio/*"))
+        }.onFailure { firstErr ->
+            val openedDoc = runCatching {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "audio/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                fallbackImportLauncher.launch(intent)
+                true
+            }.getOrDefault(false)
+            if (!openedDoc) {
+                runCatching {
+                    val getContent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "audio/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    fallbackImportLauncher.launch(Intent.createChooser(getContent, "Kies audiobestand"))
+                }.onFailure { err ->
+                    val detail = (err.message ?: firstErr.message ?: err.javaClass.simpleName).take(80)
+                    importFeedback = "Kon bestandskiezer niet openen ($detail)."
+                    Toast.makeText(context, importFeedback, Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -1186,13 +1283,7 @@ private fun RecordTab(
         Surface(
             onClick = {
                 if (!importingAudio) {
-                    val launched = runCatching {
-                        importLauncher.launch(arrayOf("audio/*"))
-                        true
-                    }.getOrDefault(false)
-                    if (!launched) {
-                        importFeedback = "Kon bestandskiezer niet openen."
-                    }
+                    launchAudioPicker()
                 }
             },
             shape = RoundedCornerShape(18.dp),
@@ -1289,6 +1380,24 @@ private fun RecordTab(
                 modifier = Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                Button(
+                    onClick = {
+                        showQuickSettings = false
+                        onOpenFilesTab()
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Folder,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Bestanden, back-up & instellingen", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         text = "Bloklengte per transcriptie",
@@ -1324,38 +1433,60 @@ private fun RecordTab(
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = "Microfoon",
+                        text = "Microfoon & oortjes",
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 13.sp,
                         color = InkLight
                     )
-                    val micOptions = listOf("auto" to "Auto", "headset" to "Headset", "device" to "Telefoon")
+                    Text(
+                        text = "Bij automatisch kiest Daglog de beste aangesloten microfoon.",
+                        fontSize = 11.sp,
+                        color = MutedZinc
+                    )
+                    val micOptions = listOf("auto", "headset", "builtin")
+                    val normalizedMicMode = if (micMode == "device") "builtin" else micMode
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        micOptions.forEach { (id, label) ->
-                            val selected = micMode == id
+                        micOptions.forEach { id ->
+                            val selected = normalizedMicMode == id
                             Surface(
                                 onClick = {
                                     micMode = id
                                     archive.micMode = id
                                 },
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 color = if (selected) AccentBlue else SurfaceInset,
                                 border = if (selected) null else GlassStroke,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
                             ) {
                                 Box(
-                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    modifier = Modifier.fillMaxSize(),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (selected) Color.White else MutedZinc
-                                    )
+                                    when (id) {
+                                        "auto" -> Text(
+                                            text = "Auto",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (selected) Color.White else MutedZinc
+                                        )
+                                        "headset" -> Icon(
+                                            imageVector = Icons.Default.Headset,
+                                            contentDescription = "Oortjes",
+                                            tint = if (selected) Color.White else MutedZinc,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        else -> Icon(
+                                            imageVector = Icons.Default.Smartphone,
+                                            contentDescription = "Telefoon",
+                                            tint = if (selected) Color.White else MutedZinc,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1431,13 +1562,6 @@ private fun RecordTab(
                             checkedTrackColor = AccentBlue
                         )
                     )
-                }
-
-                TextButton(
-                    onClick = onOpenFilesTab,
-                    modifier = Modifier.align(Alignment.End)
-                ) {
-                    Text("Alle bestanden & instellingen", fontSize = 12.sp, color = AccentBlue)
                 }
             }
         }
@@ -2478,14 +2602,27 @@ private fun FilesAndSettingsTab(
     backupFeedback: String?,
     syncingBackup: Boolean,
     onLinkBackupFolder: () -> Unit,
-    onSyncBackupNow: () -> Unit
+    onSyncBackupNow: () -> Unit,
+    latestUpdate: AppUpdateInfo?,
+    onUpdateChanged: (AppUpdateInfo?) -> Unit,
+    onBackToRecord: () -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
-    var serverUrl by remember { mutableStateOf(archive.serverUrl) }
-    var serverStatus by remember { mutableStateOf<String?>(null) }
-    var checkingServer by remember { mutableStateOf(false) }
+    var serverConnected by remember { mutableStateOf<Boolean?>(null) }
+    var serverStatus by remember { mutableStateOf("Verbinding controleren...") }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val result = withContext(Dispatchers.IO) {
+                DaglogApiClient.checkHealth(archive.serverUrl)
+            }
+            val ok = result.startsWith("Verbonden met server", ignoreCase = true)
+            serverConnected = ok
+            serverStatus = if (ok) "Verbonden met server" else result
+            kotlinx.coroutines.delay(15_000L)
+        }
+    }
     var audioMb by remember { mutableStateOf(archive.getTotalAudioBytes() / (1024f * 1024f)) }
     var hasStoragePermission by remember { mutableStateOf(SharedAudioStore.hasWritePermission(context)) }
     var exportedCount by remember(lastExportedAudioPath) {
@@ -2509,10 +2646,8 @@ private fun FilesAndSettingsTab(
 
     var importFeedback by remember { mutableStateOf<String?>(null) }
     var importingAudio by remember { mutableStateOf(false) }
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+    fun handlePickedAudioUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         importingAudio = true
         importFeedback = "Audio importeren..."
         scope.launch {
@@ -2540,11 +2675,87 @@ private fun FilesAndSettingsTab(
         }
     }
 
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        handlePickedAudioUris(uris)
+    }
+
+    val fallbackImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val data = result.data
+            val picked = mutableListOf<Uri>()
+            val clip = data?.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { picked.add(it) }
+                }
+            } else {
+                data?.data?.let { picked.add(it) }
+            }
+            handlePickedAudioUris(picked)
+        }
+    }
+
+    fun launchAudioPicker() {
+        runCatching {
+            importLauncher.launch(arrayOf("audio/*"))
+        }.onFailure { firstErr ->
+            val openedDoc = runCatching {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "audio/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                fallbackImportLauncher.launch(intent)
+                true
+            }.getOrDefault(false)
+            if (!openedDoc) {
+                runCatching {
+                    val getContent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "audio/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    fallbackImportLauncher.launch(Intent.createChooser(getContent, "Kies audiobestand"))
+                }.onFailure { err ->
+                    val detail = (err.message ?: firstErr.message ?: err.javaClass.simpleName).take(80)
+                    importFeedback = "Kon bestandskiezer niet openen ($detail)."
+                    Toast.makeText(context, importFeedback, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     val files = remember {
         archive.transcriptsDir.listFiles()?.sortedByDescending { it.name } ?: emptyList()
     }
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                TextButton(
+                    onClick = onBackToRecord,
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    Text("← Terug naar opnemen", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = AccentBlue)
+                }
+                Text(
+                    text = "Bestanden & instellingen",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MutedZinc
+                )
+            }
+        }
         item {
             Card(
                 shape = RoundedCornerShape(24.dp),
@@ -2672,24 +2883,47 @@ private fun FilesAndSettingsTab(
                         }
                     }
                     Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Button(
                             onClick = onLinkBackupFolder,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.FolderOpen,
                                 contentDescription = null,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (linkedBackupFolder.isNotBlank()) "Andere map" else "Koppel back-upmap")
+                            Text(
+                                text = "Back-up",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                         OutlinedButton(
                             enabled = !syncingBackup,
-                            onClick = onSyncBackupNow
+                            onClick = onSyncBackupNow,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
                         ) {
-                            Text(if (syncingBackup) "Bezig..." else "Synchroniseer nu")
+                            Text(
+                                text = if (syncingBackup) "Bezig..." else "Sync. nu",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                     backupFeedback?.let { msg ->
@@ -2864,13 +3098,7 @@ private fun FilesAndSettingsTab(
                     Spacer(modifier = Modifier.height(10.dp))
                     Button(
                         enabled = !importingAudio,
-                        onClick = {
-                            runCatching {
-                                importLauncher.launch(arrayOf("audio/*"))
-                            }.onFailure { err ->
-                                importFeedback = "Kon bestandskiezer niet openen: ${(err.message ?: "probeer opnieuw").take(80)}"
-                            }
-                        },
+                        onClick = { launchAudioPicker() },
                         colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                     ) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -2965,54 +3193,32 @@ private fun FilesAndSettingsTab(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("Server-URL voor transcriptie", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = serverUrl,
-                        onValueChange = { serverUrl = it },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AccentBlue,
-                            unfocusedBorderColor = GlassBorder,
-                            focusedContainerColor = SurfaceInset,
-                            unfocusedContainerColor = SurfaceInset,
-                            focusedTextColor = InkLight,
-                            unfocusedTextColor = InkLight,
-                            cursorColor = AccentBlue
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                archive.serverUrl = serverUrl
-                                serverStatus = "Server-URL opgeslagen."
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
-                        ) {
-                            Text("Opslaan")
-                        }
-                        OutlinedButton(
-                            enabled = !checkingServer,
-                            onClick = {
-                                archive.serverUrl = serverUrl
-                                checkingServer = true
-                                serverStatus = "Verbinding testen..."
-                                scope.launch {
-                                    val result = withContext(Dispatchers.IO) {
-                                        DaglogApiClient.checkHealth(serverUrl)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when (serverConnected) {
+                                        true -> Color(0xFF30D158)
+                                        false -> RecordRed
+                                        null -> AccentBlue
                                     }
-                                    serverStatus = result
-                                    checkingServer = false
-                                }
+                                )
+                        )
+                        Text(
+                            text = serverStatus,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = when (serverConnected) {
+                                true -> Color(0xFF30D158)
+                                false -> RecordRed
+                                null -> MutedZinc
                             }
-                        ) {
-                            Text(if (checkingServer) "Testen..." else "Test verbinding")
-                        }
-                    }
-                    serverStatus?.let { msg ->
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(msg, fontSize = 12.sp, color = MutedZinc)
+                        )
                     }
                 }
             }
@@ -3069,33 +3275,55 @@ private fun FilesAndSettingsTab(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Bij Automatisch kiest Daglog zelf de beste aangesloten microfoon (USB, Bluetooth-oortjes of bedrade headset).",
+                        text = "Bij automatisch kiest Daglog de beste aangesloten microfoon.",
                         fontSize = 12.sp,
                         color = MutedZinc
                     )
                     Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(
-                            "auto" to "Automatisch",
-                            "headset" to "Oortjes",
-                            "builtin" to "Telefoon"
-                        ).forEach { (id, label) ->
-                            val active = selectedMicMode == id
-                            if (active) {
-                                Button(
-                                    onClick = {
-                                        selectedMicMode = id
-                                        archive.micMode = id
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
-                                ) { Text(label, fontSize = 12.sp) }
-                            } else {
-                                OutlinedButton(
-                                    onClick = {
-                                        selectedMicMode = id
-                                        archive.micMode = id
+                    val normalizedSelectedMic = if (selectedMicMode == "device") "builtin" else selectedMicMode
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("auto", "headset", "builtin").forEach { id ->
+                            val active = normalizedSelectedMic == id
+                            Surface(
+                                onClick = {
+                                    selectedMicMode = id
+                                    archive.micMode = id
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (active) AccentBlue else SurfaceInset,
+                                border = if (active) null else GlassStroke,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    when (id) {
+                                        "auto" -> Text(
+                                            text = "Auto",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (active) Color.White else MutedZinc
+                                        )
+                                        "headset" -> Icon(
+                                            imageVector = Icons.Default.Headset,
+                                            contentDescription = "Oortjes",
+                                            tint = if (active) Color.White else MutedZinc,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        else -> Icon(
+                                            imageVector = Icons.Default.Smartphone,
+                                            contentDescription = "Telefoon",
+                                            tint = if (active) Color.White else MutedZinc,
+                                            modifier = Modifier.size(18.dp)
+                                        )
                                     }
-                                ) { Text(label, fontSize = 12.sp) }
+                                }
                             }
                         }
                     }
@@ -3104,13 +3332,12 @@ private fun FilesAndSettingsTab(
         }
 
         item {
-            var updateFeed by remember { mutableStateOf(archive.updateFeedUrl) }
             var updateStatus by remember { mutableStateOf<String?>(null) }
             var checkingUpdate by remember { mutableStateOf(false) }
-            var foundUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
             var downloading by remember { mutableStateOf(false) }
             var downloadPct by remember { mutableIntStateOf(0) }
             val uiHandler = remember { Handler(Looper.getMainLooper()) }
+            val activeUpdate = latestUpdate
 
             Card(
                 shape = RoundedCornerShape(24.dp),
@@ -3126,61 +3353,16 @@ private fun FilesAndSettingsTab(
                         Icon(
                             Icons.Default.SystemUpdate,
                             contentDescription = null,
-                            tint = if (foundUpdate != null) Color(0xFF30D158) else AccentBlue
+                            tint = if (activeUpdate != null) Color(0xFF30D158) else AccentBlue
                         )
-                        Column {
-                            Text(
-                                text = "Daglog versie ${BuildConfig.VERSION_NAME}",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp,
-                                color = InkLight
-                            )
-                            Text(
-                                text = "Build #${BuildConfig.VERSION_CODE} · past automatisch aan bij elke build",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = MutedZinc
-                            )
-                        }
+                        Text(
+                            text = "Daglog versie ${BuildConfig.VERSION_NAME}",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            color = InkLight
+                        )
                     }
                     Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = if (AppUpdater.isUsingBuiltInGitHub(archive)) {
-                            "Automatisch gekoppeld met GitHub Releases (${BuildConfig.DEFAULT_UPDATE_FEED_URL}). Vul hieronder alleen iets in om een andere feed te gebruiken."
-                        } else {
-                            "Update-feed (latest.json van je GitHub Release). Wordt automatisch door GitHub Actions ingevuld bij elke build."
-                        },
-                        fontSize = 11.sp,
-                        color = MutedZinc
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    OutlinedTextField(
-                        value = updateFeed,
-                        onValueChange = { updateFeed = it },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AccentBlue,
-                            unfocusedBorderColor = GlassBorder,
-                            focusedContainerColor = SurfaceInset,
-                            unfocusedContainerColor = SurfaceInset,
-                            focusedTextColor = InkLight,
-                            unfocusedTextColor = InkLight,
-                            cursorColor = AccentBlue
-                        ),
-                        placeholder = {
-                            Text(
-                                text = BuildConfig.DEFAULT_UPDATE_FEED_URL.ifBlank {
-                                    "https://github.com/naam/repo/releases/download/latest/latest.json"
-                                },
-                                fontSize = 11.sp,
-                                color = MutedZinc
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    val activeUpdate = foundUpdate
                     Button(
                         enabled = !checkingUpdate && !downloading,
                         modifier = Modifier.fillMaxWidth(),
@@ -3212,21 +3394,14 @@ private fun FilesAndSettingsTab(
                                     }
                                 }
                             } else {
-                                archive.updateFeedUrl = updateFeed
                                 checkingUpdate = true
-                                updateStatus = "Controleren op nieuwe versie..."
+                                updateStatus = null
                                 scope.launch {
                                     val info = withContext(Dispatchers.IO) {
                                         AppUpdater.checkForUpdate(archive)
                                     }
                                     checkingUpdate = false
-                                    foundUpdate = info
-                                    updateStatus = if (info != null) {
-                                        val label = info.apkFileName.ifBlank { "${info.versionName} (build #${info.versionCode})" }
-                                        "Update klaar: $label"
-                                    } else {
-                                        "Je hebt de nieuwste versie (${BuildConfig.VERSION_NAME} #${BuildConfig.VERSION_CODE})."
-                                    }
+                                    onUpdateChanged(info)
                                 }
                             }
                         }
@@ -3235,8 +3410,8 @@ private fun FilesAndSettingsTab(
                             text = when {
                                 downloading -> "Downloaden... $downloadPct%"
                                 checkingUpdate -> "Controleren..."
-                                activeUpdate != null -> "Installeer update (${activeUpdate.versionName})"
-                                else -> "Controleer op updates"
+                                activeUpdate != null -> "Updaten"
+                                else -> "Up to date"
                             },
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold
