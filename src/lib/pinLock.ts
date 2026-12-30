@@ -1,13 +1,12 @@
-const PIN_STORAGE_KEY = 'daglog_pin_lock_v2';
+const PIN_STORAGE_KEY_V3 = 'daglog_pin_lock_v3';
+const PIN_STORAGE_KEY_V2 = 'daglog_pin_lock_v2';
 
-export const CODE1_LENGTH = 6;
-export const CODE2_LENGTH = 8;
+export const PIN_LENGTH = 6;
+export const DECOY_PIN = '123456';
 
-interface StoredDualPinRecord {
-  salt1: string;
-  hash1: string;
-  salt2: string;
-  hash2: string;
+interface StoredPinRecord {
+  salt: string;
+  hash: string;
   autoLockOnHide: boolean;
 }
 
@@ -17,25 +16,51 @@ function randomSalt(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function hashPin(pin: string, salt: string, slot: '1' | '2'): Promise<string> {
-  const data = new TextEncoder().encode(`${salt}:${slot}:${pin}:daglog`);
+async function hashPin(pin: string, salt: string): Promise<string> {
+  const data = new TextEncoder().encode(`${salt}:${pin}:daglog_v3`);
   const digest = await crypto.subtle.digest('SHA-256', data);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function readRecord(): StoredDualPinRecord | null {
+async function hashLegacyPin(pin: string, salt: string): Promise<string> {
+  const data = new TextEncoder().encode(`${salt}:1:${pin}:daglog`);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function readRecord(): { record: StoredPinRecord; isLegacy: boolean } | null {
   try {
-    const raw = localStorage.getItem(PIN_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredDualPinRecord>;
-    if (!parsed.salt1 || !parsed.hash1 || !parsed.salt2 || !parsed.hash2) return null;
-    return {
-      salt1: parsed.salt1,
-      hash1: parsed.hash1,
-      salt2: parsed.salt2,
-      hash2: parsed.hash2,
-      autoLockOnHide: parsed.autoLockOnHide ?? true,
-    };
+    const rawV3 = localStorage.getItem(PIN_STORAGE_KEY_V3);
+    if (rawV3) {
+      const parsed = JSON.parse(rawV3) as Partial<StoredPinRecord>;
+      if (parsed.salt && parsed.hash) {
+        return {
+          record: {
+            salt: parsed.salt,
+            hash: parsed.hash,
+            autoLockOnHide: parsed.autoLockOnHide ?? true,
+          },
+          isLegacy: false,
+        };
+      }
+    }
+
+    const rawV2 = localStorage.getItem(PIN_STORAGE_KEY_V2);
+    if (rawV2) {
+      const parsedV2 = JSON.parse(rawV2) as { salt1?: string; hash1?: string; autoLockOnHide?: boolean };
+      if (parsedV2.salt1 && parsedV2.hash1) {
+        return {
+          record: {
+            salt: parsedV2.salt1,
+            hash: parsedV2.hash1,
+            autoLockOnHide: parsedV2.autoLockOnHide ?? true,
+          },
+          isLegacy: true,
+        };
+      }
+    }
+
+    return null;
   } catch {
     return null;
   }
@@ -46,41 +71,60 @@ export function hasPinConfigured(): boolean {
 }
 
 export function getAutoLockOnHide(): boolean {
-  return readRecord()?.autoLockOnHide ?? true;
+  return readRecord()?.record.autoLockOnHide ?? true;
 }
 
 export function setAutoLockOnHide(enabled: boolean): void {
   const existing = readRecord();
   if (!existing) return;
-  localStorage.setItem(
-    PIN_STORAGE_KEY,
-    JSON.stringify({ ...existing, autoLockOnHide: enabled })
-  );
+  const updated: StoredPinRecord = { ...existing.record, autoLockOnHide: enabled };
+  localStorage.setItem(PIN_STORAGE_KEY_V3, JSON.stringify(updated));
 }
 
+export async function savePin(code: string, autoLockOnHide = true): Promise<void> {
+  const salt = randomSalt();
+  const hash = await hashPin(code, salt);
+  const record: StoredPinRecord = { salt, hash, autoLockOnHide };
+  localStorage.setItem(PIN_STORAGE_KEY_V3, JSON.stringify(record));
+  localStorage.removeItem(PIN_STORAGE_KEY_V2);
+}
+
+// Keep backward-compatible signature for any leftover callers
 export async function savePins(
   code1: string,
-  code2: string,
+  _code2?: string,
   autoLockOnHide = true
 ): Promise<void> {
-  const salt1 = randomSalt();
-  const salt2 = randomSalt();
-  const hash1 = await hashPin(code1, salt1, '1');
-  const hash2 = await hashPin(code2, salt2, '2');
-  const record: StoredDualPinRecord = { salt1, hash1, salt2, hash2, autoLockOnHide };
-  localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify(record));
+  return savePin(code1, autoLockOnHide);
 }
 
-export async function verifyCode1(code1: string): Promise<boolean> {
-  const record = readRecord();
-  if (!record) return false;
-  return (await hashPin(code1, record.salt1, '1')) === record.hash1;
+export function isDecoyPin(code: string): boolean {
+  return code === DECOY_PIN;
 }
 
-export async function verifyCode2(code2: string): Promise<boolean> {
-  const record = readRecord();
-  if (!record) return false;
-  return (await hashPin(code2, record.salt2, '2')) === record.hash2;
+export async function verifyPin(code: string): Promise<boolean> {
+  const result = readRecord();
+  if (!result) return false;
+  const { record, isLegacy } = result;
+  if (isLegacy) {
+    const matchesLegacy = (await hashLegacyPin(code, record.salt)) === record.hash;
+    if (matchesLegacy) {
+      // Migrate seamlessly to v3
+      await savePin(code, record.autoLockOnHide);
+      return true;
+    }
+    return false;
+  }
+  return (await hashPin(code, record.salt)) === record.hash;
+}
+
+// Keep backward-compatible alias
+export async function verifyCode1(code: string): Promise<boolean> {
+  return verifyPin(code);
+}
+
+export async function verifyCode2(_code: string): Promise<boolean> {
+  return true;
 }
 
 const BIOMETRIC_STORAGE_KEY = 'daglog_biometric_v1';
@@ -168,7 +212,7 @@ export async function registerBiometricUnlock(): Promise<{ ok: boolean; error?: 
     localStorage.setItem(BIOMETRIC_STORAGE_KEY, JSON.stringify(record));
     return { ok: true };
   } catch {
-    return { ok: false, error: 'Kon vingerafdruk niet activeren. Gebruik beide pincodes.' };
+    return { ok: false, error: 'Kon vingerafdruk niet activeren. Gebruik je pincode.' };
   }
 }
 
@@ -202,7 +246,8 @@ export function clearBiometricUnlock(): void {
 }
 
 export function clearPin(): void {
-  localStorage.removeItem(PIN_STORAGE_KEY);
+  localStorage.removeItem(PIN_STORAGE_KEY_V3);
+  localStorage.removeItem(PIN_STORAGE_KEY_V2);
   localStorage.removeItem('daglog_pin_lock_v1');
   clearBiometricUnlock();
 }

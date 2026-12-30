@@ -683,8 +683,8 @@ export const FilesView: React.FC<FilesViewProps> = ({
               </h3>
               <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
                 {pinEnabled
-                  ? 'Beveiligd met 2 codes (6 en 8 cijfers). Opnames blijven gewoon doorlopen tijdens vergrendeling.'
-                  : 'Stel 2 toegangscodes in (eerst 6, dan 8 cijfers) zodat niemand zomaar je gesprekken kan openen.'}
+                  ? 'Beveiligd met pincode (6 cijfers). Dwangcode 123456 opent een niet-opnemende pagina terwijl een lopende opname stiekem doorgaat.'
+                  : 'Stel een toegangscode van 6 cijfers in. Dwangcode 123456 opent een onschuldige stand-by pagina.'}
               </p>
             </div>
           </div>
@@ -720,7 +720,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 onClick={onSetupPin}
                 className="min-h-[40px] px-4 rounded-2xl bg-[#007AFF] dark:bg-[#0A84FF] text-white text-xs font-medium hover:brightness-105 cursor-pointer"
               >
-                Stel 2 codes in (6 + 8)
+                Stel pincode in (6 cijfers)
               </button>
             )}
           </div>
@@ -735,7 +735,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                   Vingerafdruk als alternatief
                 </div>
                 <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                  Ontgrendel met je vingerafdruk of gezichtsherkenning in plaats van beide pincodes.
+                  Ontgrendel met je vingerafdruk of gezichtsherkenning in plaats van je pincode.
                 </div>
               </div>
             </div>

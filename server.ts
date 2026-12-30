@@ -2023,6 +2023,279 @@ app.post('/api/summarize-day', async (req, res) => {
   }
 });
 
+interface AuditSegmentInput {
+  id: string;
+  time?: string;
+  hourKey?: string;
+  clipId?: string;
+  speakerId: string;
+  speakerName: string;
+  text: string;
+}
+
+interface AuditSpeakerInput {
+  id: string;
+  name: string;
+  voiceProfile?: string;
+  infoCard?: {
+    partnerName?: string;
+    children?: string[];
+    address?: string;
+    hobbies?: string[];
+    notes?: string;
+  };
+}
+
+interface SpeakerAuditSuggestionOutput {
+  segmentId: string;
+  currentSpeakerId: string;
+  currentSpeakerName: string;
+  suggestedSpeakerId: string;
+  suggestedSpeakerLabel: string;
+  confidence: 'hoog' | 'gemiddeld';
+  reason: string;
+}
+
+app.post('/api/audit-speakers', async (req, res) => {
+  try {
+    const { segments = [], knownSpeakers = [] } = req.body as {
+      segments?: AuditSegmentInput[];
+      knownSpeakers?: AuditSpeakerInput[];
+    };
+
+    const validSegments = Array.isArray(segments)
+      ? segments
+          .filter((s) => s && typeof s.id === 'string' && typeof s.text === 'string' && s.text.trim().length > 0)
+          .slice(0, 140)
+      : [];
+
+    if (validSegments.length === 0) {
+      res.json({
+        checkedCount: 0,
+        summary: 'Geen tekstfragmenten om te controleren.',
+        suggestions: [],
+      });
+      return;
+    }
+
+    if (!hasGeminiKey() && !hasGroqKey()) {
+      res.status(500).json({ error: 'Geen GEMINI_API_KEY of GROQ_API_KEY geconfigureerd op de server.' });
+      return;
+    }
+
+    const segById = new Map<string, AuditSegmentInput>();
+    for (const s of validSegments) segById.set(s.id, s);
+
+    const safeKnownSpeakers = Array.isArray(knownSpeakers) ? knownSpeakers.slice(0, 30) : [];
+    const knownLines = safeKnownSpeakers
+      .map((s) => {
+        const cardParts: string[] = [];
+        if (s.voiceProfile?.trim()) cardParts.push(`stem: ${s.voiceProfile.trim()}`);
+        if (s.infoCard?.partnerName?.trim()) cardParts.push(`partner: ${s.infoCard.partnerName.trim()}`);
+        if (Array.isArray(s.infoCard?.children) && s.infoCard.children.length > 0) {
+          cardParts.push(`kinderen: ${s.infoCard.children.join(', ')}`);
+        }
+        if (s.infoCard?.address?.trim()) cardParts.push(`adres: ${s.infoCard.address.trim()}`);
+        if (Array.isArray(s.infoCard?.hobbies) && s.infoCard.hobbies.length > 0) {
+          cardParts.push(`hobby's: ${s.infoCard.hobbies.join(', ')}`);
+        }
+        if (s.infoCard?.notes?.trim()) cardParts.push(`notities: ${s.infoCard.notes.trim().slice(0, 120)}`);
+        return `- id: "${s.id}", naam: "${s.name}"${cardParts.length > 0 ? ` (${cardParts.join('; ')})` : ''}`;
+      })
+      .join('\n');
+
+    const conversationLines = validSegments
+      .map((s) => {
+        const clipTag = s.clipId ? ` [clip:${s.clipId.slice(-8)}]` : '';
+        return `ID=${s.id}${clipTag} [${s.time || '--:--'}] (${s.speakerId} / ${s.speakerName}): ${s.text.trim()}`;
+      })
+      .join('\n');
+
+    const systemInstruction = [
+      'Je bent een nauwkeurige Nederlandse spreker-auditor voor een gesprekstijdlijn.',
+      'Controleer bestaande transcriptregels en spoor ALLEEN duidelijke fouten in sprekertoewijzing op:',
+      '1) Vraag-en-antwoord of reacties ("ja", "nee", "klopt", "goed idee") die ten onrechte op dezelfde spreker staan als de vraagsteller vlak ervoor — wijs het antwoord toe aan een andere gesprekspartner (bestaande gesprekspartner in hetzelfde gesprek of nieuw "speaker-2" / "Spreker 2").',
+      '2) Zelfvoorstellingen ("ik ben Brecht", "met Stijn", "dit is Sofie") die nog onder een generieke naam ("Spreker 1") of verkeerde naam staan — pas die spreker aan naar de echte voornaam (hergebruik het bestaande speakerId als die naam al in de bekende sprekers staat).',
+      '3) Direct aanspreken bij naam: als regel A zegt "Hé Marc, hoe gaat het?" en regel B antwoordt "Goed hoor!", dan is regel A NIET Marc maar regel B wél Marc.',
+      '4) Info-fiche aanwijzingen: als iemand over zijn eigen partner, kinderen, adres of hobby spreekt die exact overeenkomt met een bekende spreker uit de lijst, corrigeer dan naar die spreker.',
+      'Wees conservatief: stel GEEN wijziging voor als het niet duidelijk fout is of als het om een normale doorlopende monoloog van dezelfde persoon gaat.',
+      'Geef voor elke voorgestelde correctie een korte, heldere Nederlandse reden (max 12 woorden).',
+      'Antwoord uitsluitend in geldige JSON volgens het schema.',
+    ].join(' ');
+
+    const userPrompt = [
+      knownLines ? `Bekende sprekers:\n${knownLines}` : 'Nog geen benoemde sprekers bekend.',
+      'Tijdlijnregels (chronologisch):',
+      conversationLines,
+      'Geef een korte Nederlandse samenvatting in "summary" en alle duidelijke correcties in "suggestions". Laat "suggestions" leeg ([]) als alles logisch lijkt.',
+    ].join('\n\n');
+
+    let rawResult: {
+      summary?: string;
+      suggestions?: Array<{
+        segmentId?: string;
+        suggestedSpeakerId?: string;
+        suggestedSpeakerLabel?: string;
+        confidence?: string;
+        reason?: string;
+      }>;
+    } | null = null;
+    let lastAuditErr: unknown = null;
+
+    if (hasGeminiKey()) {
+      try {
+        const { interaction } = await createInteractionWithFallback({
+          system_instruction: systemInstruction,
+          input: userPrompt,
+          generation_config: {
+            thinking_level: 'medium',
+          },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                summary: { type: 'string' },
+                suggestions: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      segmentId: { type: 'string' },
+                      suggestedSpeakerId: { type: 'string' },
+                      suggestedSpeakerLabel: { type: 'string' },
+                      confidence: { type: 'string', enum: ['hoog', 'gemiddeld'] },
+                      reason: { type: 'string' },
+                    },
+                    required: ['segmentId', 'suggestedSpeakerId', 'suggestedSpeakerLabel', 'confidence', 'reason'],
+                  },
+                },
+              },
+              required: ['summary', 'suggestions'],
+            },
+          },
+        });
+        rawResult = JSON.parse(interaction.output_text?.trim() || '{}');
+      } catch (err) {
+        lastAuditErr = err;
+        if (!isRetryableModelError(err) || !hasGroqKey()) {
+          throw err;
+        }
+        console.warn('[audit-speakers fallback] Gemini exhausted — trying Groq Llama');
+      }
+    }
+
+    if (!rawResult && hasGroqKey()) {
+      const apiKey = (process.env.GROQ_API_KEY || '').trim();
+      const chatRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'llama-3.3-70b-versatile',
+          temperature: 0.1,
+          response_format: { type: 'json_object' },
+          messages: [
+            {
+              role: 'system',
+              content:
+                `${systemInstruction} Antwoord met exact: {"summary": string, "suggestions": [{"segmentId": string, "suggestedSpeakerId": string, "suggestedSpeakerLabel": string, "confidence": "hoog"|"gemiddeld", "reason": string}]}.`,
+            },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (!chatRes.ok) {
+        const errText = await chatRes.text().catch(() => '');
+        throw new Error(`Groq audit ${chatRes.status}: ${errText.slice(0, 200)}`);
+      }
+      const chatData = (await chatRes.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      rawResult = JSON.parse(chatData.choices?.[0]?.message?.content?.trim() || '{}');
+    }
+
+    if (!rawResult) {
+      throw lastAuditErr ?? new Error('Kon sprekers niet controleren.');
+    }
+
+    const knownByName = new Map<string, AuditSpeakerInput>();
+    const knownById = new Map<string, AuditSpeakerInput>();
+    for (const sp of safeKnownSpeakers) {
+      knownById.set(sp.id.trim().toLowerCase(), sp);
+      if (sp.name?.trim()) knownByName.set(sp.name.trim().toLowerCase(), sp);
+    }
+
+    const seenSegIds = new Set<string>();
+    const cleanedSuggestions: SpeakerAuditSuggestionOutput[] = [];
+    for (const item of Array.isArray(rawResult.suggestions) ? rawResult.suggestions : []) {
+      const segId = (item?.segmentId || '').trim();
+      if (!segId || seenSegIds.has(segId)) continue;
+      const orig = segById.get(segId);
+      if (!orig) continue;
+
+      let sugLabel = (item.suggestedSpeakerLabel || '').trim();
+      let sugId = (item.suggestedSpeakerId || '').trim();
+      if (!sugLabel && !sugId) continue;
+
+      // Resolve against known speakers by name or id so we never create duplicate speaker entries
+      const matchedKnown =
+        (sugLabel ? knownByName.get(sugLabel.toLowerCase()) : undefined) ||
+        (sugId ? knownById.get(sugId.toLowerCase()) : undefined);
+      if (matchedKnown) {
+        sugId = matchedKnown.id;
+        sugLabel = matchedKnown.name;
+      } else {
+        if (!sugLabel) sugLabel = sugId;
+        if (!sugId) {
+          const numMatch = sugLabel.match(/^spreker\s*(\d+)$/i);
+          sugId = numMatch
+            ? `speaker-${numMatch[1]}`
+            : sugLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'speaker-2';
+        }
+      }
+
+      // Skip no-op suggestions
+      const sameId = sugId.toLowerCase() === orig.speakerId.trim().toLowerCase();
+      const sameName = sugLabel.toLowerCase() === orig.speakerName.trim().toLowerCase();
+      if (sameId && sameName) continue;
+
+      seenSegIds.add(segId);
+      cleanedSuggestions.push({
+        segmentId: segId,
+        currentSpeakerId: orig.speakerId,
+        currentSpeakerName: orig.speakerName,
+        suggestedSpeakerId: sugId,
+        suggestedSpeakerLabel: sugLabel,
+        confidence: item.confidence === 'hoog' ? 'hoog' : 'gemiddeld',
+        reason: (item.reason || 'Spreker lijkt gewisseld in dit gesprek').trim().slice(0, 140),
+      });
+    }
+
+    const summary =
+      typeof rawResult.summary === 'string' && rawResult.summary.trim()
+        ? rawResult.summary.trim()
+        : cleanedSuggestions.length === 0
+          ? 'Geen duidelijke sprekerfouten gevonden in deze fragmenten.'
+          : `${cleanedSuggestions.length} mogelijke spreker-aanpassing${cleanedSuggestions.length === 1 ? '' : 'en'} gevonden.`;
+
+    res.json({
+      checkedCount: validSegments.length,
+      summary,
+      suggestions: cleanedSuggestions,
+    });
+  } catch (err) {
+    console.error('[audit-speakers error]', err);
+    const { status, message } = extractGeminiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 

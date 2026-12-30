@@ -13,6 +13,9 @@ import {
   MapPin,
   RotateCcw,
   ExternalLink,
+  UserCheck,
+  Mic,
+  ArrowRight,
 } from 'lucide-react';
 import type { DaySummary, SpeakerProfile, TranscriptSegment } from '../types';
 import {
@@ -28,6 +31,7 @@ import {
   buildOpenStreetMapUrl,
   formatCoords,
 } from '../lib/location';
+import { auditTimelineSpeakers, type SpeakerAuditSuggestionDTO } from '../lib/api';
 import { InlineAudioButton, type ActivePlaybackTarget } from './AudioFragmentPlayer';
 import { SpeakerAvatar } from './SpeakerAvatar';
 
@@ -49,6 +53,8 @@ interface TimelineViewProps {
   onRenameSpeaker: (speakerId: string, newName: string) => void;
   onChangeSegmentSpeaker: (segmentId: string, speakerId: string) => void;
   onReassignSegmentSpeaker: (segmentId: string, targetName: string, explicitTargetId?: string) => void;
+  onApplyAuditSuggestions: (suggestions: SpeakerAuditSuggestionDTO[]) => Promise<number>;
+  onRediarizeClip: (chunkId: string) => Promise<number>;
   onQuickExportTxt: () => void;
   onExportHourTxt: (dateKey: string, hourKey: string) => void;
   compactTitle?: boolean;
@@ -225,6 +231,8 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   onRenameSpeaker,
   onChangeSegmentSpeaker,
   onReassignSegmentSpeaker,
+  onApplyAuditSuggestions,
+  onRediarizeClip,
   onQuickExportTxt,
   onExportHourTxt,
   compactTitle = false,
@@ -242,6 +250,18 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   const [modalDraftName, setModalDraftName] = useState('');
   const [modalSelectedId, setModalSelectedId] = useState<string | null>(null);
   const [modalApplyAll, setModalApplyAll] = useState(true);
+
+  const [auditOpen, setAuditOpen] = useState(false);
+  const [auditScanning, setAuditScanning] = useState(false);
+  const [auditApplying, setAuditApplying] = useState(false);
+  const [auditSummary, setAuditSummary] = useState<string | null>(null);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditSuggestions, setAuditSuggestions] = useState<SpeakerAuditSuggestionDTO[]>([]);
+  const [selectedSuggestionIds, setSelectedSuggestionIds] = useState<Set<string>>(() => new Set());
+  const [rediarizeRunning, setRediarizeRunning] = useState(false);
+  const [rediarizeDone, setRediarizeDone] = useState(0);
+  const [rediarizeTotal, setRediarizeTotal] = useState(0);
+  const [rediarizeStatus, setRediarizeStatus] = useState<string | null>(null);
 
   const openSpeakerModal = (seg: TranscriptSegment) => {
     const sp = speakerById.get(seg.speakerId);
@@ -402,6 +422,138 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
     setDraftSpeakerName('');
   };
 
+  const clipIdsInFiltered = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const chrono = [...filtered].sort(compareSegmentsChronologically);
+    for (const seg of chrono) {
+      if (seg.chunkId && availableClipIds.has(seg.chunkId) && !seen.has(seg.chunkId)) {
+        seen.add(seg.chunkId);
+        ordered.push(seg.chunkId);
+      }
+    }
+    return ordered;
+  }, [filtered, availableClipIds]);
+
+  const segmentById = useMemo(() => new Map(segments.map((s) => [s.id, s])), [segments]);
+
+  const openAuditModal = () => {
+    setAuditError(null);
+    setAuditSummary(null);
+    setAuditSuggestions([]);
+    setSelectedSuggestionIds(new Set());
+    setRediarizeStatus(null);
+    setAuditOpen(true);
+  };
+
+  const handleRunTextAudit = async () => {
+    const targetSegs = [...filtered].sort(compareSegmentsChronologically).slice(-240);
+    if (targetSegs.length === 0) return;
+    setAuditScanning(true);
+    setAuditError(null);
+    setAuditSummary(null);
+    setAuditSuggestions([]);
+    setSelectedSuggestionIds(new Set());
+
+    try {
+      const batches: TranscriptSegment[][] = [];
+      for (let i = 0; i < targetSegs.length; i += 120) {
+        batches.push(targetSegs.slice(i, i + 120));
+      }
+
+      const allSuggestions: SpeakerAuditSuggestionDTO[] = [];
+      let totalChecked = 0;
+      let lastSummary = '';
+
+      for (const batch of batches) {
+        const res = await auditTimelineSpeakers({
+          segments: batch.map((seg) => ({
+            id: seg.id,
+            time: formatClockTime(seg.startTimeIso),
+            speakerId: seg.speakerId,
+            speakerName: speakerById.get(seg.speakerId)?.name || seg.speakerId,
+            text: seg.text,
+            locationLabel: seg.locationLabel,
+            chunkId: seg.chunkId,
+          })),
+          knownSpeakers: speakers,
+        });
+        totalChecked += res.checkedCount;
+        if (res.summary) lastSummary = res.summary;
+        for (const s of res.suggestions) {
+          if (!allSuggestions.some((x) => x.segmentId === s.segmentId)) {
+            allSuggestions.push(s);
+          }
+        }
+      }
+
+      setAuditSuggestions(allSuggestions);
+      setSelectedSuggestionIds(new Set(allSuggestions.map((s) => s.segmentId)));
+      setAuditSummary(
+        allSuggestions.length === 0
+          ? `${totalChecked} fragmenten gecontroleerd — alle sprekers lijken te kloppen.`
+          : lastSummary ||
+              `${totalChecked} fragmenten gecontroleerd: ${allSuggestions.length} mogelijke verbeteringen gevonden.`
+      );
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : 'Kon sprekers niet controleren.');
+    } finally {
+      setAuditScanning(false);
+    }
+  };
+
+  const handleApplySelectedAudit = async () => {
+    const chosen = auditSuggestions.filter((s) => selectedSuggestionIds.has(s.segmentId));
+    if (chosen.length === 0) return;
+    setAuditApplying(true);
+    setAuditError(null);
+    try {
+      const updated = await onApplyAuditSuggestions(chosen);
+      setAuditSuggestions([]);
+      setSelectedSuggestionIds(new Set());
+      setAuditSummary(
+        updated === 1
+          ? '1 fragment in je tijdlijn aangepast.'
+          : `${updated} fragmenten in je tijdlijn aangepast.`
+      );
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : 'Kon wijzigingen niet toepassen.');
+    } finally {
+      setAuditApplying(false);
+    }
+  };
+
+  const handleRunAudioRediarize = async (clipIds: string[]) => {
+    if (clipIds.length === 0) return;
+    setRediarizeRunning(true);
+    setRediarizeDone(0);
+    setRediarizeTotal(clipIds.length);
+    setRediarizeStatus(null);
+    setAuditError(null);
+
+    let okCount = 0;
+    let totalSegs = 0;
+    let failCount = 0;
+
+    for (let i = 0; i < clipIds.length; i++) {
+      try {
+        const written = await onRediarizeClip(clipIds[i]);
+        okCount += 1;
+        totalSegs += written;
+      } catch {
+        failCount += 1;
+      }
+      setRediarizeDone(i + 1);
+    }
+
+    setRediarizeRunning(false);
+    setRediarizeStatus(
+      failCount > 0
+        ? `${okCount} van ${clipIds.length} opnames opnieuw herkend (${totalSegs} regels, ${failCount} mislukt).`
+        : `${okCount} ${okCount === 1 ? 'opname' : 'opnames'} opnieuw beluisterd en ${totalSegs} regels bijgewerkt.`
+    );
+  };
+
   return (
     <div className="space-y-4">
       {/* Header */}
@@ -428,7 +580,16 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          <button
+            type="button"
+            onClick={openAuditModal}
+            disabled={filtered.length === 0}
+            className="liquid-glass min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-medium text-[#007AFF] dark:text-[#0A84FF] hover:brightness-95 dark:hover:brightness-110 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+          >
+            <UserCheck className="w-3.5 h-3.5" />
+            <span>Controleer sprekers</span>
+          </button>
           <button
             type="button"
             onClick={onQuickExportTxt}
@@ -1124,6 +1285,240 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
           </div>
         );
       })()}
+      {auditOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+          onClick={() => {
+            if (!auditScanning && !auditApplying && !rediarizeRunning) setAuditOpen(false);
+          }}
+        >
+          <div
+            className="liquid-glass-strong w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-3xl p-5 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">
+                  Controleer sprekers in tijdlijn
+                </h3>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  Spoor fout ingestelde sprekers op via tekst &amp; info-fiches, of herluister opgeslagen audio op stemklank.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={auditScanning || auditApplying || rediarizeRunning}
+                onClick={() => setAuditOpen(false)}
+                className="min-w-[34px] min-h-[34px] inline-flex items-center justify-center rounded-xl text-zinc-500 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] disabled:opacity-40 cursor-pointer"
+                aria-label="Sluiten"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Section 1: Quick text/dialogue/info-card audit */}
+            <div className="rounded-2xl border border-black/[0.08] dark:border-white/[0.1] bg-black/[0.025] dark:bg-white/[0.03] p-3.5 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                    1. Snelle controle (tekst, dialoog &amp; info-fiches)
+                  </div>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    Controleert {Math.min(filtered.length, 240)} fragmenten op sprekerwissels, voorstellingen en info-fiches.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={auditScanning || rediarizeRunning || filtered.length === 0}
+                  onClick={handleRunTextAudit}
+                  className="min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] text-white text-xs font-semibold hover:brightness-105 disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {auditScanning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UserCheck className="w-3.5 h-3.5" />}
+                  <span>{auditScanning ? 'Scannen...' : 'Start scan'}</span>
+                </button>
+              </div>
+
+              {auditSummary && (
+                <p className="text-xs text-zinc-700 dark:text-zinc-200 bg-black/[0.04] dark:bg-white/[0.06] rounded-xl px-3 py-2">
+                  {auditSummary}
+                </p>
+              )}
+
+              {auditSuggestions.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
+                    <span>
+                      {selectedSuggestionIds.size} van {auditSuggestions.length} geselecteerd
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedSuggestionIds.size === auditSuggestions.length) {
+                          setSelectedSuggestionIds(new Set());
+                        } else {
+                          setSelectedSuggestionIds(new Set(auditSuggestions.map((s) => s.segmentId)));
+                        }
+                      }}
+                      className="text-[#007AFF] dark:text-[#0A84FF] font-medium hover:underline cursor-pointer"
+                    >
+                      {selectedSuggestionIds.size === auditSuggestions.length ? 'Alles uit' : 'Alles aan'}
+                    </button>
+                  </div>
+
+                  <div className="max-h-60 overflow-y-auto space-y-2 pr-0.5">
+                    {auditSuggestions.map((sug) => {
+                      const checked = selectedSuggestionIds.has(sug.segmentId);
+                      const seg = segmentById.get(sug.segmentId);
+                      return (
+                        <label
+                          key={sug.segmentId}
+                          className={`block rounded-xl border p-2.5 cursor-pointer transition-colors ${
+                            checked
+                              ? 'border-[#007AFF]/50 dark:border-[#0A84FF]/55 bg-[#007AFF]/[0.06] dark:bg-[#0A84FF]/[0.1]'
+                              : 'border-black/[0.08] dark:border-white/[0.08] bg-white/50 dark:bg-zinc-900/40'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                setSelectedSuggestionIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(sug.segmentId)) next.delete(sug.segmentId);
+                                  else next.add(sug.segmentId);
+                                  return next;
+                                });
+                              }}
+                              className="mt-0.5 accent-[#007AFF]"
+                            />
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex items-center flex-wrap gap-1.5 text-xs">
+                                {seg && (
+                                  <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
+                                    {formatClockTime(seg.startTimeIso)}
+                                  </span>
+                                )}
+                                <span className="line-through text-zinc-500 dark:text-zinc-400">
+                                  {sug.currentSpeakerName}
+                                </span>
+                                <ArrowRight className="w-3 h-3 text-zinc-400 shrink-0" />
+                                <span className="font-semibold text-[#007AFF] dark:text-[#0A84FF]">
+                                  {sug.suggestedSpeakerName}
+                                </span>
+                                <span className="text-[10px] uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                                  ({sug.confidence})
+                                </span>
+                              </div>
+                              {seg && (
+                                <p className="text-xs text-zinc-800 dark:text-zinc-200 line-clamp-2">
+                                  “{seg.text}”
+                                </p>
+                              )}
+                              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                {sug.reason}
+                              </p>
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      disabled={selectedSuggestionIds.size === 0 || auditApplying}
+                      onClick={handleApplySelectedAudit}
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                    >
+                      {auditApplying ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                      <span>Pas {selectedSuggestionIds.size} aan</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Section 2: Re-analyze saved audio clips acoustically */}
+            <div className="rounded-2xl border border-black/[0.08] dark:border-white/[0.1] bg-black/[0.025] dark:bg-white/[0.03] p-3.5 space-y-2.5">
+              <div>
+                <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
+                  <Mic className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#0A84FF]" />
+                  <span>2. Herluister opgeslagen audio (stemklank)</span>
+                </div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  {clipIdsInFiltered.length > 0
+                    ? `${clipIdsInFiltered.length} opgeslagen ${clipIdsInFiltered.length === 1 ? 'opname' : 'opnames'} beschikbaar in deze weergave. Scheidt stemmen opnieuw op echte stemklank.`
+                    : 'Geen opgeslagen audioclips gevonden voor deze weergave.'}
+                </p>
+              </div>
+
+              {clipIdsInFiltered.length > 0 && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  {clipIdsInFiltered.length > 5 && (
+                    <button
+                      type="button"
+                      disabled={rediarizeRunning || auditScanning}
+                      onClick={() => handleRunAudioRediarize(clipIdsInFiltered.slice(-5))}
+                      className="min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-black/[0.06] dark:bg-white/[0.1] text-zinc-800 dark:text-zinc-100 text-xs font-medium hover:bg-black/[0.1] dark:hover:bg-white/[0.15] disabled:opacity-40 cursor-pointer"
+                    >
+                      <span>Laatste 5 opnames</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={rediarizeRunning || auditScanning}
+                    onClick={() => handleRunAudioRediarize(clipIdsInFiltered)}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] text-white text-xs font-semibold hover:brightness-105 disabled:opacity-40 cursor-pointer"
+                  >
+                    {rediarizeRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mic className="w-3.5 h-3.5" />}
+                    <span>
+                      {rediarizeRunning
+                        ? `Bezig (${rediarizeDone}/${rediarizeTotal})...`
+                        : clipIdsInFiltered.length === 1
+                        ? 'Herluister 1 opname'
+                        : `Herluister alle ${clipIdsInFiltered.length}`}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {rediarizeRunning && rediarizeTotal > 0 && (
+                <div className="w-full h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
+                  <div
+                    className="h-full bg-[#007AFF] dark:bg-[#0A84FF] transition-all duration-300"
+                    style={{ width: `${Math.round((rediarizeDone / rediarizeTotal) * 100)}%` }}
+                  />
+                </div>
+              )}
+
+              {rediarizeStatus && (
+                <p className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 rounded-xl px-3 py-2">
+                  {rediarizeStatus}
+                </p>
+              )}
+            </div>
+
+            {auditError && (
+              <p className="text-xs text-rose-700 dark:text-rose-300 bg-rose-500/10 rounded-xl px-3 py-2">
+                {auditError}
+              </p>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={auditScanning || auditApplying || rediarizeRunning}
+                onClick={() => setAuditOpen(false)}
+                className="min-h-[38px] px-4 rounded-xl text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] disabled:opacity-40 cursor-pointer"
+              >
+                Sluiten
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

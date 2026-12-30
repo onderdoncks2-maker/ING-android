@@ -142,6 +142,111 @@ object DaglogApiClient {
         }
     }
 
+    fun auditTimelineSpeakers(
+        serverUrl: String,
+        entries: List<TranscriptEntry>,
+        knownSpeakers: List<SpeakerInfo>
+    ): SpeakerAuditResult {
+        val speakerMap = knownSpeakers.associateBy { it.id }
+        val segsJson = JSONArray()
+        for (e in entries.take(140)) {
+            val spName = speakerMap[e.speakerId]?.name ?: e.speakerId
+            segsJson.put(
+                JSONObject().apply {
+                    put("id", e.id)
+                    put("time", e.startTimeIso.substringAfter("T", "").take(5))
+                    put("hourKey", LocalArchive.canonicalHourKey(e))
+                    put("clipId", e.clipFileName)
+                    put("speakerId", e.speakerId)
+                    put("speakerName", spName)
+                    put("text", e.text)
+                }
+            )
+        }
+
+        val speakersJson = JSONArray()
+        for (s in knownSpeakers.take(30)) {
+            val cardJson = JSONObject().apply {
+                if (s.infoCard.partnerName.isNotBlank()) put("partnerName", s.infoCard.partnerName)
+                if (s.infoCard.children.isNotEmpty()) put("children", JSONArray(s.infoCard.children))
+                if (s.infoCard.address.isNotBlank()) put("address", s.infoCard.address)
+                if (s.infoCard.hobbies.isNotEmpty()) put("hobbies", JSONArray(s.infoCard.hobbies))
+                if (s.infoCard.notes.isNotBlank()) put("notes", s.infoCard.notes)
+            }
+            speakersJson.put(
+                JSONObject().apply {
+                    put("id", s.id)
+                    put("name", s.name)
+                    put("voiceProfile", s.voiceProfile)
+                    put("infoCard", cardJson)
+                }
+            )
+        }
+
+        val body = JSONObject().apply {
+            put("segments", segsJson)
+            put("knownSpeakers", speakersJson)
+        }
+
+        val endpoint = URL("${serverUrl.trimEnd('/')}/api/audit-speakers")
+        val conn = (endpoint.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 20_000
+            readTimeout = 90_000
+            instanceFollowRedirects = false
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        }
+
+        try {
+            conn.outputStream.use { out ->
+                out.write(body.toString().toByteArray(Charsets.UTF_8))
+            }
+
+            val code = conn.responseCode
+            if (code in 300..399) {
+                throw RuntimeException("Server vraagt om login (HTTP $code) — gebruik de gepubliceerde Mike Drop-URL")
+            }
+            if (code == 404) {
+                throw RuntimeException("Server nog niet bijgewerkt (HTTP 404) — publiceer eerst de nieuwste versie")
+            }
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+
+            if (code !in 200..299) {
+                val parsed = runCatching { JSONObject(raw) }.getOrNull()
+                val errMsg = parsed?.optString("error")?.ifBlank { null } ?: "Serverfout ($code)"
+                throw RuntimeException(errMsg)
+            }
+
+            val json = JSONObject(raw)
+            val arr = json.optJSONArray("suggestions") ?: JSONArray()
+            val suggestions = (0 until arr.length()).mapNotNull { i ->
+                val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+                val segId = obj.optString("segmentId", "").trim()
+                val sugLabel = obj.optString("suggestedSpeakerLabel", "").trim()
+                if (segId.isEmpty() || sugLabel.isEmpty()) return@mapNotNull null
+                SpeakerAuditSuggestion(
+                    segmentId = segId,
+                    currentSpeakerId = obj.optString("currentSpeakerId", ""),
+                    currentSpeakerName = obj.optString("currentSpeakerName", ""),
+                    suggestedSpeakerId = obj.optString("suggestedSpeakerId", ""),
+                    suggestedSpeakerLabel = sugLabel,
+                    confidence = obj.optString("confidence", "gemiddeld"),
+                    reason = obj.optString("reason", "")
+                )
+            }
+
+            return SpeakerAuditResult(
+                checkedCount = json.optInt("checkedCount", entries.size),
+                summary = json.optString("summary", ""),
+                suggestions = suggestions
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun checkHealth(serverUrl: String): String {
         val clean = serverUrl.trim().trimEnd('/')
         if (clean.isEmpty()) return "Vul eerst een Server-URL in."

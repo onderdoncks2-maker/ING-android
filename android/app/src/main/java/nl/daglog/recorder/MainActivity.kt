@@ -132,6 +132,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -253,6 +254,7 @@ private fun DaglogScreen(archive: LocalArchive) {
     var playbackToken by remember { mutableIntStateOf(0) }
     var pinEnabled by remember { mutableStateOf(PinStore.hasPin(context)) }
     var isLocked by remember { mutableStateOf(PinStore.hasPin(context)) }
+    var isDecoyMode by remember { mutableStateOf(false) }
     var pinModalMode by remember { mutableStateOf<PinMode?>(null) }
     val biometricSupported = remember { BiometricHelper.canAuthenticate(context) }
     var biometricEnabled by remember { mutableStateOf(PinStore.isBiometricEnabled(context)) }
@@ -816,6 +818,14 @@ private fun DaglogScreen(archive: LocalArchive) {
                     )
                 )
         )
+    if (isDecoyMode && !isLocked) {
+        DecoyScreen(
+            onLock = {
+                isLocked = true
+                isDecoyMode = false
+            }
+        )
+    } else {
     Scaffold(
         containerColor = Color.Transparent,
         bottomBar = {
@@ -944,11 +954,16 @@ private fun DaglogScreen(archive: LocalArchive) {
                     }
                 }
                 IconButton(onClick = {
-                    if (pinEnabled) isLocked = true else pinModalMode = PinMode.SETUP
+                    if (pinEnabled) {
+                        isLocked = true
+                        isDecoyMode = false
+                    } else {
+                        pinModalMode = PinMode.SETUP
+                    }
                 }) {
                     Icon(
                         imageVector = Icons.Default.Lock,
-                        contentDescription = if (pinEnabled) "Vergrendel app" else "Stel toegangscode in",
+                        contentDescription = if (pinEnabled) "Vergrendel app" else "Stel pincode in (6 cijfers)",
                         tint = MutedZinc
                     )
                 }
@@ -1014,6 +1029,10 @@ private fun DaglogScreen(archive: LocalArchive) {
                             }
                         }
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    },
+                    onArchiveUpdated = {
+                        speakers = archive.loadSpeakers()
+                        segments = archive.loadSegments()
                     }
                 )
 
@@ -1071,12 +1090,16 @@ private fun DaglogScreen(archive: LocalArchive) {
                     },
                     onSetupPin = { pinModalMode = PinMode.SETUP },
                     onChangePin = { pinModalMode = PinMode.CHANGE },
-                    onLockNow = { isLocked = true },
+                    onLockNow = {
+                        isLocked = true
+                        isDecoyMode = false
+                    },
                     onRemovePin = {
                         PinStore.clearPin(context)
                         pinEnabled = false
                         biometricEnabled = true
                         isLocked = false
+                        isDecoyMode = false
                     },
                     linkedBackupFolder = linkedBackupFolder,
                     lastBackupLabel = lastBackupLabel,
@@ -1100,6 +1123,7 @@ private fun DaglogScreen(archive: LocalArchive) {
         }
     }
     }
+    }
 
     if (isLocked && pinEnabled) {
         val activity = context as? FragmentActivity
@@ -1112,15 +1136,24 @@ private fun DaglogScreen(archive: LocalArchive) {
                 {
                     BiometricHelper.promptUnlock(
                         activity = activity,
-                        onSuccess = { isLocked = false },
-                        onError = { /* gebruiker kan alsnog beide pincodes invoeren */ }
+                        onSuccess = {
+                            isLocked = false
+                            isDecoyMode = false
+                        },
+                        onError = { /* gebruiker kan alsnog pincode invoeren */ }
                     )
                 }
             } else null,
-            onVerifyCode1 = { PinStore.verifyCode1(context, it) },
-            onVerifyCode2 = { PinStore.verifyCode2(context, it) },
-            onSavePins = { c1, c2 -> PinStore.savePins(context, c1, c2) },
-            onUnlocked = { isLocked = false }
+            onVerifyPin = { PinStore.verifyPin(context, it) },
+            onSavePin = { PinStore.savePin(context, it) },
+            onUnlocked = {
+                isLocked = false
+                isDecoyMode = false
+            },
+            onDecoyUnlocked = {
+                isLocked = false
+                isDecoyMode = true
+            }
         )
     }
 
@@ -1128,9 +1161,8 @@ private fun DaglogScreen(archive: LocalArchive) {
         PinLockScreen(
             mode = mode,
             isRecordingActive = snapshot.runState == RecorderRunState.RECORDING,
-            onVerifyCode1 = { PinStore.verifyCode1(context, it) },
-            onVerifyCode2 = { PinStore.verifyCode2(context, it) },
-            onSavePins = { c1, c2 -> PinStore.savePins(context, c1, c2) },
+            onVerifyPin = { PinStore.verifyPin(context, it) },
+            onSavePin = { PinStore.savePin(context, it) },
             onUnlocked = {
                 pinEnabled = true
                 pinModalMode = null
@@ -2107,10 +2139,22 @@ private fun TimelineTab(
     onLinkBackupFolder: () -> Unit,
     onPlayEntry: (TranscriptEntry) -> Unit,
     onRenameOrMergeSpeaker: (speakerId: String, newName: String) -> Unit,
-    onReassignSegmentSpeaker: (segmentId: String, targetName: String, explicitTargetId: String?) -> Unit
+    onReassignSegmentSpeaker: (segmentId: String, targetName: String, explicitTargetId: String?) -> Unit,
+    onArchiveUpdated: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val speakerMap = remember(speakers) { speakers.associateBy { it.id } }
     var editingSpeakerEntry by remember { mutableStateOf<TranscriptEntry?>(null) }
+    var showAuditDialog by remember { mutableStateOf(false) }
+    var auditBusy by remember { mutableStateOf(false) }
+    var auditProgressText by remember { mutableStateOf("") }
+    var auditProgressFraction by remember { mutableStateOf<Float?>(null) }
+    var auditError by remember { mutableStateOf<String?>(null) }
+    var auditSummary by remember { mutableStateOf("") }
+    var auditSuggestions by remember { mutableStateOf<List<SpeakerAuditSuggestion>>(emptyList()) }
+    var selectedSuggestionIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var auditDoneMessage by remember { mutableStateOf<String?>(null) }
     val filtered = remember(segments, searchQuery, speakerMap, speakers) {
         val terms = extractSearchTerms(searchQuery)
         if (terms.isEmpty()) segments
@@ -2177,6 +2221,18 @@ private fun TimelineTab(
             }
     }
 
+    val playableClipNames = remember(filtered) {
+        filtered
+            .filter { it.entryType != "call" && it.clipFileName.isNotBlank() && archive.hasPlayableAudio(it.clipFileName) }
+            .sortedWith(LocalArchive.segmentChronologicalComparator)
+            .reversed()
+            .map { it.clipFileName }
+            .distinct()
+    }
+    val transcriptEntries = remember(filtered) {
+        filtered.filter { it.entryType != "call" }
+    }
+
     OutlinedTextField(
         value = searchQuery,
         onValueChange = onSearchChange,
@@ -2194,6 +2250,64 @@ private fun TimelineTab(
             cursorColor = AccentBlue
         )
     )
+    if (transcriptEntries.isNotEmpty()) {
+        Spacer(modifier = Modifier.height(8.dp))
+        Surface(
+            onClick = {
+                auditError = null
+                auditDoneMessage = null
+                showAuditDialog = true
+            },
+            shape = RoundedCornerShape(14.dp),
+            color = SurfaceCard,
+            border = GlassStroke,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.People,
+                        contentDescription = null,
+                        tint = AccentBlue,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Controleer sprekers in tijdlijn",
+                            color = InkLight,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (playableClipNames.isNotEmpty()) {
+                                "${transcriptEntries.size} regels · ${playableClipNames.size} audio-opnames beschikbaar"
+                            } else {
+                                "${transcriptEntries.size} regels controleren op fouten"
+                            },
+                            color = MutedZinc,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+                Text(
+                    text = "Scan",
+                    color = AccentBlue,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+    }
     Spacer(modifier = Modifier.height(12.dp))
 
     if (groupedByHour.isEmpty()) {
@@ -2485,6 +2599,440 @@ private fun TimelineTab(
             dismissButton = {
                 TextButton(onClick = { editingSpeakerEntry = null }) {
                     Text("Annuleer", color = MutedZinc)
+                }
+            }
+        )
+    }
+
+    if (showAuditDialog) {
+        val entryById = remember(segments) { segments.associateBy { it.id } }
+
+        fun runTextAudit() {
+            val serverUrl = archive.serverUrl.trim()
+            if (serverUrl.isBlank()) {
+                auditError = "Stel eerst je Server-URL in bij Instellingen."
+                return
+            }
+            val targets = transcriptEntries
+                .sortedWith(LocalArchive.segmentChronologicalComparator)
+                .takeLast(240)
+            if (targets.isEmpty()) {
+                auditError = "Geen tekstfragmenten gevonden om te controleren."
+                return
+            }
+            auditBusy = true
+            auditError = null
+            auditDoneMessage = null
+            auditSummary = ""
+            auditSuggestions = emptyList()
+            selectedSuggestionIds = emptySet()
+            auditProgressFraction = null
+            auditProgressText = "Tijdlijn controleren op foute sprekers..."
+
+            scope.launch {
+                try {
+                    val batches = targets.chunked(120)
+                    val allSuggestions = mutableListOf<SpeakerAuditSuggestion>()
+                    var lastSummary = ""
+                    val currentSpeakers = withContext(Dispatchers.IO) { archive.loadSpeakers() }
+
+                    batches.forEachIndexed { idx, batch ->
+                        auditProgressText = if (batches.size > 1) {
+                            "Deel ${idx + 1} van ${batches.size} controleren (${batch.size} regels)..."
+                        } else {
+                            "${batch.size} tijdlijnregels controleren..."
+                        }
+                        auditProgressFraction = (idx.toFloat()) / batches.size.toFloat()
+                        val res = withContext(Dispatchers.IO) {
+                            DaglogApiClient.auditTimelineSpeakers(
+                                serverUrl = serverUrl,
+                                entries = batch,
+                                knownSpeakers = currentSpeakers
+                            )
+                        }
+                        allSuggestions.addAll(res.suggestions)
+                        if (res.summary.isNotBlank()) lastSummary = res.summary
+                    }
+
+                    val deduped = allSuggestions.distinctBy { it.segmentId }
+                    auditSuggestions = deduped
+                    selectedSuggestionIds = deduped.map { it.segmentId }.toSet()
+                    auditSummary = if (deduped.isEmpty()) {
+                        lastSummary.ifBlank { "Geen duidelijke sprekerfouten gevonden in de gecontroleerde fragmenten." }
+                    } else {
+                        "${deduped.size} mogelijke aanpassing${if (deduped.size == 1) "" else "en"} gevonden. Vink aan wat je wilt toepassen."
+                    }
+                    auditProgressFraction = 1f
+                } catch (e: Throwable) {
+                    auditError = e.message ?: "Kon sprekers niet controleren."
+                } finally {
+                    auditBusy = false
+                    auditProgressText = ""
+                    auditProgressFraction = null
+                }
+            }
+        }
+
+        fun runAudioRediarize(clipLimit: Int) {
+            val serverUrl = archive.serverUrl.trim()
+            if (serverUrl.isBlank()) {
+                auditError = "Stel eerst je Server-URL in bij Instellingen."
+                return
+            }
+            val clipsToRun = playableClipNames.take(clipLimit)
+            if (clipsToRun.isEmpty()) {
+                auditError = "Geen opgeslagen audiobestanden gevonden bij deze tijdlijn."
+                return
+            }
+            auditBusy = true
+            auditError = null
+            auditDoneMessage = null
+            auditSummary = ""
+            auditSuggestions = emptyList()
+            selectedSuggestionIds = emptySet()
+
+            scope.launch {
+                var succeeded = 0
+                var totalReplaced = 0
+                var lastErr: String? = null
+                try {
+                    clipsToRun.forEachIndexed { idx, clipName ->
+                        auditProgressText = "Audio ${idx + 1} van ${clipsToRun.size} opnieuw beluisteren..."
+                        auditProgressFraction = idx.toFloat() / clipsToRun.size.toFloat()
+                        try {
+                            val file = archive.getAudioFile(clipName)
+                            if (!file.exists() || file.length() < 1_000L) return@forEachIndexed
+                            val durationSec = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val retriever = MediaMetadataRetriever()
+                                    try {
+                                        retriever.setDataSource(file.absolutePath)
+                                        val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                                        (durMs / 1000.0).coerceAtLeast(1.0)
+                                    } finally {
+                                        runCatching { retriever.release() }
+                                    }
+                                }.getOrDefault(60.0)
+                            }
+                            val currentSpeakers = withContext(Dispatchers.IO) { archive.loadSpeakers() }
+                            val result = withContext(Dispatchers.IO) {
+                                DaglogApiClient.transcribeClip(
+                                    serverUrl = serverUrl,
+                                    audioFile = file,
+                                    durationSec = durationSec,
+                                    knownSpeakers = currentSpeakers,
+                                    languageHint = archive.languageHint
+                                )
+                            }
+                            if (result.isSpeechDetected && result.segments.isNotEmpty()) {
+                                val written = withContext(Dispatchers.IO) {
+                                    archive.replaceClipTranscript(clipName, result)
+                                }
+                                if (written > 0) {
+                                    succeeded++
+                                    totalReplaced += written
+                                    onArchiveUpdated()
+                                }
+                            }
+                        } catch (clipErr: Throwable) {
+                            lastErr = clipErr.message ?: clipErr.javaClass.simpleName
+                        }
+                    }
+
+                    auditDoneMessage = if (succeeded > 0) {
+                        "$succeeded opname${if (succeeded == 1) "" else "s"} opnieuw geanalyseerd op echte stemklank ($totalReplaced regels bijgewerkt)."
+                    } else {
+                        lastErr ?: "Kon geen opnames opnieuw analyseren."
+                    }
+                } finally {
+                    auditBusy = false
+                    auditProgressText = ""
+                    auditProgressFraction = null
+                }
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { if (!auditBusy) showAuditDialog = false },
+            containerColor = DialogSurface,
+            title = {
+                Text(
+                    text = "Sprekers in tijdlijn controleren",
+                    color = InkLight,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp
+                )
+            },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = "Spoor verkeerd toegewezen sprekers op in bestaande gesprekken of laat opgeslagen audio opnieuw beluisteren met de nieuwe stemscheiding.",
+                        color = MutedZinc,
+                        fontSize = 12.sp
+                    )
+
+                    if (auditBusy) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = auditProgressText.ifBlank { "Bezig met controleren..." },
+                                color = InkLight,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            val frac = auditProgressFraction
+                            if (frac != null) {
+                                LinearProgressIndicator(
+                                    progress = { frac.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = AccentBlue,
+                                    trackColor = TrackColor
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = AccentBlue,
+                                    trackColor = TrackColor
+                                )
+                            }
+                        }
+                    } else {
+                        // Knop 1: Snelle tekst- en contextcontrole
+                        Button(
+                            onClick = { runTextAudit() },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.People,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Snelle controle (tekst & info-fiches)", fontSize = 12.sp)
+                        }
+
+                        // Knop 2: Echte audio herbeluisteren (als opgeslagen .m4a bestanden bestaan)
+                        if (playableClipNames.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = SurfaceInset,
+                                border = GlassStroke,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Mic,
+                                            contentDescription = null,
+                                            tint = AccentBlue,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = "Herluister opgeslagen audio (stemklank)",
+                                            color = InkLight,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    Text(
+                                        text = "Gebruikt echte stemscheiding op je opgeslagen .m4a-clips en zet meteen de tijdsvolgorde juist.",
+                                        color = MutedZinc,
+                                        fontSize = 11.sp
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        val recentCount = minOf(5, playableClipNames.size)
+                                        OutlinedButton(
+                                            onClick = { runAudioRediarize(recentCount) },
+                                            border = GlassStroke,
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(12.dp)
+                                        ) {
+                                            Text("Laatste $recentCount", color = InkLight, fontSize = 11.sp)
+                                        }
+                                        if (playableClipNames.size > 5) {
+                                            OutlinedButton(
+                                                onClick = { runAudioRediarize(playableClipNames.size) },
+                                                border = GlassStroke,
+                                                modifier = Modifier.weight(1f),
+                                                shape = RoundedCornerShape(12.dp)
+                                            ) {
+                                                Text("Alle ${playableClipNames.size}", color = AccentBlue, fontSize = 11.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    auditError?.let { err ->
+                        Text(text = err, color = RecordRed, fontSize = 12.sp)
+                    }
+
+                    auditDoneMessage?.let { done ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0x2630D158),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = done,
+                                color = Color(0xFF30D158),
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    if (auditSummary.isNotBlank()) {
+                        Text(
+                            text = auditSummary,
+                            color = InkLight,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    if (auditSuggestions.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            auditSuggestions.forEach { sug ->
+                                val isChecked = sug.segmentId in selectedSuggestionIds
+                                val seg = entryById[sug.segmentId]
+                                val clock = seg?.startTimeIso?.substringAfter("T", "")?.take(5).orEmpty()
+                                Surface(
+                                    onClick = {
+                                        selectedSuggestionIds = if (isChecked) {
+                                            selectedSuggestionIds - sug.segmentId
+                                        } else {
+                                            selectedSuggestionIds + sug.segmentId
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (isChecked) Color(0x240A84FF) else SurfaceInset,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isChecked) AccentBlue else GlassBorder
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(top = 2.dp)
+                                                .size(18.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isChecked) AccentBlue else Color.Transparent)
+                                                .border(1.5.dp, if (isChecked) AccentBlue else MutedZinc, CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (isChecked) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                            }
+                                        }
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                if (clock.isNotBlank()) {
+                                                    Text(
+                                                        text = clock,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = MutedZinc,
+                                                        fontSize = 10.sp
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "${sug.currentSpeakerName} → ${sug.suggestedSpeakerLabel}",
+                                                    color = InkLight,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 12.sp
+                                                )
+                                            }
+                                            if (seg != null) {
+                                                Text(
+                                                    text = "\"${seg.text.take(120)}${if (seg.text.length > 120) "…" else ""}\"",
+                                                    color = MutedZinc,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (sug.reason.isNotBlank()) {
+                                                Text(
+                                                    text = sug.reason,
+                                                    color = AccentBlue,
+                                                    fontSize = 10.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                val toApply = auditSuggestions.filter { it.segmentId in selectedSuggestionIds }
+                if (toApply.isNotEmpty() && !auditBusy) {
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
+                        onClick = {
+                            scope.launch {
+                                val changed = withContext(Dispatchers.IO) {
+                                    archive.applySpeakerAuditSuggestions(toApply)
+                                }
+                                onArchiveUpdated()
+                                auditSuggestions = emptyList()
+                                selectedSuggestionIds = emptySet()
+                                auditSummary = ""
+                                auditDoneMessage = "$changed fragment${if (changed == 1) "" else "en"} aangepast (incl. scripten & back-up)."
+                                Toast.makeText(
+                                    context,
+                                    "$changed spreker${if (changed == 1) "" else "s"} aangepast",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    ) {
+                        Text("Pas ${toApply.size} toe")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !auditBusy,
+                    onClick = { showAuditDialog = false }
+                ) {
+                    Text("Sluiten", color = MutedZinc)
                 }
             }
         )
@@ -3880,7 +4428,7 @@ private fun FilesAndSettingsTab(
                     Text("App vergrendelen met code", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = if (pinEnabled) "Beveiligd met 2 codes (6 en 8 cijfers)." else "Stel 2 codes in (eerst 6, dan 8 cijfers) voor extra privacy.",
+                        text = if (pinEnabled) "Beveiligd met pincode (6 cijfers). Dwangcode 123456 opent een niet-opnemende pagina." else "Stel een toegangscode van 6 cijfers in. Dwangcode 123456 opent een stand-by pagina.",
                         fontSize = 12.sp,
                         color = MutedZinc
                     )
@@ -3897,7 +4445,7 @@ private fun FilesAndSettingsTab(
                             Button(
                                 onClick = onSetupPin,
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
-                            ) { Text("Stel 2 codes in") }
+                            ) { Text("Stel pincode in") }
                         }
                     }
 
@@ -3916,7 +4464,7 @@ private fun FilesAndSettingsTab(
                                     color = InkLight
                                 )
                                 Text(
-                                    text = "Ontgrendel met je vingerafdruk in plaats van beide pincodes.",
+                                    text = "Ontgrendel met je vingerafdruk in plaats van je pincode.",
                                     fontSize = 11.sp,
                                     color = MutedZinc
                                 )
@@ -4624,3 +5172,290 @@ private fun FilesAndSettingsTab(
         }
     }
 }
+
+@Composable
+fun DecoyScreen(
+    onLock: () -> Unit
+) {
+    var decoyTab by remember { mutableIntStateOf(0) }
+    var dummyRecording by remember { mutableStateOf(false) }
+    var dummySeconds by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(dummyRecording) {
+        if (dummyRecording) {
+            while (true) {
+                delay(1000L)
+                dummySeconds += 1
+            }
+        } else {
+            dummySeconds = 0
+        }
+    }
+
+    val timerText = String.format(
+        java.util.Locale.US,
+        "%02d:%02d:%02d",
+        dummySeconds / 3600,
+        (dummySeconds % 3600) / 60,
+        dummySeconds % 60
+    )
+
+    Scaffold(
+        containerColor = Color.Transparent,
+        bottomBar = {
+            Surface(
+                color = Color(0xD81C1C1E),
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                border = BorderStroke(1.dp, GlassBorder)
+            ) {
+                NavigationBar(containerColor = Color.Transparent) {
+                    NavigationBarItem(
+                        selected = decoyTab == 0,
+                        onClick = { decoyTab = 0 },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = AccentBlue,
+                            selectedTextColor = AccentBlue,
+                            indicatorColor = AccentBlue.copy(alpha = 0.22f),
+                            unselectedIconColor = MutedZinc,
+                            unselectedTextColor = MutedZinc
+                        ),
+                        icon = { Icon(Icons.Default.Mic, contentDescription = "Opnemen") },
+                        label = { Text("Opnemen", fontSize = 11.sp, fontWeight = FontWeight.Medium) }
+                    )
+                    NavigationBarItem(
+                        selected = decoyTab == 1,
+                        onClick = { decoyTab = 1 },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = AccentBlue,
+                            selectedTextColor = AccentBlue,
+                            indicatorColor = AccentBlue.copy(alpha = 0.22f),
+                            unselectedIconColor = MutedZinc,
+                            unselectedTextColor = MutedZinc
+                        ),
+                        icon = { Icon(Icons.Default.FormatListBulleted, contentDescription = "Tijdlijn") },
+                        label = { Text("Tijdlijn", fontSize = 11.sp, fontWeight = FontWeight.Medium) }
+                    )
+                    NavigationBarItem(
+                        selected = decoyTab == 2,
+                        onClick = { decoyTab = 2 },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = AccentBlue,
+                            selectedTextColor = AccentBlue,
+                            indicatorColor = AccentBlue.copy(alpha = 0.22f),
+                            unselectedIconColor = MutedZinc,
+                            unselectedTextColor = MutedZinc
+                        ),
+                        icon = { Icon(Icons.Default.People, contentDescription = "Sprekers") },
+                        label = { Text("Sprekers", fontSize = 11.sp, fontWeight = FontWeight.Medium) }
+                    )
+                }
+            }
+        }
+    ) { pad ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(pad)
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_daglog_logo),
+                        contentDescription = "Mike Drop logo",
+                        modifier = Modifier.size(34.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text("Mike Drop", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = InkLight)
+                }
+                IconButton(onClick = onLock) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = "Vergrendel app",
+                        tint = MutedZinc
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            when (decoyTab) {
+                0 -> {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (dummyRecording) Color(0x3330D158) else Color(0x1A8E8E93),
+                            border = BorderStroke(1.dp, if (dummyRecording) Color(0x6630D158) else GlassBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(if (dummyRecording) Color(0xFF30D158) else MutedZinc)
+                                )
+                                Text(
+                                    text = if (dummyRecording) "Opname gestart (stand-by)" else "Gereed om op te nemen",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (dummyRecording) Color(0xFF30D158) else MutedZinc
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(24.dp))
+
+                        Text(
+                            text = timerText,
+                            fontSize = 54.sp,
+                            fontWeight = FontWeight.Light,
+                            color = InkLight,
+                            fontFamily = FontFamily.Monospace
+                        )
+
+                        Spacer(modifier = Modifier.height(24.dp))
+
+                        // Calm idle flat soundwave
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.height(36.dp)
+                        ) {
+                            repeat(20) { i ->
+                                val h = if (dummyRecording) (6 + ((i * 3 + dummySeconds * 5) % 18)).dp else 4.dp
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(h)
+                                        .clip(CircleShape)
+                                        .background(if (dummyRecording) AccentBlue else Color(0x338E8E93))
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(36.dp))
+
+                        // Mic Button
+                        Box(
+                            modifier = Modifier
+                                .size(112.dp)
+                                .clip(CircleShape)
+                                .background(if (dummyRecording) Color(0xFFFF453A) else AccentBlue)
+                                .clickable { dummyRecording = !dummyRecording },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    imageVector = if (dummyRecording) Icons.Default.Stop else Icons.Default.Mic,
+                                    contentDescription = if (dummyRecording) "Stop" else "Opnemen",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(38.dp)
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = if (dummyRecording) "Stop" else "Opnemen",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(32.dp))
+
+                        Card(
+                            shape = RoundedCornerShape(20.dp),
+                            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                            border = GlassStroke,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("Microfoon", fontSize = 12.sp, color = MutedZinc)
+                                    Text("Ingebouwd (standaard)", fontSize = 12.sp, color = InkLight)
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("Locatie", fontSize = 12.sp, color = MutedZinc)
+                                    Text("Achtergrond actief", fontSize = 12.sp, color = InkLight)
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("Opslag", fontSize = 12.sp, color = MutedZinc)
+                                    Text("Lokaal op toestel", fontSize = 12.sp, color = InkLight)
+                                }
+                            }
+                        }
+                    }
+                }
+                1 -> {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FormatListBulleted,
+                            contentDescription = null,
+                            tint = MutedZinc,
+                            modifier = Modifier.size(48.dp)
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text("Geen opnames voor vandaag", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = InkLight)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            "Start een opname om het gesprek automatisch uitgeschreven te zien.",
+                            fontSize = 12.sp,
+                            color = MutedZinc,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+                2 -> {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.People,
+                            contentDescription = null,
+                            tint = MutedZinc,
+                            modifier = Modifier.size(48.dp)
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text("Nog geen sprekers geregistreerd", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = InkLight)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            "Tijdens opnames worden stemmen automatisch herkend en bewaard.",
+                            fontSize = 12.sp,
+                            color = MutedZinc,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

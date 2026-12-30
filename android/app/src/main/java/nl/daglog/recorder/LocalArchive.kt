@@ -276,6 +276,191 @@ class LocalArchive(context: Context) {
         return "Fragment aangepast naar '${targetSpeaker.name}'."
     }
 
+    @Synchronized
+    fun applySpeakerAuditSuggestions(suggestions: List<SpeakerAuditSuggestion>): Int {
+        if (suggestions.isEmpty()) return 0
+        val speakers = loadSpeakers().toMutableList()
+        val segments = loadSegments().toMutableList()
+        val bySegId = suggestions.associateBy { it.segmentId }
+        val affectedHours = mutableSetOf<String>()
+        var changedCount = 0
+
+        fun resolveOrCreateSpeaker(rawId: String, rawLabel: String): SpeakerInfo {
+            val cleanId = rawId.trim()
+            val cleanLabel = rawLabel.trim().ifEmpty { cleanId.ifEmpty { "Spreker ${speakers.size + 1}" } }
+            val existing = speakers.find { it.name.equals(cleanLabel, ignoreCase = true) }
+                ?: speakers.find { cleanId.isNotEmpty() && it.id.equals(cleanId, ignoreCase = true) }
+            if (existing != null) return existing
+
+            val baseId = if (cleanId.isNotEmpty()) {
+                cleanId
+            } else {
+                cleanLabel.lowercase(Locale.ROOT)
+                    .replace(Regex("[^a-z0-9]+"), "-")
+                    .trim('-')
+                    .ifEmpty { "speaker-${speakers.size + 1}" }
+            }
+            val uniqueId = if (speakers.any { it.id.equals(baseId, ignoreCase = true) }) {
+                "$baseId-${speakers.size + 1}"
+            } else {
+                baseId
+            }
+            val created = SpeakerInfo(
+                id = uniqueId,
+                name = cleanLabel,
+                voiceProfile = "",
+                colorHex = speakerPalette[speakers.size % speakerPalette.size]
+            )
+            speakers.add(created)
+            return created
+        }
+
+        for (i in segments.indices) {
+            val seg = segments[i]
+            val sug = bySegId[seg.id] ?: continue
+            val target = resolveOrCreateSpeaker(sug.suggestedSpeakerId, sug.suggestedSpeakerLabel)
+            if (seg.speakerId != target.id) {
+                segments[i] = seg.copy(speakerId = target.id)
+                affectedHours.add(canonicalHourKey(seg))
+                changedCount++
+            }
+        }
+
+        if (changedCount > 0) {
+            saveSpeakersWithoutBackup(speakers)
+            saveSegmentsWithoutBackup(segments.sortedWith(segmentChronologicalComparator))
+            rebuildHourlyTranscripts(affectedHours, segments, speakers)
+            SharedArchiveBackup.scheduleSync(appContext, this)
+        }
+        return changedCount
+    }
+
+    @Synchronized
+    fun replaceClipTranscript(
+        clipFileName: String,
+        result: TranscribeResponseResult
+    ): Int {
+        if (clipFileName.isBlank() || !result.isSpeechDetected || result.segments.isEmpty()) return 0
+
+        val speakers = loadSpeakers().toMutableList()
+        val allSegments = loadSegments()
+        val oldForClip = allSegments
+            .filter { it.clipFileName == clipFileName && it.entryType != "call" }
+            .sortedWith(segmentChronologicalComparator)
+        if (oldForClip.isEmpty()) return 0
+
+        val earliest = oldForClip.first()
+        val clipTsFromName = Regex("""clip-(\d+)\.""").find(clipFileName)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        val earliestMs = parseIsoMs(earliest.startTimeIso)
+        val estimatedBaseMs = earliestMs - (earliest.offsetStartSec.coerceAtLeast(0.0) * 1000.0).toLong()
+        val baseTimeMs = if (clipTsFromName != null && kotlin.math.abs(clipTsFromName - estimatedBaseMs) < 3_600_000L) {
+            clipTsFromName
+        } else {
+            estimatedBaseMs
+        }
+        val locationLabel = oldForClip.firstOrNull { it.locationLabel.isNotBlank() }?.locationLabel.orEmpty()
+        val latitude = oldForClip.firstOrNull { it.latitude != null }?.latitude
+        val longitude = oldForClip.firstOrNull { it.longitude != null }?.longitude
+
+        val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+        val batchPrefix = "recheck-${clipFileName.substringBeforeLast('.')}-${System.currentTimeMillis()}"
+
+        fun isGenericSpeakerName(label: String, id: String): Boolean {
+            val clean = label.trim()
+            if (clean.isEmpty()) return true
+            if (Regex("^(?:spreker|speaker|onbekende spreker)\\s*\\d*$", RegexOption.IGNORE_CASE).matches(clean)) {
+                return true
+            }
+            return clean.equals(id.trim(), ignoreCase = true)
+        }
+
+        val affectedHours = oldForClip.map { canonicalHourKey(it) }.toMutableSet()
+        val replacementEntries = mutableListOf<TranscriptEntry>()
+        var prevStartOffset = 0.0
+
+        result.segments.forEachIndexed { idx, seg ->
+            val rawId = seg.speakerId.trim().ifEmpty { "speaker-1" }
+            val rawLabel = seg.speakerLabel.trim().ifEmpty { rawId }
+            var sp = speakers.find { it.id == rawId }
+                ?: speakers.find { it.name.equals(rawLabel, ignoreCase = true) }
+
+            if (sp == null) {
+                sp = SpeakerInfo(
+                    id = rawId,
+                    name = rawLabel,
+                    voiceProfile = seg.voiceProfile,
+                    colorHex = speakerPalette[speakers.size % speakerPalette.size]
+                )
+                speakers.add(sp)
+            } else {
+                val shouldUpgradeName =
+                    isGenericSpeakerName(sp.name, sp.id) && !isGenericSpeakerName(rawLabel, rawId)
+                val shouldAddVoice = sp.voiceProfile.isBlank() && seg.voiceProfile.isNotBlank()
+                if (shouldUpgradeName || shouldAddVoice) {
+                    val updated = sp.copy(
+                        name = if (shouldUpgradeName) rawLabel else sp.name,
+                        voiceProfile = if (shouldAddVoice) seg.voiceProfile else sp.voiceProfile
+                    )
+                    val pos = speakers.indexOfFirst { it.id == sp!!.id }
+                    if (pos >= 0) speakers[pos] = updated
+                    sp = updated
+                }
+            }
+
+            val rawStart = seg.startOffsetSec.coerceAtLeast(0.0)
+            val startOffset = if (idx == 0) rawStart else rawStart.coerceAtLeast(prevStartOffset)
+            prevStartOffset = startOffset
+            val endOffset = seg.endOffsetSec.coerceAtLeast(startOffset + 1.0)
+            val absStartMs = baseTimeMs + (startOffset * 1000.0).toLong()
+            val entryDateKey = dateKeyFor(absStartMs)
+            val entryHourKey = hourKeyFor(absStartMs)
+            affectedHours.add(entryHourKey)
+
+            replacementEntries.add(
+                TranscriptEntry(
+                    id = "$batchPrefix-seg-%04d".format(Locale.US, idx),
+                    dateKey = entryDateKey,
+                    hourKey = entryHourKey,
+                    clipFileName = clipFileName,
+                    speakerId = sp.id,
+                    startTimeIso = isoFmt.format(Date(absStartMs)),
+                    offsetStartSec = startOffset,
+                    offsetEndSec = endOffset,
+                    text = seg.text.trim(),
+                    topic = if (idx == 0) result.topic else "",
+                    locationLabel = locationLabel,
+                    latitude = latitude,
+                    longitude = longitude
+                )
+            )
+        }
+
+        for (upd in result.speakerUpdates) {
+            val idx = speakers.indexOfFirst {
+                it.id == upd.speakerId || (upd.speakerLabel.isNotBlank() && it.name.equals(upd.speakerLabel, ignoreCase = true))
+            }
+            if (idx >= 0) {
+                val cur = speakers[idx]
+                val incCard = SpeakerInfoCard(
+                    partnerName = upd.partnerName,
+                    children = upd.children,
+                    address = upd.address,
+                    hobbies = upd.hobbies,
+                    notes = upd.notes
+                )
+                speakers[idx] = cur.copy(infoCard = mergeInfoCards(cur.infoCard, incCard))
+            }
+        }
+
+        val keptSegments = allSegments.filterNot { it.clipFileName == clipFileName && it.entryType != "call" }
+        val finalSegments = (keptSegments + replacementEntries).sortedWith(segmentChronologicalComparator)
+        saveSpeakersWithoutBackup(speakers)
+        saveSegmentsWithoutBackup(finalSegments)
+        rebuildHourlyTranscripts(affectedHours, finalSegments, speakers)
+        SharedArchiveBackup.scheduleSync(appContext, this)
+        return replacementEntries.size
+    }
+
     private fun rebuildHourlyTranscripts(
         hourKeys: Set<String>,
         allSegments: List<TranscriptEntry>,

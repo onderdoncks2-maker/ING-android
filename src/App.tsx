@@ -44,7 +44,12 @@ import {
   pickAutoSaveFile,
   type FileHandleLike,
 } from './lib/export';
-import { requestDaySummary, TranscribeApiError, transcribeAudioChunk } from './lib/api';
+import {
+  requestDaySummary,
+  TranscribeApiError,
+  transcribeAudioChunk,
+  type SpeakerAuditSuggestionDTO,
+} from './lib/api';
 import { useContinuousRecorder, type ReadyChunkPayload } from './hooks/useContinuousRecorder';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { RecordView } from './components/RecordView';
@@ -54,6 +59,7 @@ import { FilesView } from './components/FilesView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { AudioPlayerBar, type ActivePlaybackTarget } from './components/AudioFragmentPlayer';
 import { PinLockScreen } from './components/PinLockScreen';
+import { DecoyRecordView } from './components/DecoyRecordView';
 import {
   authenticateBiometricUnlock,
   clearBiometricUnlock,
@@ -104,6 +110,7 @@ export default function App() {
   const [pinEnabled, setPinEnabled] = useState<boolean>(() => hasPinConfigured());
   const [autoLockEnabled, setAutoLockEnabled] = useState<boolean>(() => getAutoLockOnHide());
   const [isLocked, setIsLocked] = useState<boolean>(() => hasPinConfigured());
+  const [isDecoyMode, setIsDecoyMode] = useState<boolean>(false);
   const [pinModalMode, setPinModalMode] = useState<'setup' | 'change' | null>(null);
   const [biometricSupported, setBiometricSupported] = useState(false);
   const [biometricEnabled, setBiometricEnabled] = useState<boolean>(() => isBiometricEnabled());
@@ -197,6 +204,7 @@ export default function App() {
     const onVisibility = () => {
       if (document.visibilityState === 'hidden' && pinEnabled && autoLockEnabled) {
         setIsLocked(true);
+        setIsDecoyMode(false);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -838,6 +846,257 @@ export default function App() {
     [showNotice]
   );
 
+  const handleApplyAuditSuggestions = useCallback(
+    async (suggestions: SpeakerAuditSuggestionDTO[]): Promise<number> => {
+      if (suggestions.length === 0) return 0;
+
+      const currentSpeakers = [...speakersRef.current];
+      const newSpeakersToSave: SpeakerProfile[] = [];
+      const targetBySegId = new Map<string, string>();
+
+      for (const s of suggestions) {
+        const cleanName = s.suggestedSpeakerName.trim();
+        const rawId = s.suggestedSpeakerId.trim();
+        let target =
+          (rawId ? currentSpeakers.find((sp) => sp.id === rawId) : undefined) ||
+          (cleanName
+            ? currentSpeakers.find((sp) => sp.name.trim().toLowerCase() === cleanName.toLowerCase())
+            : undefined);
+
+        if (!target) {
+          if (!cleanName) continue;
+          const newId =
+            rawId && !currentSpeakers.some((sp) => sp.id === rawId) ? rawId : makeId('speaker');
+          target = {
+            id: newId,
+            name: cleanName,
+            color: SPEAKER_PALETTE[currentSpeakers.length % SPEAKER_PALETTE.length],
+            voiceProfile: '',
+            createdAt: new Date().toISOString(),
+          };
+          currentSpeakers.push(target);
+          newSpeakersToSave.push(target);
+        }
+
+        targetBySegId.set(s.segmentId, target.id);
+      }
+
+      if (targetBySegId.size === 0) return 0;
+
+      const updatedSegments: TranscriptSegment[] = [];
+      setSegments((prev) =>
+        prev
+          .map((seg) => {
+            const nextSpeakerId = targetBySegId.get(seg.id);
+            if (!nextSpeakerId || nextSpeakerId === seg.speakerId) return seg;
+            const next = { ...seg, speakerId: nextSpeakerId };
+            updatedSegments.push(next);
+            return next;
+          })
+          .sort(compareSegmentsChronologically)
+      );
+
+      if (newSpeakersToSave.length > 0) {
+        setSpeakers(currentSpeakers);
+        speakersRef.current = currentSpeakers;
+        await saveSpeakers(newSpeakersToSave);
+      }
+      if (updatedSegments.length > 0) {
+        await saveSegments(updatedSegments);
+        showNotice(
+          updatedSegments.length === 1
+            ? '1 spreker in tijdlijn aangepast'
+            : `${updatedSegments.length} sprekers in tijdlijn aangepast`
+        );
+      }
+      return updatedSegments.length;
+    },
+    [showNotice]
+  );
+
+  const handleRediarizeClip = useCallback(
+    async (chunkId: string): Promise<number> => {
+      const clip = await getAudioClip(chunkId);
+      if (!clip) {
+        throw new Error('Opgeslagen audiofragment niet gevonden.');
+      }
+
+      const existingForClip = segmentsRef.current
+        .filter((s) => s.chunkId === chunkId)
+        .sort(compareSegmentsChronologically);
+
+      const firstSeg = existingForClip[0];
+      const baseStartIso = clip.startTimeIso || firstSeg?.startTimeIso || new Date().toISOString();
+      const baseStartMs = new Date(baseStartIso).getTime();
+
+      const result = await transcribeAudioChunk({
+        blob: clip.blob,
+        mimeType: clip.mimeType || 'audio/webm',
+        durationSec: clip.durationSec || 60,
+        knownSpeakers: speakersRef.current,
+        languageHint: settingsRef.current.languageHint,
+        diarize: true,
+      });
+
+      if (!result.isSpeechDetected || result.segments.length === 0) {
+        return 0;
+      }
+
+      const currentSpeakers = [...speakersRef.current];
+      const changedSpeakers: SpeakerProfile[] = [];
+      const isGenericSpeakerName = (label: string, id: string) => {
+        const clean = label.trim();
+        if (!clean) return true;
+        if (/^(?:spreker|speaker|onbekende spreker)\s*\d*$/i.test(clean)) return true;
+        return clean.toLowerCase() === id.trim().toLowerCase();
+      };
+
+      let prevOffsetStartSec = 0;
+      const newSegments: TranscriptSegment[] = result.segments.map((seg, idx) => {
+        const rawId = seg.speakerId.trim() || 'speaker-1';
+        const rawLabel = seg.speakerLabel.trim() || rawId;
+
+        let speaker =
+          currentSpeakers.find((s) => s.id === rawId) ||
+          currentSpeakers.find((s) => s.name.toLowerCase() === rawLabel.toLowerCase());
+
+        if (!speaker) {
+          speaker = {
+            id: rawId,
+            name: rawLabel,
+            color: SPEAKER_PALETTE[currentSpeakers.length % SPEAKER_PALETTE.length],
+            voiceProfile: seg.voiceProfile || '',
+            createdAt: baseStartIso,
+          };
+          currentSpeakers.push(speaker);
+          changedSpeakers.push(speaker);
+        } else {
+          const shouldUpgradeName =
+            isGenericSpeakerName(speaker.name, speaker.id) &&
+            !isGenericSpeakerName(rawLabel, rawId);
+          const shouldAddVoice = !speaker.voiceProfile && Boolean(seg.voiceProfile);
+          if (shouldUpgradeName || shouldAddVoice) {
+            speaker = {
+              ...speaker,
+              name: shouldUpgradeName ? rawLabel : speaker.name,
+              voiceProfile: shouldAddVoice ? seg.voiceProfile : speaker.voiceProfile,
+            };
+            const sIdx = currentSpeakers.findIndex((s) => s.id === speaker!.id);
+            if (sIdx >= 0) currentSpeakers[sIdx] = speaker;
+            if (!changedSpeakers.some((s) => s.id === speaker!.id)) {
+              changedSpeakers.push(speaker);
+            }
+          }
+        }
+
+        const rawOffsetStart = Math.max(0, Number(seg.startOffsetSec) || 0);
+        const offsetStartSec = idx === 0 ? rawOffsetStart : Math.max(prevOffsetStartSec, rawOffsetStart);
+        prevOffsetStartSec = offsetStartSec;
+        const offsetEndSec = Math.max(offsetStartSec + 1, Number(seg.endOffsetSec) || offsetStartSec + 2);
+        const startIso = new Date(baseStartMs + offsetStartSec * 1000).toISOString();
+        const endIso = new Date(baseStartMs + offsetEndSec * 1000).toISOString();
+        const segHourKey = getLocalHourKey(startIso) || clip.hourKey;
+
+        return {
+          id: makeId(`seg-${String(idx).padStart(4, '0')}`),
+          dateKey: getLocalDateKey(startIso),
+          hourKey: segHourKey,
+          chunkId,
+          speakerId: speaker.id,
+          startTimeIso: startIso,
+          endTimeIso: endIso,
+          offsetStartSec,
+          offsetEndSec,
+          durationSec: Math.max(1, offsetEndSec - offsetStartSec),
+          text: seg.text,
+          topic: idx === 0 && result.topic ? result.topic : firstSeg?.topic,
+          source: firstSeg?.source || 'live',
+          language: result.language || firstSeg?.language || 'nl',
+          locationLabel: firstSeg?.locationLabel,
+          latitude: firstSeg?.latitude,
+          longitude: firstSeg?.longitude,
+        };
+      });
+
+      if (Array.isArray(result.speakerUpdates) && result.speakerUpdates.length > 0) {
+        const mergeStringList = (existing: string[] = [], incoming: string[] = []) => {
+          const seen = new Set(existing.map((x) => x.trim().toLowerCase()).filter(Boolean));
+          const next = [...existing];
+          for (const raw of incoming) {
+            const clean = raw.trim();
+            if (clean && !seen.has(clean.toLowerCase())) {
+              seen.add(clean.toLowerCase());
+              next.push(clean);
+            }
+          }
+          return next;
+        };
+
+        for (const upd of result.speakerUpdates) {
+          const idx = currentSpeakers.findIndex(
+            (s) =>
+              s.id === upd.speakerId ||
+              (upd.speakerLabel && s.name.toLowerCase() === upd.speakerLabel.trim().toLowerCase())
+          );
+          if (idx < 0) continue;
+          const prevSp = currentSpeakers[idx];
+          const prevCard = prevSp.infoCard || {};
+          const nextChildren = mergeStringList(prevCard.children, upd.children);
+          const nextHobbies = mergeStringList(prevCard.hobbies, upd.hobbies);
+          const incomingNotes = upd.notes?.trim();
+          const prevNotes = prevCard.notes?.trim();
+          let nextNotes = prevNotes;
+          if (incomingNotes) {
+            if (!prevNotes) nextNotes = incomingNotes;
+            else if (!prevNotes.toLowerCase().includes(incomingNotes.toLowerCase())) {
+              nextNotes = `${prevNotes}\n${incomingNotes}`;
+            }
+          }
+          const nextCard: SpeakerInfoCard = {
+            ...prevCard,
+            ...(upd.partnerName?.trim() ? { partnerName: upd.partnerName.trim() } : {}),
+            ...(upd.address?.trim() ? { address: upd.address.trim() } : {}),
+            ...(nextChildren.length > 0 ? { children: nextChildren } : {}),
+            ...(nextHobbies.length > 0 ? { hobbies: nextHobbies } : {}),
+            ...(nextNotes ? { notes: nextNotes } : {}),
+          };
+          const upgradedName =
+            upd.speakerLabel?.trim() &&
+            isGenericSpeakerName(prevSp.name, prevSp.id) &&
+            !isGenericSpeakerName(upd.speakerLabel, prevSp.id)
+              ? upd.speakerLabel.trim()
+              : prevSp.name;
+          const updatedSpeaker: SpeakerProfile = {
+            ...prevSp,
+            name: upgradedName,
+            infoCard: Object.keys(nextCard).length > 0 ? nextCard : prevSp.infoCard,
+          };
+          currentSpeakers[idx] = updatedSpeaker;
+          const existingChangeIdx = changedSpeakers.findIndex((s) => s.id === updatedSpeaker.id);
+          if (existingChangeIdx >= 0) changedSpeakers[existingChangeIdx] = updatedSpeaker;
+          else changedSpeakers.push(updatedSpeaker);
+        }
+      }
+
+      const oldIds = existingForClip.map((s) => s.id);
+      const oldIdSet = new Set(oldIds);
+
+      if (changedSpeakers.length > 0) {
+        setSpeakers(currentSpeakers);
+        speakersRef.current = currentSpeakers;
+        await saveSpeakers(changedSpeakers);
+      }
+
+      setSegments((prev) =>
+        [...prev.filter((s) => !oldIdSet.has(s.id)), ...newSegments].sort(compareSegmentsChronologically)
+      );
+      await Promise.all(oldIds.map((id) => removeSegment(id)));
+      await saveSegments(newSegments);
+      return newSegments.length;
+    },
+    []
+  );
+
   const handleDeleteSegment = useCallback(async (id: string) => {
     setSegments((prev) => prev.filter((seg) => seg.id !== id));
     setActivePlayback((curr) => (curr?.segmentId === id ? null : curr));
@@ -1240,13 +1499,14 @@ export default function App() {
               onClick={() => {
                 if (pinEnabled) {
                   setIsLocked(true);
+                  setIsDecoyMode(false);
                 } else {
                   setPinModalMode('setup');
                 }
               }}
               className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-2xl text-black/65 dark:text-white/75 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
               aria-label={pinEnabled ? 'Vergrendel app' : 'Stel toegangscode in'}
-              title={pinEnabled ? 'Vergrendel app' : 'Stel 2 codes in (6 + 8 cijfers)'}
+              title={pinEnabled ? 'Vergrendel app' : 'Stel pincode in (6 cijfers)'}
             >
               <Lock className="w-4 h-4" />
             </button>
@@ -1342,6 +1602,8 @@ export default function App() {
                 onRenameSpeaker={handleRenameSpeaker}
                 onChangeSegmentSpeaker={handleChangeSegmentSpeaker}
                 onReassignSegmentSpeaker={handleReassignSegmentSpeaker}
+                onApplyAuditSuggestions={handleApplyAuditSuggestions}
+                onRediarizeClip={handleRediarizeClip}
                 onQuickExportTxt={handleQuickExportTxt}
                 onExportHourTxt={handleExportHourTxt}
                 compactTitle
@@ -1370,6 +1632,8 @@ export default function App() {
               onRenameSpeaker={handleRenameSpeaker}
               onChangeSegmentSpeaker={handleChangeSegmentSpeaker}
               onReassignSegmentSpeaker={handleReassignSegmentSpeaker}
+              onApplyAuditSuggestions={handleApplyAuditSuggestions}
+              onRediarizeClip={handleRediarizeClip}
               onQuickExportTxt={handleQuickExportTxt}
               onExportHourTxt={handleExportHourTxt}
             />
@@ -1444,7 +1708,10 @@ export default function App() {
                   });
                 }
               }}
-              onLockNow={() => setIsLocked(true)}
+              onLockNow={() => {
+                setIsLocked(true);
+                setIsDecoyMode(false);
+              }}
               onPickAutoSaveFile={handlePickAutoSaveFile}
               onClearAutoSaveFile={() => setAutoSaveHandle(null)}
               onPickAudioArchiveDir={() => {
@@ -1500,14 +1767,35 @@ export default function App() {
         </div>
       )}
 
-      {/* Dual PIN / Fingerprint Lock Overlay (never interrupts ongoing recording) */}
+      {/* Decoy Mode (opened via 123456 PIN; real recording continues silently in background) */}
+      {isDecoyMode && !isLocked && (
+        <div className="fixed inset-0 z-40 overflow-y-auto">
+          <DecoyRecordView
+            darkMode={settings.darkMode}
+            onToggleDarkMode={() => handleUpdateSettings({ darkMode: !settings.darkMode })}
+            onLock={() => {
+              setIsLocked(true);
+              setIsDecoyMode(false);
+            }}
+          />
+        </div>
+      )}
+
+      {/* PIN / Fingerprint Lock Overlay (never interrupts ongoing recording) */}
       {isLocked && pinEnabled && (
         <PinLockScreen
           mode="unlock"
           isRecordingActive={recorder.status === 'recording'}
           biometricAvailable={biometricSupported && biometricEnabled}
           onBiometricUnlock={authenticateBiometricUnlock}
-          onSuccess={() => setIsLocked(false)}
+          onSuccess={() => {
+            setIsLocked(false);
+            setIsDecoyMode(false);
+          }}
+          onDecoyUnlock={() => {
+            setIsLocked(false);
+            setIsDecoyMode(true);
+          }}
         />
       )}
 

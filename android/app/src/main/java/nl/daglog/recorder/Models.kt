@@ -76,3 +76,19 @@ data class TranscribeResponseResult(
     val segments: List<TranscribedSegmentResult>,
     val speakerUpdates: List<SpeakerUpdateResult> = emptyList()
 )
+
+data class SpeakerAuditSuggestion(
+    val segmentId: String,
+    val currentSpeakerId: String,
+    val currentSpeakerName: String,
+    val suggestedSpeakerId: String,
+    val suggestedSpeakerLabel: String,
+    val confidence: String = "gemiddeld",
+    val reason: String = ""
+)
+
+data class SpeakerAuditResult(
+    val checkedCount: Int,
+    val summary: String,
+    val suggestions: List<SpeakerAuditSuggestion>
+)

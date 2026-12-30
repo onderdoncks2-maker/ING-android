@@ -165,3 +165,60 @@ export async function identifyLiveSpeaker(params: {
 
   return (await response.json()) as LiveSpeakerResponseDTO;
 }
+
+export interface SpeakerAuditSuggestionDTO {
+  segmentId: string;
+  currentSpeakerId: string;
+  currentSpeakerName: string;
+  suggestedSpeakerId: string;
+  suggestedSpeakerName: string;
+  confidence: 'hoog' | 'gemiddeld' | 'laag';
+  reason: string;
+}
+
+export interface SpeakerAuditResponseDTO {
+  checkedCount: number;
+  summary: string;
+  suggestions: SpeakerAuditSuggestionDTO[];
+}
+
+export async function auditTimelineSpeakers(params: {
+  segments: Array<{
+    id: string;
+    time: string;
+    speakerId: string;
+    speakerName: string;
+    text: string;
+    locationLabel?: string;
+    chunkId?: string;
+  }>;
+  knownSpeakers: SpeakerProfile[];
+}): Promise<SpeakerAuditResponseDTO> {
+  const response = await fetch('/api/audit-speakers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      segments: params.segments,
+      knownSpeakers: params.knownSpeakers.map((s) => ({
+        id: s.id,
+        name: s.name,
+        voiceProfile: s.voiceProfile,
+        infoCard: s.infoCard,
+      })),
+    }),
+  });
+
+  if (!response.ok) {
+    let message = `Kon sprekers niet controleren (${response.status}).`;
+    try {
+      const data = (await response.json()) as { error?: string };
+      if (data?.error) message = data.error;
+    } catch {
+      // ignore json parse failure
+    }
+    throw new Error(message);
+  }
+
+  return (await response.json()) as SpeakerAuditResponseDTO;
+}
+

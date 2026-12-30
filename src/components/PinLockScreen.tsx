@@ -1,22 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Delete, Fingerprint, ShieldCheck } from 'lucide-react';
 import {
-  CODE1_LENGTH,
-  CODE2_LENGTH,
-  savePins,
-  verifyCode1,
-  verifyCode2,
+  DECOY_PIN,
+  isDecoyPin,
+  PIN_LENGTH,
+  savePin,
+  verifyPin,
 } from '../lib/pinLock';
 
-type PinStep =
-  | 'unlock1'
-  | 'unlock2'
-  | 'verifyOld1'
-  | 'verifyOld2'
-  | 'newCode1'
-  | 'confirmCode1'
-  | 'newCode2'
-  | 'confirmCode2';
+type PinStep = 'unlock' | 'verifyOld' | 'newCode' | 'confirmCode';
 
 const KEYPAD_ROWS: Array<Array<{ digit: string; letters: string }>> = [
   [
@@ -44,11 +36,8 @@ interface PinLockScreenProps {
   titleOverride?: string;
   subtitleOverride?: string;
   onSuccess: () => void;
+  onDecoyUnlock?: () => void;
   onCancel?: () => void;
-}
-
-function lengthForStep(step: PinStep): number {
-  return step.endsWith('2') ? CODE2_LENGTH : CODE1_LENGTH;
 }
 
 export const PinLockScreen: React.FC<PinLockScreenProps> = ({
@@ -59,110 +48,78 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
   titleOverride,
   subtitleOverride,
   onSuccess,
+  onDecoyUnlock,
   onCancel,
 }) => {
   const [step, setStep] = useState<PinStep>(
-    mode === 'unlock' ? 'unlock1' : mode === 'change' ? 'verifyOld1' : 'newCode1'
+    mode === 'unlock' ? 'unlock' : mode === 'change' ? 'verifyOld' : 'newCode'
   );
   const [digits, setDigits] = useState('');
-  const [pendingCode1, setPendingCode1] = useState('');
-  const [pendingCode2, setPendingCode2] = useState('');
+  const [pendingCode, setPendingCode] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const activeLength = lengthForStep(step);
+  const activeLength = PIN_LENGTH;
 
   const handleComplete = useCallback(
     async (entered: string) => {
       setBusy(true);
       setErrorMsg(null);
       try {
-        if (step === 'unlock1') {
-          if (await verifyCode1(entered)) {
+        if (step === 'unlock') {
+          // Decoy pin 123456 opens decoy idle recording page
+          if (isDecoyPin(entered)) {
             setDigits('');
-            setStep('unlock2');
-          } else {
-            setErrorMsg('Code 1 is onjuist. Probeer opnieuw.');
-            window.setTimeout(() => setDigits(''), 220);
+            if (onDecoyUnlock) {
+              onDecoyUnlock();
+            } else {
+              onSuccess();
+            }
+            return;
           }
-          return;
-        }
 
-        if (step === 'unlock2') {
-          if (await verifyCode2(entered)) {
+          if (await verifyPin(entered)) {
             setDigits('');
             onSuccess();
           } else {
-            setErrorMsg('Code 2 is onjuist. Begin opnieuw bij code 1.');
-            window.setTimeout(() => {
-              setDigits('');
-              setStep('unlock1');
-            }, 300);
-          }
-          return;
-        }
-
-        if (step === 'verifyOld1') {
-          if (await verifyCode1(entered)) {
-            setDigits('');
-            setStep('verifyOld2');
-          } else {
-            setErrorMsg('Huidige code 1 klopt niet.');
+            setErrorMsg('Pincode is onjuist. Probeer opnieuw.');
             window.setTimeout(() => setDigits(''), 220);
           }
           return;
         }
 
-        if (step === 'verifyOld2') {
-          if (await verifyCode2(entered)) {
+        if (step === 'verifyOld') {
+          if (await verifyPin(entered)) {
             setDigits('');
-            setStep('newCode1');
+            setStep('newCode');
           } else {
-            setErrorMsg('Huidige code 2 klopt niet. Begin opnieuw bij code 1.');
-            window.setTimeout(() => {
-              setDigits('');
-              setStep('verifyOld1');
-            }, 300);
+            setErrorMsg('Huidige pincode klopt niet.');
+            window.setTimeout(() => setDigits(''), 220);
           }
           return;
         }
 
-        if (step === 'newCode1') {
-          setPendingCode1(entered);
-          setDigits('');
-          setStep('confirmCode1');
-          return;
-        }
-
-        if (step === 'confirmCode1') {
-          if (entered !== pendingCode1) {
-            setErrorMsg('Code 1 komt niet overeen. Kies opnieuw.');
-            setPendingCode1('');
-            setDigits('');
-            setStep('newCode1');
+        if (step === 'newCode') {
+          if (entered === DECOY_PIN) {
+            setErrorMsg('123456 is gereserveerd als decoy code. Kies een andere pincode.');
+            window.setTimeout(() => setDigits(''), 300);
             return;
           }
+          setPendingCode(entered);
           setDigits('');
-          setStep('newCode2');
+          setStep('confirmCode');
           return;
         }
 
-        if (step === 'newCode2') {
-          setPendingCode2(entered);
-          setDigits('');
-          setStep('confirmCode2');
-          return;
-        }
-
-        if (step === 'confirmCode2') {
-          if (entered !== pendingCode2) {
-            setErrorMsg('Code 2 komt niet overeen. Kies opnieuw.');
-            setPendingCode2('');
+        if (step === 'confirmCode') {
+          if (entered !== pendingCode) {
+            setErrorMsg('Pincode komt niet overeen. Kies opnieuw.');
+            setPendingCode('');
             setDigits('');
-            setStep('newCode2');
+            setStep('newCode');
             return;
           }
-          await savePins(pendingCode1, entered, true);
+          await savePin(entered, true);
           setDigits('');
           onSuccess();
         }
@@ -170,7 +127,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
         setBusy(false);
       }
     },
-    [onSuccess, pendingCode1, pendingCode2, step]
+    [onDecoyUnlock, onSuccess, pendingCode, step]
   );
 
   const pressDigit = useCallback(
@@ -212,37 +169,39 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
   }, [onCancel, pressBackspace, pressDigit]);
 
   const stepBadge =
-    step.endsWith('2') ? 'Stap 2 van 2 · 8 cijfers' : 'Stap 1 van 2 · 6 cijfers';
+    mode === 'setup'
+      ? step === 'newCode'
+        ? 'Stap 1 van 2 · 6 cijfers'
+        : 'Stap 2 van 2 · Bevestigen'
+      : mode === 'change'
+      ? step === 'verifyOld'
+        ? 'Stap 1 van 3 · Huidige code'
+        : step === 'newCode'
+        ? 'Stap 2 van 3 · Nieuwe code'
+        : 'Stap 3 van 3 · Bevestigen'
+      : 'Toegangscode · 6 cijfers';
 
   const title =
     titleOverride ||
-    (step === 'unlock1'
-      ? 'Voer code 1 in (6 cijfers)'
-      : step === 'unlock2'
-      ? 'Voer code 2 in (8 cijfers)'
-      : step === 'verifyOld1'
-      ? 'Huidige code 1 invoeren'
-      : step === 'verifyOld2'
-      ? 'Huidige code 2 invoeren'
-      : step === 'newCode1'
-      ? 'Kies code 1 (6 cijfers)'
-      : step === 'confirmCode1'
-      ? 'Bevestig code 1 (6 cijfers)'
-      : step === 'newCode2'
-      ? 'Kies code 2 (8 cijfers)'
-      : 'Bevestig code 2 (8 cijfers)');
+    (step === 'unlock'
+      ? 'Voer pincode in'
+      : step === 'verifyOld'
+      ? 'Huidige pincode invoeren'
+      : step === 'newCode'
+      ? 'Kies pincode (6 cijfers)'
+      : 'Bevestig pincode (6 cijfers)');
 
   const subtitle =
     subtitleOverride ||
-    (step === 'unlock1' || step === 'unlock2'
+    (step === 'unlock'
       ? isRecordingActive
         ? 'Opname loopt op de achtergrond gewoon door.'
         : biometricAvailable
-        ? 'Gebruik je vingerafdruk of voer beide codes in.'
-        : 'Beide codes zijn nodig om Mike Drop te openen.'
-      : step === 'confirmCode1' || step === 'confirmCode2'
-      ? `Voer dezelfde ${activeLength} cijfers nog een keer in.`
-      : 'Beide codes worden versleuteld lokaal bewaard.');
+        ? 'Gebruik je vingerafdruk of voer je pincode in.'
+        : 'Voer je 6-cijferige pincode in om te openen.'
+      : step === 'confirmCode'
+      ? 'Voer dezelfde 6 cijfers nog een keer in.'
+      : 'Je pincode wordt versleuteld lokaal bewaard.');
 
   const handleBiometricClick = useCallback(async () => {
     if (!onBiometricUnlock || busy) return;
@@ -280,9 +239,9 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
           {subtitle}
         </p>
 
-        {/* 6 or 8 Circular PIN Indicator Dots */}
+        {/* 6 Circular PIN Indicator Dots */}
         <div
-          className="mt-7 flex items-center justify-center gap-2.5 sm:gap-3.5"
+          className="mt-7 flex items-center justify-center gap-3"
           aria-label={`${digits.length} van ${activeLength} cijfers ingevuld`}
         >
           {Array.from({ length: activeLength }).map((_, i) => {

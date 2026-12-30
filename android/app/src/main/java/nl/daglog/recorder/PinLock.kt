@@ -2,7 +2,6 @@ package nl.daglog.recorder
 
 import android.content.Context
 import android.util.Base64
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,7 +17,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Shield
@@ -36,7 +34,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -53,19 +50,32 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 object PinStore {
-    private const val PREFS = "daglog_pin_prefs_v2"
-    private const val KEY_SALT_1 = "pin_salt_1"
-    private const val KEY_HASH_1 = "pin_hash_1"
-    private const val KEY_SALT_2 = "pin_salt_2"
-    private const val KEY_HASH_2 = "pin_hash_2"
+    private const val PREFS = "daglog_pin_prefs_v3"
+    private const val PREFS_LEGACY = "daglog_pin_prefs_v2"
+    private const val KEY_SALT = "pin_salt"
+    private const val KEY_HASH = "pin_hash"
     private const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
 
-    const val CODE1_LENGTH = 6
-    const val CODE2_LENGTH = 8
+    // Legacy keys
+    private const val KEY_SALT_1 = "pin_salt_1"
+    private const val KEY_HASH_1 = "pin_hash_1"
 
-    private fun hash(pin: String, salt: String, slot: String): String {
+    const val PIN_LENGTH = 6
+    const val DECOY_PIN = "123456"
+
+    // Backward compatibility constants
+    const val CODE1_LENGTH = 6
+    const val CODE2_LENGTH = 6
+
+    private fun hash(pin: String, salt: String): String {
         val md = MessageDigest.getInstance("SHA-256")
-        val bytes = md.digest("$salt:$slot:$pin:daglog".toByteArray(Charsets.UTF_8))
+        val bytes = md.digest("$salt:$pin:daglog_v3".toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    private fun hashLegacy(pin: String, salt: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val bytes = md.digest("$salt:1:$pin:daglog".toByteArray(Charsets.UTF_8))
         return Base64.encodeToString(bytes, Base64.NO_WRAP)
     }
 
@@ -77,37 +87,65 @@ object PinStore {
 
     fun hasPin(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return prefs.contains(KEY_HASH_1) && prefs.contains(KEY_SALT_1) &&
-            prefs.contains(KEY_HASH_2) && prefs.contains(KEY_SALT_2)
+        if (prefs.contains(KEY_HASH) && prefs.contains(KEY_SALT)) return true
+        val legacy = context.getSharedPreferences(PREFS_LEGACY, Context.MODE_PRIVATE)
+        return legacy.contains(KEY_HASH_1) && legacy.contains(KEY_SALT_1)
     }
 
-    fun savePins(context: Context, code1: String, code2: String) {
-        val salt1 = generateSalt()
-        val salt2 = generateSalt()
+    fun isDecoyPin(code: String): Boolean {
+        return code == DECOY_PIN
+    }
+
+    fun savePin(context: Context, code: String) {
+        val salt = generateSalt()
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_SALT_1, salt1)
-            .putString(KEY_HASH_1, hash(code1, salt1, "1"))
-            .putString(KEY_SALT_2, salt2)
-            .putString(KEY_HASH_2, hash(code2, salt2, "2"))
+            .putString(KEY_SALT, salt)
+            .putString(KEY_HASH, hash(code, salt))
             .apply()
+        // Clear old legacy prefs
+        context.getSharedPreferences(PREFS_LEGACY, Context.MODE_PRIVATE).edit().clear().apply()
+    }
+
+    fun savePins(context: Context, code1: String, code2: String = "") {
+        savePin(context, code1)
+    }
+
+    fun verifyPin(context: Context, code: String): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val salt = prefs.getString(KEY_SALT, null)
+        val expected = prefs.getString(KEY_HASH, null)
+        if (salt != null && expected != null) {
+            return hash(code, salt) == expected
+        }
+
+        // Check legacy prefs and migrate seamlessly if valid
+        val legacy = context.getSharedPreferences(PREFS_LEGACY, Context.MODE_PRIVATE)
+        val legSalt = legacy.getString(KEY_SALT_1, null)
+        val legExpected = legacy.getString(KEY_HASH_1, null)
+        if (legSalt != null && legExpected != null) {
+            val matches = hashLegacy(code, legSalt) == legExpected
+            if (matches) {
+                savePin(context, code)
+                return true
+            }
+        }
+        return false
     }
 
     fun verifyCode1(context: Context, code1: String): Boolean {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val salt = prefs.getString(KEY_SALT_1, null) ?: return false
-        val expected = prefs.getString(KEY_HASH_1, null) ?: return false
-        return hash(code1, salt, "1") == expected
+        return verifyPin(context, code1)
     }
 
     fun verifyCode2(context: Context, code2: String): Boolean {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val salt = prefs.getString(KEY_SALT_2, null) ?: return false
-        val expected = prefs.getString(KEY_HASH_2, null) ?: return false
-        return hash(code2, salt, "2") == expected
+        return true
     }
 
     fun isBiometricEnabled(context: Context): Boolean {
-        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.contains(KEY_BIOMETRIC_ENABLED)) {
+            return prefs.getBoolean(KEY_BIOMETRIC_ENABLED, true)
+        }
+        return context.getSharedPreferences(PREFS_LEGACY, Context.MODE_PRIVATE)
             .getBoolean(KEY_BIOMETRIC_ENABLED, true)
     }
 
@@ -119,6 +157,7 @@ object PinStore {
 
     fun clearPin(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+        context.getSharedPreferences(PREFS_LEGACY, Context.MODE_PRIVATE).edit().clear().apply()
         context.getSharedPreferences("daglog_pin_prefs", Context.MODE_PRIVATE).edit().clear().apply()
     }
 }
@@ -166,8 +205,8 @@ object BiometricHelper {
 
             val info = BiometricPrompt.PromptInfo.Builder()
                 .setTitle("Ontgrendel Mike Drop")
-                .setSubtitle("Gebruik je vingerafdruk als alternatief voor beide pincodes")
-                .setNegativeButtonText("Gebruik pincodes")
+                .setSubtitle("Gebruik je vingerafdruk als alternatief voor je pincode")
+                .setNegativeButtonText("Gebruik pincode")
                 .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
                 .build()
 
@@ -194,12 +233,22 @@ fun PinLockScreen(
     isRecordingActive: Boolean,
     biometricAvailable: Boolean = false,
     onRequestBiometric: (() -> Unit)? = null,
-    onVerifyCode1: (String) -> Boolean,
-    onVerifyCode2: (String) -> Boolean,
-    onSavePins: (String, String) -> Unit,
+    onVerifyPin: (String) -> Boolean = { false },
+    onSavePin: (String) -> Unit = {},
     onUnlocked: () -> Unit,
-    onCancel: (() -> Unit)? = null
+    onDecoyUnlocked: (() -> Unit)? = null,
+    onCancel: (() -> Unit)? = null,
+    // Backward-compatible parameters:
+    onVerifyCode1: ((String) -> Boolean)? = null,
+    onVerifyCode2: ((String) -> Boolean)? = null,
+    onSavePins: ((String, String) -> Unit)? = null
 ) {
+    val verifier: (String) -> Boolean = onVerifyCode1 ?: onVerifyPin
+    val saver: (String) -> Unit = { code ->
+        onSavePin(code)
+        onSavePins?.invoke(code, "")
+    }
+
     val bg = Color(0xFF000000)
     val accent = Color(0xFF0A84FF)
     val errorRed = Color(0xFFFF3B30)
@@ -210,19 +259,18 @@ fun PinLockScreen(
     var step by remember(mode) {
         mutableStateOf(
             when (mode) {
-                PinMode.UNLOCK -> "unlock1"
-                PinMode.CHANGE -> "verifyOld1"
-                PinMode.SETUP -> "newCode1"
+                PinMode.UNLOCK -> "unlock"
+                PinMode.CHANGE -> "verifyOld"
+                PinMode.SETUP -> "newCode"
             }
         )
     }
     var digits by remember { mutableStateOf("") }
-    var pendingCode1 by remember { mutableStateOf("") }
-    var pendingCode2 by remember { mutableStateOf("") }
+    var pendingCode by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var autoPrompted by remember(mode) { mutableStateOf(false) }
 
-    val activeLength = if (step.endsWith("2")) PinStore.CODE2_LENGTH else PinStore.CODE1_LENGTH
+    val activeLength = PinStore.PIN_LENGTH
 
     LaunchedEffect(mode, biometricAvailable) {
         if (mode == PinMode.UNLOCK && biometricAvailable && onRequestBiometric != null && !autoPrompted) {
@@ -239,103 +287,85 @@ fun PinLockScreen(
         digits = next
         if (next.length == activeLength) {
             when (step) {
-                "unlock1" -> {
-                    if (onVerifyCode1(next)) {
+                "unlock" -> {
+                    if (PinStore.isDecoyPin(next)) {
                         digits = ""
-                        step = "unlock2"
-                    } else {
-                        errorMsg = "Code 1 is onjuist. Probeer opnieuw."
-                        digits = ""
-                    }
-                }
-                "unlock2" -> {
-                    if (onVerifyCode2(next)) {
+                        if (onDecoyUnlocked != null) {
+                            onDecoyUnlocked()
+                        } else {
+                            onUnlocked()
+                        }
+                    } else if (verifier(next)) {
                         digits = ""
                         onUnlocked()
                     } else {
-                        errorMsg = "Code 2 is onjuist. Begin opnieuw bij code 1."
+                        errorMsg = "Pincode is onjuist. Probeer opnieuw."
                         digits = ""
-                        step = "unlock1"
                     }
                 }
-                "verifyOld1" -> {
-                    if (onVerifyCode1(next)) {
+                "verifyOld" -> {
+                    if (verifier(next)) {
                         digits = ""
-                        step = "verifyOld2"
+                        step = "newCode"
                     } else {
-                        errorMsg = "Huidige code 1 klopt niet."
+                        errorMsg = "Huidige pincode klopt niet."
                         digits = ""
                     }
                 }
-                "verifyOld2" -> {
-                    if (onVerifyCode2(next)) {
+                "newCode" -> {
+                    if (PinStore.isDecoyPin(next)) {
+                        errorMsg = "123456 is gereserveerd als decoy code. Kies een andere code."
                         digits = ""
-                        step = "newCode1"
                     } else {
-                        errorMsg = "Huidige code 2 klopt niet. Begin opnieuw bij code 1."
+                        pendingCode = next
                         digits = ""
-                        step = "verifyOld1"
+                        step = "confirmCode"
                     }
                 }
-                "newCode1" -> {
-                    pendingCode1 = next
-                    digits = ""
-                    step = "confirmCode1"
-                }
-                "confirmCode1" -> {
-                    if (next == pendingCode1) {
-                        digits = ""
-                        step = "newCode2"
-                    } else {
-                        errorMsg = "Code 1 komt niet overeen. Kies opnieuw."
-                        pendingCode1 = ""
-                        digits = ""
-                        step = "newCode1"
-                    }
-                }
-                "newCode2" -> {
-                    pendingCode2 = next
-                    digits = ""
-                    step = "confirmCode2"
-                }
-                "confirmCode2" -> {
-                    if (next == pendingCode2) {
-                        onSavePins(pendingCode1, next)
+                "confirmCode" -> {
+                    if (next == pendingCode) {
+                        saver(next)
                         digits = ""
                         onUnlocked()
                     } else {
-                        errorMsg = "Code 2 komt niet overeen. Kies opnieuw."
-                        pendingCode2 = ""
+                        errorMsg = "Pincode komt niet overeen. Kies opnieuw."
+                        pendingCode = ""
                         digits = ""
-                        step = "newCode2"
+                        step = "newCode"
                     }
                 }
             }
         }
     }
 
-    val stepBadge = if (step.endsWith("2")) "STAP 2 VAN 2 · 8 CIJFERS" else "STAP 1 VAN 2 · 6 CIJFERS"
+    val stepBadge = when (mode) {
+        PinMode.SETUP -> if (step == "newCode") "STAP 1 VAN 2 · 6 CIJFERS" else "STAP 2 VAN 2 · BEVESTIGEN"
+        PinMode.CHANGE -> when (step) {
+            "verifyOld" -> "STAP 1 VAN 3 · HUIDIGE CODE"
+            "newCode" -> "STAP 2 VAN 3 · NIEUWE CODE"
+            else -> "STAP 3 VAN 3 · BEVESTIGEN"
+        }
+        else -> "TOEGANGSCODE · 6 CIJFERS"
+    }
 
     val title = when (step) {
-        "unlock1" -> "Voer code 1 in (6 cijfers)"
-        "unlock2" -> "Voer code 2 in (8 cijfers)"
-        "verifyOld1" -> "Huidige code 1 invoeren"
-        "verifyOld2" -> "Huidige code 2 invoeren"
-        "newCode1" -> "Kies code 1 (6 cijfers)"
-        "confirmCode1" -> "Bevestig code 1 (6 cijfers)"
-        "newCode2" -> "Kies code 2 (8 cijfers)"
-        else -> "Bevestig code 2 (8 cijfers)"
+        "unlock" -> "Voer pincode in"
+        "verifyOld" -> "Huidige pincode invoeren"
+        "newCode" -> "Kies pincode (6 cijfers)"
+        else -> "Bevestig pincode (6 cijfers)"
     }
 
     val subtitle = when {
-        (step == "unlock1" || step == "unlock2") && isRecordingActive ->
+        step == "unlock" && isRecordingActive ->
             "Opname loopt op de achtergrond gewoon door."
-        step == "unlock1" || step == "unlock2" ->
-            "Beide codes zijn nodig om Mike Drop te openen."
-        step == "confirmCode1" || step == "confirmCode2" ->
-            "Voer dezelfde $activeLength cijfers nog een keer in."
+        step == "unlock" && biometricAvailable ->
+            "Gebruik je vingerafdruk of voer je pincode in."
+        step == "unlock" ->
+            "Voer je 6-cijferige pincode in om te openen."
+        step == "confirmCode" ->
+            "Voer dezelfde 6 cijfers nog een keer in."
         else ->
-            "Beide codes worden versleuteld lokaal bewaard."
+            "Je pincode wordt versleuteld lokaal bewaard."
     }
 
     Box(
@@ -377,7 +407,7 @@ fun PinLockScreen(
                 Text(subtitle, color = muted, fontSize = 12.sp)
 
                 Spacer(modifier = Modifier.height(26.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(if (activeLength > 6) 10.dp else 14.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     repeat(activeLength) { idx ->
                         val filled = idx < digits.length
                         Box(
