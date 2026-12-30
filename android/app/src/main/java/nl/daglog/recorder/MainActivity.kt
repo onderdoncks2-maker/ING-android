@@ -176,6 +176,7 @@ private fun DaglogScreen(archive: LocalArchive) {
     var downloadingUpdate by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableIntStateOf(0) }
     var updateDialogError by remember { mutableStateOf<String?>(null) }
+    var showMicPermissionDialog by remember { mutableStateOf(false) }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
@@ -240,17 +241,16 @@ private fun DaglogScreen(archive: LocalArchive) {
     }
 
     fun startRecordingServiceSafely() {
+        RecordingForegroundService.setStatus("Opname starten...")
         runCatching {
             val intent = Intent(context, RecordingForegroundService::class.java).apply {
                 action = RecordingForegroundService.ACTION_START
             }
             ContextCompat.startForegroundService(context, intent)
         }.onFailure { err ->
-            Toast.makeText(
-                context,
-                "Kon opname niet starten: ${(err.message ?: "toestemming of Android-limiet").take(80)}",
-                Toast.LENGTH_LONG
-            ).show()
+            val msg = "Kon opname niet starten: ${(err.javaClass.simpleName + ": " + (err.message ?: "Android-limiet")).take(90)}"
+            RecordingForegroundService.setStatus(msg)
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -265,11 +265,8 @@ private fun DaglogScreen(archive: LocalArchive) {
         if (hasMic) {
             startRecordingServiceSafely()
         } else {
-            Toast.makeText(
-                context,
-                "Geef microfoontoestemming om opnames te starten.",
-                Toast.LENGTH_LONG
-            ).show()
+            RecordingForegroundService.setStatus("Microfoontoestemming is geweigerd. Sta deze toe in Instellingen.")
+            showMicPermissionDialog = true
         }
     }
 
@@ -288,16 +285,20 @@ private fun DaglogScreen(archive: LocalArchive) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
-        }
         val missing = perms.filter {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
             startRecordingServiceSafely()
         } else {
-            runCatching { permissionLauncher.launch(missing.toTypedArray()) }
+            RecordingForegroundService.setStatus("Microfoontoestemming vragen...")
+            val launched = runCatching {
+                permissionLauncher.launch(missing.toTypedArray())
+                true
+            }.getOrDefault(false)
+            if (!launched) {
+                showMicPermissionDialog = true
+            }
         }
     }
 
@@ -637,6 +638,48 @@ private fun DaglogScreen(archive: LocalArchive) {
             }
         )
     }
+
+    if (showMicPermissionDialog) {
+        AlertDialog(
+            onDismissRequest = { showMicPermissionDialog = false },
+            containerColor = DialogSurface,
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Text(
+                    text = "Microfoontoestemming nodig",
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkLight
+                )
+            },
+            text = {
+                Text(
+                    text = "Android blokkeert de microfoon voor Daglog. Tik op 'Open instellingen' en zet Microfoon op 'Toestaan bij gebruik van app'.",
+                    fontSize = 13.sp,
+                    color = MutedZinc
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
+                    onClick = {
+                        showMicPermissionDialog = false
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        runCatching { context.startActivity(intent) }
+                    }
+                ) {
+                    Text("Open instellingen")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMicPermissionDialog = false }) {
+                    Text("Sluit", color = MutedZinc)
+                }
+            }
+        )
+    }
 }
 
 @SuppressLint("BatteryLife")
@@ -670,11 +713,31 @@ private fun RecordTab(
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(
-                text = snapshot.lastStatus,
-                fontSize = 13.sp,
-                color = MutedZinc
-            )
+            val statusIsError = snapshot.lastStatus.let {
+                it.startsWith("Kon ") || it.startsWith("Geef ") || it.startsWith("Opnameservice fout") ||
+                    it.contains("geweigerd", ignoreCase = true) || it.contains("geblokkeerd", ignoreCase = true)
+            }
+            if (statusIsError) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = RecordRed.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, RecordRed.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = snapshot.lastStatus,
+                        fontSize = 12.sp,
+                        color = InkLight,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            } else {
+                Text(
+                    text = snapshot.lastStatus,
+                    fontSize = 13.sp,
+                    color = MutedZinc
+                )
+            }
             Spacer(modifier = Modifier.height(16.dp))
             Text(
                 text = RecordingForegroundService.formatTimer(snapshot.elapsedSeconds),
@@ -796,23 +859,21 @@ private fun RecordTab(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (snapshot.runState == RecorderRunState.IDLE) {
-                    Box(
-                        modifier = Modifier
-                            .size(88.dp)
-                            .clip(CircleShape)
-                            .border(3.dp, RecordRed.copy(alpha = 0.28f), CircleShape)
-                            .padding(4.dp)
-                            .clip(CircleShape)
-                            .background(RecordRed)
-                            .clickable { onStart() },
-                        contentAlignment = Alignment.Center
+                    Surface(
+                        onClick = onStart,
+                        shape = CircleShape,
+                        color = RecordRed,
+                        border = BorderStroke(3.dp, RecordRed.copy(alpha = 0.28f)),
+                        modifier = Modifier.size(88.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Mic,
-                            contentDescription = "Start opname",
-                            tint = Color.White,
-                            modifier = Modifier.size(34.dp)
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = "Start opname",
+                                tint = Color.White,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
                     }
                 } else {
                     Box(
@@ -1420,6 +1481,39 @@ private fun FilesAndSettingsTab(
         }
     }
 
+    var importFeedback by remember { mutableStateOf<String?>(null) }
+    var importingAudio by remember { mutableStateOf(false) }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        importingAudio = true
+        importFeedback = "Audio importeren..."
+        scope.launch {
+            var okCount = 0
+            var errMsg: String? = null
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    for (uri in uris) {
+                        val res = AudioMerger.importExternalAudioUri(context, archive, uri)
+                        if (res.isSuccess) okCount++
+                        else errMsg = res.exceptionOrNull()?.message
+                    }
+                }
+            }.onFailure { err ->
+                errMsg = err.message ?: "Importeren mislukt."
+            }
+            importingAudio = false
+            audioMb = runCatching { archive.getTotalAudioBytes() / (1024f * 1024f) }.getOrDefault(audioMb)
+            if (okCount > 0) {
+                importFeedback = "$okCount ${if (okCount == 1) "opname" else "opnames"} toegevoegd aan wachtrij."
+                onTriggerQueue()
+            } else if (errMsg != null) {
+                importFeedback = errMsg
+            }
+        }
+    }
+
     val files = remember {
         archive.transcriptsDir.listFiles()?.sortedByDescending { it.name } ?: emptyList()
     }
@@ -1559,7 +1653,11 @@ private fun FilesAndSettingsTab(
                         Spacer(modifier = Modifier.height(10.dp))
                         Button(
                             onClick = {
-                                storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                runCatching {
+                                    storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                }.onFailure {
+                                    storageFeedback = "Kon opslagtoestemming niet aanvragen."
+                                }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
                             modifier = Modifier.fillMaxWidth()
@@ -1630,34 +1728,6 @@ private fun FilesAndSettingsTab(
             }
         }
         item {
-            var importFeedback by remember { mutableStateOf<String?>(null) }
-            var importingAudio by remember { mutableStateOf(false) }
-            val importLauncher = rememberLauncherForActivityResult(
-                ActivityResultContracts.OpenMultipleDocuments()
-            ) { uris ->
-                if (uris.isEmpty()) return@rememberLauncherForActivityResult
-                importingAudio = true
-                importFeedback = "Audio importeren..."
-                scope.launch {
-                    var okCount = 0
-                    var errMsg: String? = null
-                    withContext(Dispatchers.IO) {
-                        for (uri in uris) {
-                            val res = AudioMerger.importExternalAudioUri(context, archive, uri)
-                            if (res.isSuccess) okCount++
-                            else errMsg = res.exceptionOrNull()?.message
-                        }
-                    }
-                    importingAudio = false
-                    audioMb = archive.getTotalAudioBytes() / (1024f * 1024f)
-                    if (okCount > 0) {
-                        importFeedback = "$okCount ${if (okCount == 1) "opname" else "opnames"} toegevoegd aan wachtrij."
-                        onTriggerQueue()
-                    } else if (errMsg != null) {
-                        importFeedback = errMsg
-                    }
-                }
-            }
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
@@ -1680,7 +1750,13 @@ private fun FilesAndSettingsTab(
                     Spacer(modifier = Modifier.height(10.dp))
                     Button(
                         enabled = !importingAudio,
-                        onClick = { importLauncher.launch(arrayOf("audio/*")) },
+                        onClick = {
+                            runCatching {
+                                importLauncher.launch(arrayOf("audio/*"))
+                            }.onFailure { err ->
+                                importFeedback = "Kon bestandskiezer niet openen: ${(err.message ?: "probeer opnieuw").take(80)}"
+                            }
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                     ) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))

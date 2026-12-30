@@ -133,9 +133,10 @@ class RecordingForegroundService : Service() {
             }
             true
         } catch (e: Throwable) {
+            val detail = "${e.javaClass.simpleName}: ${e.message ?: "geblokkeerd door Android"}".take(90)
             _snapshot.value = _snapshot.value.copy(
                 runState = RecorderRunState.IDLE,
-                lastStatus = "Kon achtergrondopname niet starten: ${(e.message ?: "geblokkeerd door Android").take(80)}"
+                lastStatus = "Kon achtergrondopname niet starten ($detail)"
             )
             false
         }
@@ -148,6 +149,11 @@ class RecordingForegroundService : Service() {
         acquireWakeLock()
         totalElapsedSeconds = 0L
 
+        val started = startNewChunk()
+        if (!started) {
+            return
+        }
+
         val selectedMic = runCatching {
             audioDevices.startMonitoring(archive.micMode)
         }.getOrElse {
@@ -157,11 +163,6 @@ class RecordingForegroundService : Service() {
             activeMicLabel = selectedMic.label,
             activeMicIsHeadset = selectedMic.isHeadset
         )
-
-        val started = startNewChunk()
-        if (!started) {
-            return
-        }
         updateSnapshot(RecorderRunState.RECORDING, "Opname actief — veilig in broekzak")
         startTimerLoop()
         startMeterLoop()
@@ -694,6 +695,10 @@ class RecordingForegroundService : Service() {
 
         private val _events = MutableStateFlow(0L)
         val events: StateFlow<Long> = _events
+
+        fun setStatus(message: String) {
+            _snapshot.value = _snapshot.value.copy(lastStatus = message)
+        }
 
         fun formatTimer(seconds: Long): String {
             val h = seconds / 3600

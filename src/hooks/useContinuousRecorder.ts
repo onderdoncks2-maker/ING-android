@@ -635,10 +635,12 @@ export function useContinuousRecorder({
       startChunkRecorder();
       acquireWakeLock();
 
-      if (probeIntervalRef.current !== null) window.clearInterval(probeIntervalRef.current);
-      probeIntervalRef.current = window.setInterval(() => {
-        runLiveSpeakerProbe();
-      }, 7000);
+      // Live speaker probing every 7s disabled to avoid draining Gemini API quota (HTTP 429).
+      // Full speaker recognition (diarization) still runs automatically on every transcribed chunk.
+      if (probeIntervalRef.current !== null) {
+        window.clearInterval(probeIntervalRef.current);
+        probeIntervalRef.current = null;
+      }
 
       if ('mediaSession' in navigator) {
         try {

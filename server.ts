@@ -231,8 +231,22 @@ app.get('/api/app-version', async (_req, res) => {
   });
 });
 
+let lastLiveIdentifyAtMs = 0;
+const LIVE_IDENTIFY_COOLDOWN_MS = 60_000;
+
 app.post('/api/identify-speaker', async (req, res) => {
   try {
+    const nowMs = Date.now();
+    if (nowMs - lastLiveIdentifyAtMs < LIVE_IDENTIFY_COOLDOWN_MS) {
+      res.json({
+        isSpeechDetected: false,
+        speakerId: '',
+        speakerLabel: '',
+        confidence: 'laag',
+      });
+      return;
+    }
+
     const {
       audioBase64,
       mimeType,
@@ -252,6 +266,7 @@ app.post('/api/identify-speaker', async (req, res) => {
       });
       return;
     }
+    lastLiveIdentifyAtMs = nowMs;
 
     if (!audioBase64 || typeof audioBase64 !== 'string') {
       res.status(400).json({ error: 'Geen audiodata ontvangen.' });
@@ -447,7 +462,7 @@ app.post('/api/transcribe', async (req, res) => {
         },
       ],
       generation_config: {
-        thinking_level: diarize ? 'medium' : 'low',
+        thinking_level: 'low',
       },
       store: false,
       response_format: {
