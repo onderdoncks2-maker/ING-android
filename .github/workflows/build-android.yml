@@ -1,4 +1,4 @@
-name: Build Daglog Android APK
+name: Build Mike Drop Android APK
 
 on:
   workflow_dispatch:
@@ -22,10 +22,10 @@ jobs:
         id: meta
         shell: bash
         run: |
-          APP_PREFIX="Daglog"
+          APP_PREFIX="MikeDrop"
           VERSION_PREFIX="2.0"
           if [ -f "android/apk-config.json" ]; then
-            APP_PREFIX="$(python3 -c 'import json; d=json.load(open("android/apk-config.json")); print(str(d.get("appPrefix","Daglog")).strip() or "Daglog")')"
+            APP_PREFIX="$(python3 -c 'import json; d=json.load(open("android/apk-config.json")); print(str(d.get("appPrefix","MikeDrop")).strip() or "MikeDrop")')"
             VERSION_PREFIX="$(python3 -c 'import json; d=json.load(open("android/apk-config.json")); print(str(d.get("versionPrefix","2.0")).strip() or "2.0")')"
           fi
           APP_PREFIX="$(printf '%s' "$APP_PREFIX" | tr -cd 'A-Za-z0-9._-')"
@@ -133,7 +133,7 @@ jobs:
             "apkFileName": "${APK_FILE_NAME}",
             "apkUrl": "https://github.com/${{ github.repository }}/releases/download/latest/${APK_FILE_NAME}",
             "builtAt": "${BUILT_AT}",
-            "notes": "Daglog ${VERSION_NAME} (${RELEASE_DATE_DISPLAY}) — automatisch gebouwd via GitHub Actions."
+            "notes": "Mike Drop ${VERSION_NAME} (${RELEASE_DATE_DISPLAY}) — automatisch gebouwd via GitHub Actions."
           }
           EOF
           cat dist-release/latest.json
@@ -146,7 +146,7 @@ jobs:
           APK_FILE_NAME="${{ steps.meta.outputs.apk_file_name }}"
           VERSION_NAME="${{ steps.meta.outputs.version_name }}"
           RELEASE_DATE_DISPLAY="${{ steps.meta.outputs.release_date_display }}"
-          TITLE="Daglog ${VERSION_NAME} (${RELEASE_DATE_DISPLAY})"
+          TITLE="Mike Drop ${VERSION_NAME} (${RELEASE_DATE_DISPLAY})"
           NOTES="Nieuwste automatische build (${APK_FILE_NAME}). De app verbindt automatisch met GitHub Releases via latest.json."
 
           if gh release view latest >/dev/null 2>&1; then

@@ -279,27 +279,37 @@ export const RecordView: React.FC<RecordViewProps> = ({
                       Live sprekerherkenning start zodra er sprekers in je lijst staan.
                     </span>
                   ) : liveSpeaker ? (
-                    <>
-                      <span className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200 min-w-0">
-                        <span
-                          className="w-2.5 h-2.5 rounded-full shrink-0"
-                          style={{
-                            backgroundColor:
-                              knownSpeakers.find((s) => s.id === liveSpeaker.speakerId)?.color ||
-                              '#007AFF',
-                          }}
-                        />
-                        <span className="truncate">
-                          Aan het woord:{' '}
-                          <strong className="font-semibold text-zinc-900 dark:text-zinc-50">
-                            {liveSpeaker.speakerLabel}
-                          </strong>
-                        </span>
-                      </span>
-                      <span className="text-[11px] text-zinc-500 dark:text-zinc-400 shrink-0">
-                        {liveSpeaker.confidence}
-                      </span>
-                    </>
+                    (() => {
+                      const matched = knownSpeakers.find((s) => s.id === liveSpeaker.speakerId);
+                      return (
+                        <>
+                          <span className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200 min-w-0">
+                            {matched?.avatarDataUrl ? (
+                              <img
+                                src={matched.avatarDataUrl}
+                                alt={liveSpeaker.speakerLabel}
+                                className="w-5 h-5 rounded-full object-cover shrink-0 border"
+                                style={{ borderColor: matched.color }}
+                              />
+                            ) : (
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{ backgroundColor: matched?.color || '#007AFF' }}
+                              />
+                            )}
+                            <span className="truncate">
+                              Aan het woord:{' '}
+                              <strong className="font-semibold text-zinc-900 dark:text-zinc-50">
+                                {liveSpeaker.speakerLabel}
+                              </strong>
+                            </span>
+                          </span>
+                          <span className="text-[11px] text-zinc-500 dark:text-zinc-400 shrink-0">
+                            {liveSpeaker.confidence}
+                          </span>
+                        </>
+                      );
+                    })()
                   ) : (
                     <span className="text-zinc-500 dark:text-zinc-400">
                       Luisteren naar bekende sprekers…
@@ -516,7 +526,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
               </button>
             </div>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Bij automatisch kiest Daglog de beste aangesloten microfoon.
+              Bij automatisch kiest Mike Drop de beste aangesloten microfoon.
             </p>
             <div className="grid grid-cols-3 gap-1.5 p-1 bg-zinc-100 dark:bg-zinc-800 rounded-xl">
               {(

@@ -4,7 +4,8 @@ data class SpeakerInfo(
     val id: String,
     val name: String,
     val voiceProfile: String = "",
-    val colorHex: Long = 0xFF0A84FF
+    val colorHex: Long = 0xFF0A84FF,
+    val avatarFileName: String = ""
 )
 
 data class TranscriptEntry(

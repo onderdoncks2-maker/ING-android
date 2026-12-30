@@ -148,7 +148,7 @@ object AppUpdater {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             runCatching { context.startActivity(settingsIntent) }
-            return "Sta 'Onbekende apps installeren' toe voor Daglog en tik opnieuw op 'Update installeren'."
+            return "Sta 'Onbekende apps installeren' toe voor Mike Drop en tik opnieuw op 'Update installeren'."
         }
 
         val apkUri = FileProvider.getUriForFile(

@@ -1,9 +1,15 @@
 package nl.daglog.recorder
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -13,6 +19,7 @@ class LocalArchive(context: Context) {
     private val rootDir = File(context.filesDir, "daglog").apply { mkdirs() }
     val audioDir = File(rootDir, "audio").apply { mkdirs() }
     val transcriptsDir = File(rootDir, "transcripts").apply { mkdirs() }
+    val avatarsDir = File(rootDir, "avatars").apply { mkdirs() }
 
     private val segmentsFile = File(rootDir, "segments.json")
     private val speakersFile = File(rootDir, "speakers.json")
@@ -79,6 +86,13 @@ class LocalArchive(context: Context) {
 
     fun getAudioFile(fileName: String): File = File(audioDir, fileName)
 
+    fun getAvatarFile(fileName: String): File? {
+        if (fileName.isBlank()) return null
+        val safeName = File(fileName).name
+        if (safeName.isBlank()) return null
+        return File(avatarsDir, safeName)
+    }
+
     fun getHourlyTranscriptFile(hourKey: String): File {
         val safe = hourKey.replace("T", "-") + "u"
         return File(transcriptsDir, "daglog-$safe.txt")
@@ -95,7 +109,8 @@ class LocalArchive(context: Context) {
                     id = obj.getString("id"),
                     name = obj.getString("name"),
                     voiceProfile = obj.optString("voiceProfile", ""),
-                    colorHex = obj.optLong("colorHex", speakerPalette[i % speakerPalette.size])
+                    colorHex = obj.optLong("colorHex", speakerPalette[i % speakerPalette.size]),
+                    avatarFileName = obj.optString("avatarFileName", "")
                 )
             }
         }.getOrDefault(emptyList())
@@ -117,6 +132,7 @@ class LocalArchive(context: Context) {
                     put("name", s.name)
                     put("voiceProfile", s.voiceProfile)
                     put("colorHex", s.colorHex)
+                    if (s.avatarFileName.isNotBlank()) put("avatarFileName", s.avatarFileName)
                 }
             )
         }
@@ -141,16 +157,114 @@ class LocalArchive(context: Context) {
     }
 
     @Synchronized
+    fun saveSpeakerAvatarFromUri(speakerId: String, uri: Uri): Boolean {
+        val resolver = appContext.contentResolver
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, boundsOpts)
+        } ?: return false
+
+        val srcW = boundsOpts.outWidth
+        val srcH = boundsOpts.outHeight
+        if (srcW <= 0 || srcH <= 0) return false
+
+        var sampleSize = 1
+        while (srcW / sampleSize > 512 && srcH / sampleSize > 512) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = resolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return false
+
+        val rotationDegrees = runCatching {
+            resolver.openInputStream(uri)?.use { stream ->
+                when (ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
+                }
+            } ?: 0f
+        }.getOrDefault(0f)
+
+        val oriented = if (rotationDegrees != 0f) {
+            val matrix = Matrix().apply { postRotate(rotationDegrees) }
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated != decoded) decoded.recycle()
+            rotated
+        } else {
+            decoded
+        }
+
+        val side = minOf(oriented.width, oriented.height).coerceAtLeast(1)
+        val x = (oriented.width - side) / 2
+        val y = (oriented.height - side) / 2
+        val squared = Bitmap.createBitmap(oriented, x, y, side, side)
+        if (squared != oriented) oriented.recycle()
+
+        val finalBmp = Bitmap.createScaledBitmap(squared, 256, 256, true)
+        if (finalBmp != squared) squared.recycle()
+
+        val safeId = speakerId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "speaker" }
+        val newFileName = "${safeId}_${System.currentTimeMillis()}.jpg"
+        val outFile = File(avatarsDir, newFileName)
+        FileOutputStream(outFile).use { fos ->
+            finalBmp.compress(Bitmap.CompressFormat.JPEG, 86, fos)
+        }
+        finalBmp.recycle()
+
+        val existingSpeakers = loadSpeakers()
+        val oldFileName = existingSpeakers.find { it.id == speakerId }?.avatarFileName.orEmpty()
+        if (oldFileName.isNotBlank() && oldFileName != newFileName) {
+            runCatching { getAvatarFile(oldFileName)?.delete() }
+        }
+        val updated = existingSpeakers.map {
+            if (it.id == speakerId) it.copy(avatarFileName = newFileName) else it
+        }
+        saveSpeakers(updated)
+        return true
+    }
+
+    @Synchronized
+    fun removeSpeakerAvatar(speakerId: String) {
+        val existingSpeakers = loadSpeakers()
+        val oldFileName = existingSpeakers.find { it.id == speakerId }?.avatarFileName.orEmpty()
+        if (oldFileName.isNotBlank()) {
+            runCatching { getAvatarFile(oldFileName)?.delete() }
+        }
+        val updated = existingSpeakers.map {
+            if (it.id == speakerId) it.copy(avatarFileName = "") else it
+        }
+        saveSpeakers(updated)
+    }
+
+    @Synchronized
     fun mergeSpeakers(sourceId: String, targetId: String) {
         if (sourceId == targetId) return
         val speakers = loadSpeakers()
-        if (speakers.none { it.id == sourceId } || speakers.none { it.id == targetId }) return
+        val source = speakers.find { it.id == sourceId } ?: return
+        val target = speakers.find { it.id == targetId } ?: return
 
         val updatedSegments = loadSegments().map { entry ->
             if (entry.speakerId == sourceId) entry.copy(speakerId = targetId) else entry
         }
         saveSegments(updatedSegments)
-        saveSpeakers(speakers.filterNot { it.id == sourceId })
+
+        val updatedSpeakers = speakers
+            .filterNot { it.id == sourceId }
+            .map { sp ->
+                if (sp.id == targetId && target.avatarFileName.isBlank() && source.avatarFileName.isNotBlank()) {
+                    sp.copy(avatarFileName = source.avatarFileName)
+                } else {
+                    sp
+                }
+            }
+        saveSpeakers(updatedSpeakers)
     }
 
     @Synchronized
@@ -234,6 +348,15 @@ class LocalArchive(context: Context) {
         val added = mutableListOf<TranscriptEntry>()
         val pendingTxtLines = mutableListOf<Triple<String, String, String>>() // hourKey, dateKey, line
 
+        fun isGenericSpeakerName(label: String, id: String): Boolean {
+            val clean = label.trim()
+            if (clean.isEmpty()) return true
+            if (Regex("^(?:spreker|speaker|onbekende spreker)\\s*\\d*$", RegexOption.IGNORE_CASE).matches(clean)) {
+                return true
+            }
+            return clean.equals(id.trim(), ignoreCase = true)
+        }
+
         result.segments.forEachIndexed { idx, seg ->
             val rawId = seg.speakerId.trim().ifEmpty { "speaker-1" }
             val rawLabel = seg.speakerLabel.trim().ifEmpty { rawId }
@@ -248,11 +371,19 @@ class LocalArchive(context: Context) {
                     colorHex = speakerPalette[speakers.size % speakerPalette.size]
                 )
                 speakers.add(sp)
-            } else if (sp.voiceProfile.isBlank() && seg.voiceProfile.isNotBlank()) {
-                val updated = sp.copy(voiceProfile = seg.voiceProfile)
-                val pos = speakers.indexOfFirst { it.id == sp!!.id }
-                if (pos >= 0) speakers[pos] = updated
-                sp = updated
+            } else {
+                val shouldUpgradeName =
+                    isGenericSpeakerName(sp.name, sp.id) && !isGenericSpeakerName(rawLabel, rawId)
+                val shouldAddVoice = sp.voiceProfile.isBlank() && seg.voiceProfile.isNotBlank()
+                if (shouldUpgradeName || shouldAddVoice) {
+                    val updated = sp.copy(
+                        name = if (shouldUpgradeName) rawLabel else sp.name,
+                        voiceProfile = if (shouldAddVoice) seg.voiceProfile else sp.voiceProfile
+                    )
+                    val pos = speakers.indexOfFirst { it.id == sp!!.id }
+                    if (pos >= 0) speakers[pos] = updated
+                    sp = updated
+                }
             }
 
             val startOffset = seg.startOffsetSec.coerceAtLeast(0.0)

@@ -5,6 +5,8 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -51,6 +53,7 @@ import androidx.compose.material.icons.filled.CallReceived
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
@@ -62,6 +65,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
@@ -124,6 +128,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -399,6 +404,12 @@ private fun DaglogScreen(archive: LocalArchive) {
 
         runCatching {
             val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
                 setDataSource(file.absolutePath)
                 prepare()
                 val startMs = (entry.offsetStartSec * 1000).toInt().coerceIn(0, (duration - 300).coerceAtLeast(0))
@@ -414,6 +425,13 @@ private fun DaglogScreen(archive: LocalArchive) {
             mainHandler.postDelayed(stopTask, spanMs)
 
             mp.setOnCompletionListener { stopPlayback() }
+        }.onFailure { err ->
+            stopPlayback()
+            Toast.makeText(
+                context,
+                "Kon audiofragment niet afspelen: ${err.message ?: "onbekend"}",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
@@ -648,14 +666,12 @@ private fun DaglogScreen(archive: LocalArchive) {
                     ) {
                         Image(
                             painter = painterResource(id = R.drawable.ic_daglog_logo),
-                            contentDescription = "Daglog logo",
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                            contentDescription = "Mike Drop logo",
+                            modifier = Modifier.size(36.dp)
                         )
                         Column {
                             Text(
-                                text = "Daglog",
+                                text = "Mike Drop",
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = InkLight
@@ -709,6 +725,7 @@ private fun DaglogScreen(archive: LocalArchive) {
                 )
 
                 2 -> SpeakersTab(
+                    archive = archive,
                     speakers = speakers,
                     segments = segments,
                     onRename = { id, newName ->
@@ -719,6 +736,23 @@ private fun DaglogScreen(archive: LocalArchive) {
                         archive.mergeSpeakers(sourceId, targetId)
                         speakers = archive.loadSpeakers()
                         segments = archive.loadSegments()
+                    },
+                    onPickAvatar = { id, uri ->
+                        appScope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                runCatching { archive.saveSpeakerAvatarFromUri(id, uri) }.getOrDefault(false)
+                            }
+                            if (ok) {
+                                speakers = archive.loadSpeakers()
+                                Toast.makeText(context, "Profielfoto opgeslagen", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Kon afbeelding niet opslaan", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    onRemoveAvatar = { id ->
+                        archive.removeSpeakerAvatar(id)
+                        speakers = archive.loadSpeakers()
                     }
                 )
 
@@ -830,7 +864,7 @@ private fun DaglogScreen(archive: LocalArchive) {
                         text = if (update.apkFileName.isNotBlank()) {
                             "${update.apkFileName} staat klaar om te downloaden van GitHub. Je gebruikt nu ${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})."
                         } else {
-                            "Daglog ${update.versionName} (build #${update.versionCode}) staat klaar. Je gebruikt nu ${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})."
+                            "Mike Drop ${update.versionName} (build #${update.versionCode}) staat klaar. Je gebruikt nu ${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})."
                         },
                         fontSize = 13.sp,
                         color = InkLight
@@ -920,7 +954,7 @@ private fun DaglogScreen(archive: LocalArchive) {
             },
             text = {
                 Text(
-                    text = "Android blokkeert de microfoon voor Daglog. Tik op 'Open instellingen' en zet Microfoon op 'Toestaan bij gebruik van app'.",
+                    text = "Android blokkeert de microfoon voor Mike Drop. Tik op 'Open instellingen' en zet Microfoon op 'Toestaan bij gebruik van app'.",
                     fontSize = 13.sp,
                     color = MutedZinc
                 )
@@ -1465,7 +1499,7 @@ private fun RecordTab(
                         color = InkLight
                     )
                     Text(
-                        text = "Bij automatisch kiest Daglog de beste aangesloten microfoon.",
+                        text = "Bij automatisch kiest Mike Drop de beste aangesloten microfoon.",
                         fontSize = 11.sp,
                         color = MutedZinc
                     )
@@ -1612,7 +1646,7 @@ private fun RecordTab(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Zet batterijbesparing uit voor Daglog zodat Android de microfoon de hele dag door laat lopen met een vergrendeld scherm.",
+                    text = "Zet batterijbesparing uit voor Mike Drop zodat Android de microfoon de hele dag door laat lopen met een vergrendeld scherm.",
                     fontSize = 13.sp,
                     color = MutedZinc
                 )
@@ -1827,14 +1861,17 @@ private fun TimelineTab(
     }
 
     val groupedByHour = remember(filtered) {
-        filtered.groupBy { it.hourKey }.toSortedMap(compareByDescending { it })
+        filtered
+            .sortedBy { it.startTimeIso }
+            .groupBy { it.hourKey }
+            .toSortedMap(compareByDescending { it })
     }
 
     OutlinedTextField(
         value = searchQuery,
         onValueChange = onSearchChange,
         modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("Zoek op tekst, spreker of locatie (bv. Marc, Dorpsplein)...", color = MutedZinc) },
+        placeholder = { Text("Zoek op tekst, spreker of locatie (bv. aandelen, dorpsplein, brecht)...", color = MutedZinc) },
         singleLine = true,
         shape = RoundedCornerShape(18.dp),
         colors = OutlinedTextFieldDefaults.colors(
@@ -1927,6 +1964,7 @@ private fun TimelineTab(
                 TimelineFlipCard(
                     entry = entry,
                     speaker = sp,
+                    avatarFile = sp?.let { archive.getAvatarFile(it.avatarFileName) },
                     searchQuery = searchQuery,
                     hasAudio = hasAudio,
                     isPlaying = isPlaying,
@@ -2069,6 +2107,7 @@ private fun highlightFluo(text: String, query: String): AnnotatedString {
 private fun TimelineFlipCard(
     entry: TranscriptEntry,
     speaker: SpeakerInfo?,
+    avatarFile: File?,
     searchQuery: String,
     hasAudio: Boolean,
     isPlaying: Boolean,
@@ -2213,12 +2252,21 @@ private fun TimelineFlipCard(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(speaker?.colorHex ?: 0xFF71717A))
-                            )
+                            if (avatarFile != null && avatarFile.exists()) {
+                                SpeakerAvatarCircle(
+                                    avatarFile = avatarFile,
+                                    name = speaker?.name ?: entry.speakerId,
+                                    colorHex = speaker?.colorHex ?: 0xFF71717A,
+                                    size = 22.dp
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(speaker?.colorHex ?: 0xFF71717A))
+                                )
+                            }
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = highlightFluo(speaker?.name ?: entry.speakerId, searchQuery),
@@ -2360,7 +2408,7 @@ private fun TimelineFlipCard(
                             color = MutedZinc
                         )
                         TextButton(onClick = {
-                            val labelEnc = Uri.encode(entry.locationLabel.ifBlank { "Daglog opname" })
+                            val labelEnc = Uri.encode(entry.locationLabel.ifBlank { "Mike Drop opname" })
                             val geoUri = Uri.parse("geo:$lat,$lon?q=$lat,$lon($labelEnc)")
                             runCatching {
                                 context.startActivity(Intent(Intent.ACTION_VIEW, geoUri))
@@ -2407,16 +2455,82 @@ private fun TimelineFlipCard(
 }
 
 @Composable
+private fun SpeakerAvatarCircle(
+    avatarFile: File?,
+    name: String,
+    colorHex: Long,
+    size: Dp,
+    modifier: Modifier = Modifier
+) {
+    val filePath = avatarFile?.takeIf { it.exists() }?.absolutePath
+    var loadedBitmap by remember(filePath) { mutableStateOf<android.graphics.Bitmap?>(null) }
+
+    LaunchedEffect(filePath) {
+        loadedBitmap = if (filePath != null) {
+            withContext(Dispatchers.IO) {
+                runCatching { BitmapFactory.decodeFile(filePath) }.getOrNull()
+            }
+        } else {
+            null
+        }
+    }
+
+    val ringColor = Color(colorHex)
+    val bmp = loadedBitmap
+    if (bmp != null) {
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = "Profielfoto van $name",
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .border(1.5.dp, ringColor, CircleShape)
+        )
+    } else {
+        val initial = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+        Box(
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(ringColor),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = initial,
+                color = Color.White,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = (size.value * 0.4f).sp
+            )
+        }
+    }
+}
+
+@Composable
 private fun SpeakersTab(
+    archive: LocalArchive,
     speakers: List<SpeakerInfo>,
     segments: List<TranscriptEntry>,
     onRename: (String, String) -> Unit,
-    onMerge: (String, String) -> Unit
+    onMerge: (String, String) -> Unit,
+    onPickAvatar: (String, Uri) -> Unit,
+    onRemoveAvatar: (String) -> Unit
 ) {
     val totalDurationSec = remember(segments) {
         segments.filter { it.entryType != "call" }
             .sumOf { (it.offsetEndSec - it.offsetStartSec).coerceAtLeast(1.0) }
             .coerceAtLeast(1.0)
+    }
+
+    var pendingAvatarSpeakerId by remember { mutableStateOf<String?>(null) }
+    val avatarPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        val targetId = pendingAvatarSpeakerId
+        pendingAvatarSpeakerId = null
+        if (uri != null && targetId != null) {
+            onPickAvatar(targetId, uri)
+        }
     }
 
     if (speakers.isEmpty()) {
@@ -2464,6 +2578,8 @@ private fun SpeakersTab(
             val secs = (spSeconds % 60.0).toInt()
             val durationLabel = if (minutes > 0) "${minutes}m ${secs}s" else "${secs}s"
             val otherSpeakers = remember(speakers, sp.id) { speakers.filter { it.id != sp.id } }
+            val avatarFile = remember(sp.avatarFileName) { archive.getAvatarFile(sp.avatarFileName) }
+            val hasAvatar = avatarFile != null && avatarFile.exists()
 
             var editing by remember(sp.id) { mutableStateOf(false) }
             var draftName by remember(sp.id, sp.name) { mutableStateOf(sp.name) }
@@ -2487,11 +2603,37 @@ private fun SpeakersTab(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(12.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(sp.colorHex))
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
+                                    .size(50.dp)
+                                    .clickable {
+                                        pendingAvatarSpeakerId = sp.id
+                                        avatarPickerLauncher.launch("image/*")
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                SpeakerAvatarCircle(
+                                    avatarFile = avatarFile,
+                                    name = sp.name,
+                                    colorHex = sp.colorHex,
+                                    size = 48.dp
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(AccentBlue)
+                                        .border(1.5.dp, Color(0xFF1C1C1E), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PhotoCamera,
+                                        contentDescription = "Profielfoto kiezen",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
                             if (editing) {
                                 OutlinedTextField(
                                     value = draftName,
@@ -2523,6 +2665,31 @@ private fun SpeakersTab(
                                             fontSize = 12.sp,
                                             color = MutedZinc
                                         )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.padding(top = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = if (hasAvatar) "Andere foto" else "Profielfoto kiezen",
+                                            fontSize = 12.sp,
+                                            color = AccentBlue,
+                                            modifier = Modifier.clickable {
+                                                pendingAvatarSpeakerId = sp.id
+                                                avatarPickerLauncher.launch("image/*")
+                                            }
+                                        )
+                                        if (hasAvatar) {
+                                            Text(
+                                                text = "Verwijder foto",
+                                                fontSize = 12.sp,
+                                                color = MutedZinc,
+                                                modifier = Modifier.clickable {
+                                                    onRemoveAvatar(sp.id)
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -3293,7 +3460,7 @@ private fun FilesAndSettingsTab(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Bij automatisch kiest Daglog de beste aangesloten microfoon.",
+                        text = "Bij automatisch kiest Mike Drop de beste aangesloten microfoon.",
                         fontSize = 12.sp,
                         color = MutedZinc
                     )
@@ -3374,7 +3541,7 @@ private fun FilesAndSettingsTab(
                             tint = if (activeUpdate != null) Color(0xFF30D158) else AccentBlue
                         )
                         Text(
-                            text = "Daglog versie ${BuildConfig.VERSION_NAME}",
+                            text = "Mike Drop versie ${BuildConfig.VERSION_NAME}",
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 14.sp,
                             color = InkLight

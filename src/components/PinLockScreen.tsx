@@ -239,7 +239,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
         ? 'Opname loopt op de achtergrond gewoon door.'
         : biometricAvailable
         ? 'Gebruik je vingerafdruk of voer beide codes in.'
-        : 'Beide codes zijn nodig om Daglog te openen.'
+        : 'Beide codes zijn nodig om Mike Drop te openen.'
       : step === 'confirmCode1' || step === 'confirmCode2'
       ? `Voer dezelfde ${activeLength} cijfers nog een keer in.`
       : 'Beide codes worden versleuteld lokaal bewaard.');
@@ -265,9 +265,9 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
       {/* Top Emblem & Title */}
       <div className="flex flex-col items-center mt-5 sm:mt-8">
         <img
-          src="/assets/aistudio/image_5a6deb32.png"
-          alt="Daglog logo"
-          className="w-16 h-16 rounded-2xl shadow-lg shadow-black/40 border border-white/15 object-cover"
+          src="/mike-drop-logo.png"
+          alt="Mike Drop logo"
+          className="w-20 h-20 object-contain drop-shadow-[0_6px_18px_rgba(0,0,0,0.65)]"
         />
 
         <span className="mt-5 text-[11px] font-medium tracking-wider uppercase text-[#007AFF] dark:text-[#0A84FF]">

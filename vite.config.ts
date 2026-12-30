@@ -26,11 +26,11 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: ['icon.svg', 'mike-drop-logo.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'Daglog — Gespreksrecorder',
-          short_name: 'Daglog',
+          name: 'Mike Drop — Gespreksrecorder',
+          short_name: 'Mike Drop',
           description: 'Neem de hele dag gesprekken op, herken verschillende sprekers en exporteer transcripties direct als bestand.',
           theme_color: '#09090B',
           background_color: '#09090B',

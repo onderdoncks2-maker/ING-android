@@ -681,9 +681,9 @@ export function useContinuousRecorder({
       if ('mediaSession' in navigator) {
         try {
           navigator.mediaSession.metadata = new MediaMetadata({
-            title: 'Daglog opname actief',
+            title: 'Mike Drop opname actief',
             artist: 'Automatische uurindeling & sprekerherkenning',
-            album: 'Daglog',
+            album: 'Mike Drop',
           });
           navigator.mediaSession.setActionHandler('pause', () => pause());
           navigator.mediaSession.setActionHandler('play', () => resume());

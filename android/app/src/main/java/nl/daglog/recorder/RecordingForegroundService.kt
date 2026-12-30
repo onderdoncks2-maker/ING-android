@@ -128,7 +128,7 @@ class RecordingForegroundService : Service() {
         if (!hasRecordPermission()) {
             _snapshot.value = _snapshot.value.copy(
                 runState = RecorderRunState.IDLE,
-                lastStatus = "Geef eerst microfoontoestemming aan Daglog."
+                lastStatus = "Geef eerst microfoontoestemming aan Mike Drop."
             )
             stopSelf()
             return
@@ -630,15 +630,17 @@ class RecordingForegroundService : Service() {
                 } catch (e: RateLimitException) {
                     lastRequestFinishedMs = System.currentTimeMillis()
                     if (e.quotaType == "daily") {
+                        val dailyMsg = e.message?.takeIf { it.isNotBlank() }
+                            ?: "Daglimiet gratis modellen (429) bereikt — wacht op reset of voeg reservesleutels toe"
                         val updated = archive.loadQueue().map {
                             if (it.id == pending.id) {
-                                it.copy(lastError = "Daglimiet gratis modellen (429) bereikt — wacht op reset of gebruik betaalde sleutel")
+                                it.copy(lastError = dailyMsg)
                             } else it
                         }
                         archive.saveQueue(updated)
                         _snapshot.value = _snapshot.value.copy(
                             queueCount = updated.size,
-                            lastStatus = "Daglimiet gratis Gemini-modellen bereikt — wacht tot morgen of stel betaalde sleutel in (${updated.size} in wachtrij)"
+                            lastStatus = "$dailyMsg (${updated.size} in wachtrij)"
                         )
                         break
                     }
@@ -716,7 +718,7 @@ class RecordingForegroundService : Service() {
             runCatching {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "Daglog achtergrondopname",
+                    "Mike Drop achtergrondopname",
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {
                     description = "Houdt de microfoon actief terwijl je telefoon vergrendeld is."
@@ -754,7 +756,7 @@ class RecordingForegroundService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Daglog")
+            .setContentTitle("Mike Drop")
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

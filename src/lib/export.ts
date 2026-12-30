@@ -57,7 +57,7 @@ export function buildExportContent(
 
   if (format === 'txt') {
     const lines: string[] = [
-      `Daglog Transcript — ${headerLabel}`,
+      `Mike Drop Transcript — ${headerLabel}`,
       `Regels: ${ordered.length}`,
       '',
     ];
@@ -99,7 +99,7 @@ export function buildExportContent(
       speakerDurations.set(seg.speakerId, (speakerDurations.get(seg.speakerId) || 0) + seg.durationSec);
     }
 
-    const lines: string[] = [`# Daglog — ${headerLabel}`, ''];
+    const lines: string[] = [`# Mike Drop — ${headerLabel}`, ''];
 
     if (!hourKeyFilter && summary?.summary) {
       lines.push(`## ${summary.title || 'Dagoverzicht'}`, '', summary.summary, '');
@@ -160,7 +160,7 @@ export function buildExportContent(
   }
 
   const payload = {
-    app: 'Daglog',
+    app: 'Mike Drop',
     dateKey,
     hourKey: hourKeyFilter || null,
     exportedAt: new Date().toISOString(),

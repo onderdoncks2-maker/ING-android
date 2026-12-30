@@ -760,7 +760,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 Automatisch vergrendelen bij wisselen van app
               </div>
               <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                Vraagt direct opnieuw om je code zodra je Daglog weer opent.
+                Vraagt direct opnieuw om je code zodra je Mike Drop weer opent.
               </div>
             </div>
             <input
@@ -783,7 +783,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 Gebruik op Android
               </h3>
               <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-                Installeer Daglog via Chrome op je startscherm. Transcripties en audiofragmenten worden lokaal op je telefoon opgeslagen zodat je elk gesprek later kunt terugzoeken en beluisteren.
+                Installeer Mike Drop via Chrome op je startscherm. Transcripties en audiofragmenten worden lokaal op je telefoon opgeslagen zodat je elk gesprek later kunt terugzoeken en beluisteren.
               </p>
             </div>
           </div>
@@ -826,7 +826,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
       <section className="liquid-glass rounded-[28px] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            Daglog versie {__APP_VERSION__}
+            Mike Drop versie {__APP_VERSION__}
           </h3>
           {updateCheckStatus && (
             <p className="mt-1.5 text-xs text-emerald-600 dark:text-emerald-400">

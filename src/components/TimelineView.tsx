@@ -28,6 +28,7 @@ import {
   formatCoords,
 } from '../lib/location';
 import { InlineAudioButton, type ActivePlaybackTarget } from './AudioFragmentPlayer';
+import { SpeakerAvatar } from './SpeakerAvatar';
 
 interface TimelineViewProps {
   dateKeys: string[];
@@ -334,6 +335,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
       grp.items.push(seg);
       grp.totalSec += seg.durationSec;
     }
+    groups.sort((a, b) => b.hourKey.localeCompare(a.hourKey));
     return groups;
   }, [filtered]);
 
@@ -463,7 +465,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Zoek op tekst, spreker of locatie (bv. Marc, Dorpsplein)..."
+                placeholder="Zoek op tekst, spreker of locatie (bv. aandelen, dorpsplein, brecht)..."
                 className="liquid-glass w-full min-h-[44px] pl-10 pr-4 rounded-2xl text-sm text-[#1D1D1F] dark:text-[#F5F5F7] placeholder:text-black/40 dark:placeholder:text-white/40 focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50"
               />
             </div>
@@ -674,10 +676,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                                  <span
-                                    className="w-2.5 h-2.5 rounded-full shrink-0"
-                                    style={{ backgroundColor: speaker.color }}
-                                  />
+                                  <SpeakerAvatar speaker={speaker} size="dot-or-sm" />
                                   {isRenaming ? (
                                     <div
                                       className="flex items-center gap-1"
@@ -821,7 +820,11 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                                   </div>
                                 </div>
                               ) : (
-                                <p className="mt-1.5 text-[15px] leading-relaxed text-zinc-800 dark:text-zinc-200 pl-4.5">
+                                <p
+                                  className={`mt-1.5 text-[15px] leading-relaxed text-zinc-800 dark:text-zinc-200 ${
+                                    speaker.avatarDataUrl ? 'pl-8' : 'pl-4.5'
+                                  }`}
+                                >
                                   {renderHighlightedText(seg.text, searchQuery)}
                                 </p>
                               )}

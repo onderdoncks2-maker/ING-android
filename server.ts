@@ -272,6 +272,86 @@ function parseTranscribeModelText(
   }));
 }
 
+const GENERIC_SPEAKER_LABEL_RE = /^(?:spreker|speaker|onbekende spreker)\s*\d*$/i;
+const SELF_INTRO_NON_NAMES = new Set([
+  'ik', 'jij', 'je', 'u', 'hij', 'zij', 'ze', 'wij', 'we', 'jullie', 'mij', 'me', 'hem', 'haar', 'ons', 'hen', 'hun',
+  'dit', 'dat', 'deze', 'die', 'het', 'een', 'de', 'het', 'alles', 'niets', 'iets', 'iemand', 'niemand', 'iedereen', 'allemaal',
+  'goed', 'slecht', 'beter', 'klaar', 'bezig', 'blij', 'boos', 'moe', 'thuis', 'onderweg', 'zeker', 'bang', 'benieuwd',
+  'nieuw', 'oud', 'terug', 'weg', 'hier', 'daar', 'echt', 'gewoon', 'eigenlijk', 'natuurlijk', 'misschien', 'soms',
+  'vandaag', 'morgen', 'gisteren', 'straks', 'direct', 'meteen', 'alvast', 'samen', 'alleen', 'ook', 'nog', 'wel', 'niet',
+  'ja', 'nee', 'ok', 'oke', 'oké', 'hallo', 'hoi', 'hey', 'dag', 'goedemorgen', 'goedemiddag', 'goedenavond',
+  'vriendelijke', 'hartelijke', 'groeten', 'wie', 'wat', 'waar', 'wanneer', 'waarom', 'hoe',
+  'spreker', 'speaker', 'collega', 'klant', 'manager', 'dokter', 'meester', 'meneer', 'mevrouw',
+  'going', 'here', 'fine', 'good', 'ready', 'sorry', 'sure', 'fine', 'back', 'there', 'now', 'home',
+]);
+
+function isGenericSpeakerLabel(label: string, id = ''): boolean {
+  const clean = label.trim();
+  if (!clean) return true;
+  if (GENERIC_SPEAKER_LABEL_RE.test(clean)) return true;
+  if (id && clean.toLowerCase() === id.trim().toLowerCase()) return true;
+  return false;
+}
+
+function extractSelfIntroducedName(text: string): string | null {
+  const patterns: RegExp[] = [
+    /(?:^|[.!?,]\s*|\b)(?:ik ben|ik heet|mijn naam is|m'n naam is)\s+([A-ZÀ-Ý][a-zà-ÿ'’-]{1,22})(?:\s+([A-ZÀ-Ý][a-zà-ÿ'’-]{1,22}))?\b/,
+    /(?:^|[.!?,]\s*)(?:ja[,]?\s+|hallo[,]?\s+|hoi[,]?\s+|hey[,]?\s+|dag[,]?\s+)?(?:met|dit is|hier is|hier spreekt)\s+([A-ZÀ-Ý][a-zà-ÿ'’-]{1,22})\b/,
+    /(?:^|[.!?,]\s*)([A-ZÀ-Ý][a-zà-ÿ'’-]{1,22})\s+(?:hier|spreekt)\b/,
+    /(?:^|[.!?,]\s*|\b)(?:I am|I'm|my name is|this is)\s+([A-Z][a-z'’-]{1,22})\b/,
+  ];
+
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (!m?.[1]) continue;
+    const first = m[1].trim();
+    if (SELF_INTRO_NON_NAMES.has(first.toLowerCase())) continue;
+    if (first.length < 2) continue;
+    const second = m[2]?.trim();
+    if (second && !SELF_INTRO_NON_NAMES.has(second.toLowerCase()) && second.length >= 2) {
+      return `${first} ${second}`;
+    }
+    return first;
+  }
+  return null;
+}
+
+function applySelfIntroductionNaming(
+  segments: DiarizedSegmentOutput[],
+  knownSpeakers: KnownSpeakerInput[]
+): DiarizedSegmentOutput[] {
+  if (segments.length === 0) return segments;
+  const knownById = new Map(knownSpeakers.map((k) => [k.id.trim(), k]));
+  const discoveredBySpeakerId = new Map<string, string>();
+
+  for (const seg of segments) {
+    const known = knownById.get(seg.speakerId);
+    const hasCustomKnown = known && !isGenericSpeakerLabel(known.name, known.id);
+    if (hasCustomKnown) continue;
+    if (!isGenericSpeakerLabel(seg.speakerLabel, seg.speakerId)) {
+      if (!discoveredBySpeakerId.has(seg.speakerId)) {
+        discoveredBySpeakerId.set(seg.speakerId, seg.speakerLabel.trim());
+      }
+      continue;
+    }
+    const foundName = extractSelfIntroducedName(seg.text);
+    if (foundName && !discoveredBySpeakerId.has(seg.speakerId)) {
+      discoveredBySpeakerId.set(seg.speakerId, foundName);
+    }
+  }
+
+  if (discoveredBySpeakerId.size === 0) return segments;
+  return segments.map((seg) => {
+    const discovered = discoveredBySpeakerId.get(seg.speakerId);
+    if (!discovered) return seg;
+    if (!isGenericSpeakerLabel(seg.speakerLabel, seg.speakerId)) return seg;
+    return {
+      ...seg,
+      speakerLabel: discovered,
+    };
+  });
+}
+
 async function transcribeWithDeepgram(params: {
   cleanBase64: string;
   safeMime: string;
@@ -443,6 +523,12 @@ async function transcribeWithGroq(params: {
   if (params.languageHint === 'nl' || params.languageHint === 'en') {
     form.append('language', params.languageHint);
   }
+  if (params.languageHint === 'nl') {
+    form.append(
+      'prompt',
+      'Nederlands gesprek. Transcribeer alleen echte gesproken zinnen; negeer achtergrondgeluid, muziek en stilte.'
+    );
+  }
 
   const sttRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
     method: 'POST',
@@ -461,10 +547,30 @@ async function transcribeWithGroq(params: {
   const sttData = (await sttRes.json()) as {
     text?: string;
     language?: string;
-    segments?: Array<{ start?: number; end?: number; text?: string }>;
+    segments?: Array<{ start?: number; end?: number; text?: string; no_speech_prob?: number }>;
   };
 
-  const rawText = (sttData.text || '').trim();
+  const isNoiseOrHallucination = (txt: string, noSpeechProb?: number): boolean => {
+    if (typeof noSpeechProb === 'number' && noSpeechProb > 0.78) return true;
+    const norm = txt.trim().toLowerCase();
+    if (!norm) return true;
+    if (/^[\[(].*(muziek|geluid|applaus|gelach|stilte|music|applause|laughter|noise).*[\])]$/i.test(norm)) {
+      return true;
+    }
+    if (
+      norm.includes('ondertiteling') ||
+      norm.includes('subtitles by') ||
+      norm.includes('amara.org') ||
+      norm === 'muziek' ||
+      norm === 'muziek.' ||
+      norm === 'bedankt voor het kijken!' ||
+      norm === 'bedankt voor het kijken.'
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   const detectedLang = (sttData.language || params.languageHint || 'nl').trim();
   const rawSegments = Array.isArray(sttData.segments)
     ? sttData.segments
@@ -472,9 +578,15 @@ async function transcribeWithGroq(params: {
           start: Math.max(0, Math.round(Number(s.start) || 0)),
           end: Math.max(1, Math.round(Number(s.end) || (Number(s.start) || 0) + 2)),
           text: (s.text || '').trim(),
+          noSpeechProb: s.no_speech_prob,
         }))
-        .filter((s) => s.text.length > 0)
+        .filter((s) => !isNoiseOrHallucination(s.text, s.noSpeechProb))
     : [];
+  const rawText = rawSegments.length > 0
+    ? rawSegments.map((s) => s.text).join(' ').trim()
+    : isNoiseOrHallucination(sttData.text || '')
+      ? ''
+      : (sttData.text || '').trim();
 
   if (!rawText && rawSegments.length === 0) {
     return {
@@ -518,7 +630,7 @@ async function transcribeWithGroq(params: {
   // Try post-processing Whisper segments with Llama 3.3 70B on Groq to infer conversational turns + topic
   try {
     const timelineText = baseSegments
-      .slice(0, 120)
+      .slice(0, 240)
       .map((s, idx) => `[${idx}] (${s.startOffsetSec}s-${s.endOffsetSec}s): ${s.text}`)
       .join('\n');
     const knownNames = params.knownSpeakers
@@ -540,14 +652,14 @@ async function transcribeWithGroq(params: {
           {
             role: 'system',
             content:
-              'Je splitst getranscribeerde Nederlandse/Engelse spraaksegmenten logisch op in sprekerbeurten op basis van vraag-antwoordpatronen, toon en context. Verander de gesproken tekst NIET. Antwoord uitsluitend in geldige JSON met exact de velden: {"topic": string, "turns": [{"index": number, "speakerId": string, "speakerLabel": string}]}.',
+              'Je splitst getranscribeerde Nederlandse/Engelse spraaksegmenten logisch op in sprekerbeurten op basis van vraag-antwoordpatronen, toon en context. Verander de gesproken tekst NIET. Als een spreker zichzelf voorstelt of zijn/haar eigen naam noemt (bijv. "ik ben Stijn", "met Brecht", "ik heet Lisa", "mijn naam is..."), gebruik dan die echte voornaam als speakerLabel voor alle beurten van diezelfde spreker. Antwoord uitsluitend in geldige JSON met exact de velden: {"topic": string, "turns": [{"index": number, "speakerId": string, "speakerLabel": string}]}.',
           },
           {
             role: 'user',
             content: [
               knownNames
-                ? `Bekende sprekernamen (gebruik alleen als ze duidelijk uit de tekst blijken, anders "Spreker 1", "Spreker 2", ...):\n${knownNames}`
-                : 'Label sprekers consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), enz.',
+                ? `Bekende sprekers (hergebruik bij voorkeur het speakerId):\n${knownNames}\nAls een spreker nog een algemene naam heeft ("Spreker 1") of nieuw is én zichzelf voorstelt in de tekst, gebruik dan zijn/haar echte voornaam als speakerLabel.`
+                : 'Label sprekers consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), enz. Als iemand zichzelf voorstelt ("ik ben ...", "met ..."), gebruik dan die echte naam als speakerLabel.',
               'Geef ook een kort onderwerp (2-5 woorden) in "topic".',
               'Segmenten:',
               timelineText,
@@ -704,7 +816,14 @@ function isSafeHttpsUrl(raw?: string): string {
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true });
+  res.json({
+    ok: true,
+    providers: {
+      gemini: hasGeminiKey(),
+      deepgram: hasDeepgramKey(),
+      groq: hasGroqKey(),
+    },
+  });
 });
 
 app.get('/api/app-version', async (_req, res) => {
@@ -975,7 +1094,8 @@ app.post('/api/transcribe', async (req, res) => {
           'Je bent een gespecialiseerde Nederlandse audio-transcribent en nauwkeurige sprekerdiarisator.',
           'Analyseer continu toonhoogte (laag/midden/hoog), stemklank/timbre (warm, scherp, helder, hees), spreektempo, accent, woordkeuze en microfoonafstand (dichtbij/veraf) om alle stemmen zo scherp mogelijk van elkaar te onderscheiden.',
           'Start bij ELKE stemwisseling — ook bij korte reacties zoals "ja", "klopt", "oké", "precies" of onderbrekingen — een nieuw object in segments.',
-          'Geef voor elke nieuwe stem een duidelijk en consistent label: "Spreker 1" (id: "speaker-1"), "Spreker 2" (id: "speaker-2"), "Spreker 3" (id: "speaker-3"), enz.',
+          'Geef voor elke nieuwe stem een duidelijk en consistent label: "Spreker 1" (id: "speaker-1"), "Spreker 2" (id: "speaker-2"), "Spreker 3" (id: "speaker-3"), enz. — MAAR als een spreker zichzelf voorstelt of bij naam noemt in het gesprek (bijv. "ik ben Stijn", "ik heet Lisa", "met Brecht", "dit is Marc", "mijn naam is ..."), vervang dat generieke label dan direct door die echte voornaam (met hoofdletter) voor ALLE beurten van die stem.',
+          'Gebruik NOOIT de naam van een derde persoon waarover alleen gepraat wordt ("Jan belde gisteren"); gebruik alleen een naam wanneer een spreker zichzelf duidelijk benoemt of voorstelt.',
           'Vul voor elke spreker het veld voiceProfile met een korte Nederlandse omschrijving (bijv. "mannelijke stem, laag en rustig" of "vrouwelijke stem, helder en vlot") zodat diezelfde persoon in latere fragmenten herkend blijft.',
           'Houd binnen het hele audiofragment EXACT hetzelfde speakerId en speakerLabel aan wanneer een eerdere spreker terugkomt.',
           'Voeg meerdere sprekers NOOIT samen tot één blok wanneer je hoort dat een andere persoon spreekt.',
@@ -993,13 +1113,13 @@ app.post('/api/transcribe', async (req, res) => {
       ? [
           `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel}.`,
           knownSpeakerLines
-            ? `Bekende sprekers (hergebruik EXACT hun id en label wanneer toonhoogte, timbre en stemprofiel overeenkomen):\n${knownSpeakerLines}\nGeef nieuwe, niet-herkende stemmen het eerstvolgende nummer ("Spreker ...", bijv. "Spreker 2", "Spreker 3").`
-            : 'Label de stemmen consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), "Spreker 3" (speaker-3), enz.',
+            ? `Bekende sprekers (hergebruik EXACT hun id en label wanneer toonhoogte, timbre en stemprofiel overeenkomen):\n${knownSpeakerLines}\nAls een bekende spreker nog een algemene naam heeft ("Spreker 1") of als een nieuwe stem zichzelf voorstelt of benoemt (bijv. "ik ben Stijn", "met Brecht"), zet dan die echte voornaam in speakerLabel (met behoud van hetzelfde speakerId). Geef niet-voorgestelde nieuwe stemmen het eerstvolgende nummer ("Spreker ...").`
+            : 'Label de stemmen consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), enz. Als iemand zichzelf voorstelt of benoemt in het gesprek ("ik ben ...", "met ...", "ik heet ..."), gebruik dan meteen die echte voornaam als speakerLabel.',
           'Let extra scherp op stemwisselingen bij vragen en antwoorden, overgangen en korte tussenwerpsels. Maak voor elke beurt een apart segment met realistische startOffsetSec en endOffsetSec (in seconden vanaf 0 tot de totale duur).',
           'Vul bij elk nieuw gevonden sprekerprofiel het veld voiceProfile in (geschatte stemhoogte, klank en tempo in 3-6 woorden).',
           'Voeg indien zinvol een kort onderwerp (2-5 woorden) toe in het veld topic.',
         ].join('\n\n')
-      : `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel} in één segment met speakerId "speaker-1" en speakerLabel "Spreker 1".`;
+      : `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel} in één segment met speakerId "speaker-1" en speakerLabel "Spreker 1" (of de voornaam als de spreker zichzelf expliciet voorstelt).`;
 
     let parsed: Partial<DiarizationResult> | null = null;
     let usedModel = '';
@@ -1150,7 +1270,7 @@ app.post('/api/transcribe', async (req, res) => {
     }
 
     const rawSegments = Array.isArray(parsed?.segments) ? parsed.segments : [];
-    const cleanSegments: DiarizedSegmentOutput[] = rawSegments
+    const baseCleanSegments: DiarizedSegmentOutput[] = rawSegments
       .filter((s) => typeof s?.text === 'string' && s.text.trim().length > 0)
       .map((s) => {
         const startOffsetSec = Math.max(0, Math.min(totalDur, Number(s.startOffsetSec) || 0));
@@ -1171,6 +1291,11 @@ app.post('/api/transcribe', async (req, res) => {
           text: s.text.trim(),
         };
       });
+
+    const cleanSegments = applySelfIntroductionNaming(
+      baseCleanSegments,
+      Array.isArray(knownSpeakers) ? knownSpeakers : []
+    );
 
     res.json({
       isSpeechDetected: Boolean(parsed?.isSpeechDetected) && cleanSegments.length > 0,

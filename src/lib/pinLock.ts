@@ -140,11 +140,11 @@ export async function registerBiometricUnlock(): Promise<{ ok: boolean; error?: 
     const credential = (await navigator.credentials.create({
       publicKey: {
         challenge,
-        rp: { name: 'Daglog' },
+        rp: { name: 'Mike Drop' },
         user: {
           id: userId,
-          name: 'daglog-gebruiker',
-          displayName: 'Daglog',
+          name: 'mikedrop-gebruiker',
+          displayName: 'Mike Drop',
         },
         pubKeyCredParams: [
           { type: 'public-key', alg: -7 },

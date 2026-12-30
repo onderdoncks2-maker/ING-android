@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
-import { Check, Merge, UserCheck } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Camera, Check, Merge, Trash2, UserCheck } from 'lucide-react';
 import { SPEAKER_PALETTE, type SpeakerProfile, type TranscriptSegment } from '../types';
 import { formatDuration } from '../lib/storage';
+import { resizeImageToAvatarDataUrl } from '../lib/avatar';
+import { SpeakerAvatar } from './SpeakerAvatar';
 
 interface SpeakersViewProps {
   speakers: SpeakerProfile[];
@@ -19,6 +21,9 @@ export const SpeakersView: React.FC<SpeakersViewProps> = ({
   const [mergeSource, setMergeSource] = useState<string | null>(null);
   const [mergeTarget, setMergeTarget] = useState<string>('');
   const [savedNoticeId, setSavedNoticeId] = useState<string | null>(null);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [pickingForId, setPickingForId] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const stats = useMemo(() => {
     const map = new Map<string, { seconds: number; lines: number; words: number }>();
@@ -50,16 +55,57 @@ export const SpeakersView: React.FC<SpeakersViewProps> = ({
     }, 1200);
   };
 
+  const triggerAvatarPicker = (speakerId: string) => {
+    setAvatarError(null);
+    setPickingForId(speakerId);
+    fileInputRef.current?.click();
+  };
+
+  const handleAvatarFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const targetId = pickingForId;
+    e.target.value = '';
+    setPickingForId(null);
+    if (!file || !targetId) return;
+
+    const targetSpeaker = speakers.find((s) => s.id === targetId);
+    if (!targetSpeaker) return;
+
+    try {
+      const dataUrl = await resizeImageToAvatarDataUrl(file, 256);
+      handleSavePatch(targetSpeaker, { avatarDataUrl: dataUrl });
+    } catch (err) {
+      setAvatarError(
+        err instanceof Error ? err.message : 'Kon de profielfoto niet verwerken.'
+      );
+    }
+  };
+
   return (
     <div className="space-y-4">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        onChange={(e) => void handleAvatarFileSelected(e)}
+        className="hidden"
+      />
       <div>
         <h2 className="text-xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
           Sprekers
         </h2>
         <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-          Geef herkende stemmen een echte naam en stemprofiel. Zo blijven gesprekken de hele dag herkenbaar per persoon.
+          Geef herkende stemmen een echte naam, profielfoto en stemprofiel. Zo blijven gesprekken de hele dag herkenbaar per persoon.
         </p>
       </div>
+      {avatarError && (
+        <div
+          role="alert"
+          className="rounded-2xl bg-red-500/10 border border-red-500/25 px-4 py-2.5 text-xs text-red-700 dark:text-red-300"
+        >
+          {avatarError}
+        </div>
+      )}
 
       {sortedSpeakers.length === 0 ? (
         <section className="liquid-glass rounded-[28px] px-6 py-14 text-center">
@@ -84,19 +130,47 @@ export const SpeakersView: React.FC<SpeakersViewProps> = ({
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <div
-                      className="w-9 h-9 rounded-full shrink-0 flex items-center justify-center text-white text-sm font-semibold"
-                      style={{ backgroundColor: sp.color }}
+                    <button
+                      type="button"
+                      onClick={() => triggerAvatarPicker(sp.id)}
+                      title="Profielfoto kiezen"
+                      aria-label={`Profielfoto kiezen voor ${sp.name}`}
+                      className="relative group shrink-0 rounded-full cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#007AFF]/50"
                     >
-                      {(sp.name.trim()[0] || '?').toUpperCase()}
+                      <SpeakerAvatar speaker={sp} size="lg" />
+                      <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-zinc-900/90 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center shadow-sm border border-white/40 dark:border-zinc-900 group-hover:scale-105 transition-transform">
+                        <Camera className="w-3 h-3" />
+                      </span>
+                    </button>
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <input
+                        type="text"
+                        value={sp.name}
+                        onChange={(e) => handleSavePatch(sp, { name: e.target.value })}
+                        aria-label="Naam van spreker"
+                        className="w-full min-h-[40px] px-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-800/70 border border-transparent focus:border-zinc-300 dark:focus:border-zinc-700 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                      />
+                      <div className="flex items-center gap-3 px-0.5">
+                        <button
+                          type="button"
+                          onClick={() => triggerAvatarPicker(sp.id)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[#007AFF] dark:text-[#0A84FF] hover:underline cursor-pointer"
+                        >
+                          <Camera className="w-3 h-3" />
+                          <span>{sp.avatarDataUrl ? 'Andere foto' : 'Profielfoto toevoegen'}</span>
+                        </button>
+                        {sp.avatarDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() => handleSavePatch(sp, { avatarDataUrl: undefined })}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Verwijder</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <input
-                      type="text"
-                      value={sp.name}
-                      onChange={(e) => handleSavePatch(sp, { name: e.target.value })}
-                      aria-label="Naam van spreker"
-                      className="w-full min-h-[40px] px-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-800/70 border border-transparent focus:border-zinc-300 dark:focus:border-zinc-700 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none"
-                    />
                   </div>
                   {savedNoticeId === sp.id && (
                     <span className="inline-flex items-center gap-1 text-xs text-teal-700 dark:text-teal-400 shrink-0 mt-2">

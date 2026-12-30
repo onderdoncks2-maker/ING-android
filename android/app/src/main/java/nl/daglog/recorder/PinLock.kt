@@ -165,7 +165,7 @@ object BiometricHelper {
             )
 
             val info = BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Ontgrendel Daglog")
+                .setTitle("Ontgrendel Mike Drop")
                 .setSubtitle("Gebruik je vingerafdruk als alternatief voor beide pincodes")
                 .setNegativeButtonText("Gebruik pincodes")
                 .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
@@ -331,7 +331,7 @@ fun PinLockScreen(
         (step == "unlock1" || step == "unlock2") && isRecordingActive ->
             "Opname loopt op de achtergrond gewoon door."
         step == "unlock1" || step == "unlock2" ->
-            "Beide codes zijn nodig om Daglog te openen."
+            "Beide codes zijn nodig om Mike Drop te openen."
         step == "confirmCode1" || step == "confirmCode2" ->
             "Voer dezelfde $activeLength cijfers nog een keer in."
         else ->
@@ -365,11 +365,8 @@ fun PinLockScreen(
                 Spacer(modifier = Modifier.height(20.dp))
                 Image(
                     painter = painterResource(id = R.drawable.ic_daglog_logo),
-                    contentDescription = "Daglog logo",
-                    modifier = Modifier
-                        .size(72.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .border(1.dp, glassKeyBorder, RoundedCornerShape(20.dp))
+                    contentDescription = "Mike Drop logo",
+                    modifier = Modifier.size(84.dp)
                 )
 
                 Spacer(modifier = Modifier.height(18.dp))

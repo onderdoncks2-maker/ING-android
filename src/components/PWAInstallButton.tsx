@@ -48,10 +48,10 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h3 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-                  Daglog installeren op {isIOS ? 'iPhone' : 'Android'}
+                  Mike Drop installeren op {isIOS ? 'iPhone' : 'Android'}
                 </h3>
                 <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-                  Draai Daglog als losse app op je startscherm met offline wachtrij.
+                  Draai Mike Drop als losse app op je startscherm met offline wachtrij.
                 </p>
               </div>
               <button
@@ -79,7 +79,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
             )}
 
             <div className="mt-5 rounded-xl bg-[#F7F7F5] dark:bg-zinc-800/70 p-3.5 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
-              Tip voor hele dagen opnemen: zet <strong>Scherm wakker houden</strong> aan in Daglog. Android browsers pauzeren microfoontoegang zodra het scherm volledig vergrendeld wordt.
+              Tip voor hele dagen opnemen: zet <strong>Scherm wakker houden</strong> aan in Mike Drop. Android browsers pauzeren microfoontoegang zodra het scherm volledig vergrendeld wordt.
             </div>
 
             <button

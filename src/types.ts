@@ -5,6 +5,7 @@ export interface SpeakerProfile {
   name: string;
   color: string;
   voiceProfile: string;
+  avatarDataUrl?: string;
   isSelf?: boolean;
   createdAt: string;
 }

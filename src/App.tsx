@@ -433,6 +433,7 @@ export default function App() {
                 };
                 const batchIds = new Set(batch.map((b) => b.id));
                 await savePendingChunk(bundledItem);
+                await persistAudioClipIfEnabled(bundledItem);
                 await Promise.all(batch.map((b) => removePendingChunk(b.id)));
                 processingItem = bundledItem;
                 setQueue((prev) =>
@@ -474,6 +475,13 @@ export default function App() {
         const newSpeakersToSave: SpeakerProfile[] = [];
         const baseStartMs = new Date(processingItem.startTimeIso).getTime();
 
+        const isGenericSpeakerName = (label: string, id: string) => {
+          const clean = label.trim();
+          if (!clean) return true;
+          if (/^(?:spreker|speaker|onbekende spreker)\s*\d*$/i.test(clean)) return true;
+          return clean.toLowerCase() === id.trim().toLowerCase();
+        };
+
         const resolvedSegments: TranscriptSegment[] = result.segments.map((seg, idx) => {
           const rawId = seg.speakerId.trim() || 'speaker-1';
           const rawLabel = seg.speakerLabel.trim() || rawId;
@@ -493,11 +501,23 @@ export default function App() {
             };
             currentSpeakers.push(speaker);
             newSpeakersToSave.push(speaker);
-          } else if (!speaker.voiceProfile && seg.voiceProfile) {
-            speaker = { ...speaker, voiceProfile: seg.voiceProfile };
-            const sIdx = currentSpeakers.findIndex((s) => s.id === speaker!.id);
-            if (sIdx >= 0) currentSpeakers[sIdx] = speaker;
-            newSpeakersToSave.push(speaker);
+          } else {
+            const shouldUpgradeName =
+              isGenericSpeakerName(speaker.name, speaker.id) &&
+              !isGenericSpeakerName(rawLabel, rawId);
+            const shouldAddVoice = !speaker.voiceProfile && Boolean(seg.voiceProfile);
+            if (shouldUpgradeName || shouldAddVoice) {
+              speaker = {
+                ...speaker,
+                name: shouldUpgradeName ? rawLabel : speaker.name,
+                voiceProfile: shouldAddVoice ? seg.voiceProfile : speaker.voiceProfile,
+              };
+              const sIdx = currentSpeakers.findIndex((s) => s.id === speaker!.id);
+              if (sIdx >= 0) currentSpeakers[sIdx] = speaker;
+              if (!newSpeakersToSave.some((s) => s.id === speaker!.id)) {
+                newSpeakersToSave.push(speaker);
+              }
+            }
           }
 
           const offsetStartSec = Math.max(0, Number(seg.startOffsetSec) || 0);
@@ -952,11 +972,11 @@ export default function App() {
               className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-[#1D1D1F] dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
             >
               <img
-                src="/assets/aistudio/image_5a6deb32.png"
-                alt="Daglog logo"
-                className="w-7 h-7 rounded-lg object-cover shrink-0"
+                src="/mike-drop-logo.png"
+                alt="Mike Drop logo"
+                className="w-8 h-8 object-contain shrink-0"
               />
-              <span>Daglog</span>
+              <span>Mike Drop</span>
             </button>
           )}
 

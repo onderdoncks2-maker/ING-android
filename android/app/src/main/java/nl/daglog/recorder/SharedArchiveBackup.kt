@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -224,18 +225,27 @@ object SharedArchiveBackup {
         if (!jsonText.isNullOrBlank()) {
             runCatching {
                 val root = JSONObject(jsonText)
-                val backupSpeakers = parseSpeakers(root.optJSONArray("speakers"))
+                val backupSpeakersArr = root.optJSONArray("speakers")
+                val backupSpeakers = parseSpeakers(backupSpeakersArr, archive)
                 val backupSegments = parseSegments(root.optJSONArray("segments"))
 
                 val localSpeakers = archive.loadSpeakers().toMutableList()
                 val localSpeakerIds = localSpeakers.map { it.id }.toMutableSet()
+                var speakersDirty = false
                 for (sp in backupSpeakers) {
                     if (localSpeakerIds.add(sp.id)) {
                         localSpeakers.add(sp)
                         addedSpeakers++
+                        speakersDirty = true
+                    } else if (sp.avatarFileName.isNotBlank()) {
+                        val idx = localSpeakers.indexOfFirst { it.id == sp.id }
+                        if (idx >= 0 && localSpeakers[idx].avatarFileName.isBlank()) {
+                            localSpeakers[idx] = localSpeakers[idx].copy(avatarFileName = sp.avatarFileName)
+                            speakersDirty = true
+                        }
                     }
                 }
-                if (addedSpeakers > 0) {
+                if (speakersDirty) {
                     archive.saveSpeakersWithoutBackup(localSpeakers)
                 }
 
@@ -300,6 +310,16 @@ object SharedArchiveBackup {
                             put("name", s.name)
                             put("voiceProfile", s.voiceProfile)
                             put("colorHex", s.colorHex)
+                            if (s.avatarFileName.isNotBlank()) {
+                                put("avatarFileName", s.avatarFileName)
+                                val avFile = archive.getAvatarFile(s.avatarFileName)
+                                if (avFile != null && avFile.exists() && avFile.length() <= 512 * 1024L) {
+                                    runCatching {
+                                        val b64 = Base64.encodeToString(avFile.readBytes(), Base64.NO_WRAP)
+                                        put("avatarBase64", b64)
+                                    }
+                                }
+                            }
                         }
                     )
                 }
@@ -333,19 +353,40 @@ object SharedArchiveBackup {
         return root.toString(2)
     }
 
-    private fun parseSpeakers(arr: JSONArray?): List<SpeakerInfo> {
+    private fun parseSpeakers(arr: JSONArray?, archive: LocalArchive? = null): List<SpeakerInfo> {
         if (arr == null) return emptyList()
         val out = mutableListOf<SpeakerInfo>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val id = obj.optString("id").trim()
             if (id.isEmpty()) continue
+            var avatarName = obj.optString("avatarFileName", "").let { File(it).name }
+            val avatarB64 = obj.optString("avatarBase64", "")
+            if (archive != null && avatarB64.isNotBlank()) {
+                val safeTargetName = avatarName.ifBlank {
+                    val safeId = id.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "speaker" }
+                    "${safeId}_restored.jpg"
+                }
+                val targetFile = File(archive.avatarsDir, safeTargetName)
+                if (!targetFile.exists()) {
+                    runCatching {
+                        val bytes = Base64.decode(avatarB64, Base64.DEFAULT)
+                        if (bytes.isNotEmpty()) {
+                            targetFile.writeBytes(bytes)
+                            avatarName = safeTargetName
+                        }
+                    }
+                } else {
+                    avatarName = safeTargetName
+                }
+            }
             out.add(
                 SpeakerInfo(
                     id = id,
                     name = obj.optString("name", id),
                     voiceProfile = obj.optString("voiceProfile", ""),
-                    colorHex = obj.optLong("colorHex", 0xFF0A84FF)
+                    colorHex = obj.optLong("colorHex", 0xFF0A84FF),
+                    avatarFileName = avatarName
                 )
             )
         }
