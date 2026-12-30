@@ -19,12 +19,12 @@ class LocalArchive(context: Context) {
     private val prefs = context.getSharedPreferences("daglog_prefs", Context.MODE_PRIVATE)
 
     private val speakerPalette = listOf(
-        0xFFC2410C,
-        0xFF0F766E,
-        0xFF1D4ED8,
-        0xFF7E22CE,
-        0xFFB45309,
-        0xFFBE123C
+        0xFF0A84FF,
+        0xFF30D158,
+        0xFF5E5CE6,
+        0xFFBF5AF2,
+        0xFFFF9F0A,
+        0xFFFF375F
     )
 
     var serverUrl: String

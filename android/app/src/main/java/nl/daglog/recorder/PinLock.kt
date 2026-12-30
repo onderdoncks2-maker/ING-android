@@ -34,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.res.painterResource
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.delay
 import java.security.MessageDigest
 import java.security.SecureRandom
 
@@ -127,8 +129,10 @@ object BiometricHelper {
             BiometricManager.Authenticators.BIOMETRIC_WEAK
 
     fun canAuthenticate(context: Context): Boolean {
-        val manager = BiometricManager.from(context)
-        return manager.canAuthenticate(ALLOWED_AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+        return runCatching {
+            val manager = BiometricManager.from(context)
+            manager.canAuthenticate(ALLOWED_AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+        }.getOrDefault(false)
     }
 
     fun promptUnlock(
@@ -136,36 +140,37 @@ object BiometricHelper {
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val executor = ContextCompat.getMainExecutor(activity)
-        val prompt = BiometricPrompt(
-            activity,
-            executor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    super.onAuthenticationSucceeded(result)
-                    onSuccess()
-                }
+        if (activity.isFinishing || activity.isDestroyed) return
+        runCatching {
+            val executor = ContextCompat.getMainExecutor(activity)
+            val prompt = BiometricPrompt(
+                activity,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        super.onAuthenticationSucceeded(result)
+                        onSuccess()
+                    }
 
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    super.onAuthenticationError(errorCode, errString)
-                    if (errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
-                        errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
-                        errorCode != BiometricPrompt.ERROR_CANCELED
-                    ) {
-                        onError(errString.toString())
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        super.onAuthenticationError(errorCode, errString)
+                        if (errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                            errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                            errorCode != BiometricPrompt.ERROR_CANCELED
+                        ) {
+                            onError(errString.toString())
+                        }
                     }
                 }
-            }
-        )
+            )
 
-        val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Ontgrendel Daglog")
-            .setSubtitle("Gebruik je vingerafdruk als alternatief voor beide pincodes")
-            .setNegativeButtonText("Gebruik pincodes")
-            .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
-            .build()
+            val info = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Ontgrendel Daglog")
+                .setSubtitle("Gebruik je vingerafdruk als alternatief voor beide pincodes")
+                .setNegativeButtonText("Gebruik pincodes")
+                .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
+                .build()
 
-        runCatching {
             prompt.authenticate(info)
         }.onFailure { err ->
             onError(err.message ?: "Vingerafdruk niet beschikbaar.")
@@ -195,9 +200,12 @@ fun PinLockScreen(
     onUnlocked: () -> Unit,
     onCancel: (() -> Unit)? = null
 ) {
-    val bg = Color(0xFF060608)
-    val orange = Color(0xFFFF6200)
-    val muted = Color(0xFF91919A)
+    val bg = Color(0xFF000000)
+    val accent = Color(0xFF0A84FF)
+    val errorRed = Color(0xFFFF3B30)
+    val muted = Color(0x99EBEBF5)
+    val glassKey = Color(0x14FFFFFF)
+    val glassKeyBorder = Color(0x21FFFFFF)
 
     var step by remember(mode) {
         mutableStateOf(
@@ -219,6 +227,7 @@ fun PinLockScreen(
     LaunchedEffect(mode, biometricAvailable) {
         if (mode == PinMode.UNLOCK && biometricAvailable && onRequestBiometric != null && !autoPrompted) {
             autoPrompted = true
+            delay(180L)
             onRequestBiometric()
         }
     }
@@ -329,141 +338,163 @@ fun PinLockScreen(
             "Beide codes worden versleuteld lokaal bewaard."
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(bg)
-            .padding(horizontal = 20.dp, vertical = 40.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Spacer(modifier = Modifier.height(20.dp))
-            Image(
-                painter = painterResource(id = R.drawable.ic_daglog_logo),
-                contentDescription = "Daglog logo",
-                modifier = Modifier
-                    .size(68.dp)
-                    .clip(RoundedCornerShape(18.dp))
-            )
-
-            Spacer(modifier = Modifier.height(18.dp))
-            Text(stepBadge, color = orange, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(title, color = Color(0xFFF4F4F5), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(subtitle, color = muted, fontSize = 12.sp)
-
-            Spacer(modifier = Modifier.height(26.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(if (activeLength > 6) 10.dp else 14.dp)) {
-                repeat(activeLength) { idx ->
-                    val filled = idx < digits.length
-                    Box(
-                        modifier = Modifier
-                            .size(14.dp)
-                            .clip(CircleShape)
-                            .background(if (filled) orange else Color.Transparent)
-                            .border(
-                                width = 2.dp,
-                                color = if (errorMsg != null) Color(0xFFEF4444) else orange,
-                                shape = CircleShape
-                            )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(Color(0x2E0A84FF), Color.Transparent),
+                        center = Offset(500f, 360f),
+                        radius = 760f
                     )
+                )
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp, vertical = 40.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Spacer(modifier = Modifier.height(20.dp))
+                Image(
+                    painter = painterResource(id = R.drawable.ic_daglog_logo),
+                    contentDescription = "Daglog logo",
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .border(1.dp, glassKeyBorder, RoundedCornerShape(20.dp))
+                )
+
+                Spacer(modifier = Modifier.height(18.dp))
+                Text(stepBadge, color = accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(title, color = Color(0xFFF5F5F7), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(subtitle, color = muted, fontSize = 12.sp)
+
+                Spacer(modifier = Modifier.height(26.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(if (activeLength > 6) 10.dp else 14.dp)) {
+                    repeat(activeLength) { idx ->
+                        val filled = idx < digits.length
+                        Box(
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(if (filled) accent else Color.Transparent)
+                                .border(
+                                    width = 2.dp,
+                                    color = if (errorMsg != null) errorRed else accent,
+                                    shape = CircleShape
+                                )
+                        )
+                    }
                 }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = errorMsg ?: "",
+                    color = errorRed,
+                    fontSize = 12.sp
+                )
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
-            Text(
-                text = errorMsg ?: "",
-                color = Color(0xFFF87171),
-                fontSize = 12.sp
-            )
-        }
-
-        Column(
-            modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            KeypadRows.forEach { row ->
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    row.forEach { item ->
-                        Column(
-                            modifier = Modifier
-                                .size(76.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .clickable { onDigitPressed(item.digit) },
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Text(item.digit, fontSize = 32.sp, color = orange)
-                            Text(item.letters, fontSize = 10.sp, color = muted, letterSpacing = 1.5.sp)
+            Column(
+                modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                KeypadRows.forEach { row ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        row.forEach { item ->
+                            Column(
+                                modifier = Modifier
+                                    .size(76.dp)
+                                    .clip(CircleShape)
+                                    .background(glassKey)
+                                    .border(1.dp, glassKeyBorder, CircleShape)
+                                    .clickable { onDigitPressed(item.digit) },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Text(item.digit, fontSize = 32.sp, color = Color(0xFFF5F5F7), fontWeight = FontWeight.Medium)
+                                Text(item.letters, fontSize = 10.sp, color = muted, letterSpacing = 1.5.sp)
+                            }
                         }
                     }
                 }
-            }
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                Box(modifier = Modifier.size(76.dp), contentAlignment = Alignment.Center) {
-                    when {
-                        onCancel != null -> {
-                            TextButton(onClick = onCancel) {
-                                Text("Annuleer", color = muted, fontSize = 12.sp)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    Box(modifier = Modifier.size(76.dp), contentAlignment = Alignment.Center) {
+                        when {
+                            onCancel != null -> {
+                                TextButton(onClick = onCancel) {
+                                    Text("Annuleer", color = muted, fontSize = 12.sp)
+                                }
                             }
-                        }
-                        mode == PinMode.UNLOCK && biometricAvailable && onRequestBiometric != null -> {
-                            Box(
-                                modifier = Modifier
-                                    .size(60.dp)
-                                    .clip(CircleShape)
-                                    .background(orange.copy(alpha = 0.14f))
-                                    .clickable { onRequestBiometric() },
-                                contentAlignment = Alignment.Center
-                            ) {
+                            mode == PinMode.UNLOCK && biometricAvailable && onRequestBiometric != null -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(62.dp)
+                                        .clip(CircleShape)
+                                        .background(accent.copy(alpha = 0.18f))
+                                        .border(1.dp, accent.copy(alpha = 0.4f), CircleShape)
+                                        .clickable { onRequestBiometric() },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Fingerprint,
+                                        contentDescription = "Ontgrendel met vingerafdruk",
+                                        tint = accent,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
+                            }
+                            else -> {
                                 Icon(
-                                    imageVector = Icons.Default.Fingerprint,
-                                    contentDescription = "Ontgrendel met vingerafdruk",
-                                    tint = orange,
-                                    modifier = Modifier.size(30.dp)
+                                    imageVector = Icons.Default.Shield,
+                                    contentDescription = null,
+                                    tint = accent.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
                         }
-                        else -> {
-                            Icon(
-                                imageVector = Icons.Default.Shield,
-                                contentDescription = null,
-                                tint = orange.copy(alpha = 0.7f),
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
                     }
-                }
 
-                Box(
-                    modifier = Modifier
-                        .size(76.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .clickable { onDigitPressed("0") },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("0", fontSize = 32.sp, color = orange)
-                }
+                    Box(
+                        modifier = Modifier
+                            .size(76.dp)
+                            .clip(CircleShape)
+                            .background(glassKey)
+                            .border(1.dp, glassKeyBorder, CircleShape)
+                            .clickable { onDigitPressed("0") },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("0", fontSize = 32.sp, color = Color(0xFFF5F5F7), fontWeight = FontWeight.Medium)
+                    }
 
-                Box(
-                    modifier = Modifier
-                        .size(76.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .clickable {
-                            errorMsg = null
-                            if (digits.isNotEmpty()) digits = digits.dropLast(1)
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Backspace,
-                        contentDescription = "Verwijder cijfer",
-                        tint = orange,
-                        modifier = Modifier.size(24.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(76.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                errorMsg = null
+                                if (digits.isNotEmpty()) digits = digits.dropLast(1)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Backspace,
+                            contentDescription = "Verwijder cijfer",
+                            tint = accent,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
             }
         }

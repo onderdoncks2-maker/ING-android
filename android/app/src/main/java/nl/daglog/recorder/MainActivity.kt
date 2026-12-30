@@ -12,12 +12,15 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,11 +69,14 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -87,6 +93,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -97,30 +105,48 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-private val BgCanvas = Color(0xFF09090B)
-private val SurfaceCard = Color(0xFF131316)
-private val InkLight = Color(0xFFF4F4F5)
-private val AccentOrange = Color(0xFFFF6200)
-private val MutedZinc = Color(0xFF91919A)
+private val BgCanvas = Color(0xFF000000)
+private val SurfaceCard = Color(0xB81C1C1E)
+private val DialogSurface = Color(0xF01C1C1E)
+private val SurfaceInset = Color(0x14FFFFFF)
+private val GlassBorder = Color(0x21FFFFFF)
+private val TrackColor = Color(0x26FFFFFF)
+private val GlassStroke = BorderStroke(1.dp, GlassBorder)
+private val InkLight = Color(0xFFF5F5F7)
+private val AccentBlue = Color(0xFF0A84FF)
+private val RecordRed = Color(0xFFFF3B30)
+private val MutedZinc = Color(0x99EBEBF5)
 
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        runCatching {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = android.graphics.Color.BLACK
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = android.graphics.Color.BLACK
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = false
+            controller.isAppearanceLightNavigationBars = false
+        }
         val archive = LocalArchive(this)
 
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    primary = AccentOrange,
+                    primary = AccentBlue,
+                    secondary = AccentBlue,
                     background = BgCanvas,
                     surface = SurfaceCard,
                     onBackground = InkLight,
-                    onSurface = InkLight
+                    onSurface = InkLight,
+                    outline = GlassBorder
                 )
             ) {
                 DaglogScreen(archive = archive)
@@ -213,18 +239,51 @@ private fun DaglogScreen(archive: LocalArchive) {
         onDispose { stopPlayback() }
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { grants ->
-        if (grants[Manifest.permission.RECORD_AUDIO] == true) {
+    fun startRecordingServiceSafely() {
+        runCatching {
             val intent = Intent(context, RecordingForegroundService::class.java).apply {
                 action = RecordingForegroundService.ACTION_START
             }
             ContextCompat.startForegroundService(context, intent)
+        }.onFailure { err ->
+            Toast.makeText(
+                context,
+                "Kon opname niet starten: ${(err.message ?: "toestemming of Android-limiet").take(80)}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val hasMic = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            startRecordingServiceSafely()
+        } else {
+            Toast.makeText(
+                context,
+                "Geef microfoontoestemming om opnames te starten.",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
     fun requestStart() {
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (hasMic) {
+            startRecordingServiceSafely()
+            return
+        }
+
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -236,61 +295,105 @@ private fun DaglogScreen(archive: LocalArchive) {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
-            val intent = Intent(context, RecordingForegroundService::class.java).apply {
-                action = RecordingForegroundService.ACTION_START
-            }
-            ContextCompat.startForegroundService(context, intent)
+            startRecordingServiceSafely()
         } else {
-            permissionLauncher.launch(missing.toTypedArray())
+            runCatching { permissionLauncher.launch(missing.toTypedArray()) }
         }
     }
 
     fun sendServiceAction(action: String) {
-        val intent = Intent(context, RecordingForegroundService::class.java).apply {
-            this.action = action
+        runCatching {
+            val intent = Intent(context, RecordingForegroundService::class.java).apply {
+                this.action = action
+            }
+            context.startService(intent)
         }
-        context.startService(intent)
     }
 
+    val navColors = NavigationBarItemDefaults.colors(
+        selectedIconColor = AccentBlue,
+        selectedTextColor = AccentBlue,
+        indicatorColor = AccentBlue.copy(alpha = 0.22f),
+        unselectedIconColor = MutedZinc,
+        unselectedTextColor = MutedZinc
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BgCanvas)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(Color(0x2E0A84FF), Color.Transparent),
+                        center = Offset(220f, 180f),
+                        radius = 780f
+                    )
+                )
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(Color(0x1C5E5CE6), Color.Transparent),
+                        center = Offset(920f, 1700f),
+                        radius = 860f
+                    )
+                )
+        )
     Scaffold(
-        containerColor = BgCanvas,
+        containerColor = Color.Transparent,
         bottomBar = {
-            NavigationBar(containerColor = SurfaceCard) {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.Mic, contentDescription = "Opnemen") },
-                    label = { Text("Opnemen") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = {
-                        segments = archive.loadSegments()
-                        speakers = archive.loadSpeakers()
-                        selectedTab = 1
-                    },
-                    icon = { Icon(Icons.Default.FormatListBulleted, contentDescription = "Tijdlijn") },
-                    label = { Text("Tijdlijn") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = {
-                        segments = archive.loadSegments()
-                        speakers = archive.loadSpeakers()
-                        selectedTab = 2
-                    },
-                    icon = { Icon(Icons.Default.People, contentDescription = "Sprekers") },
-                    label = { Text("Sprekers") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 3,
-                    onClick = {
-                        speakers = archive.loadSpeakers()
-                        selectedTab = 3
-                    },
-                    icon = { Icon(Icons.Default.Folder, contentDescription = "Bestanden") },
-                    label = { Text("Bestanden") }
-                )
+            Surface(
+                color = Color(0xD81C1C1E),
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                border = BorderStroke(1.dp, GlassBorder)
+            ) {
+                NavigationBar(containerColor = Color.Transparent) {
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        colors = navColors,
+                        icon = { Icon(Icons.Default.Mic, contentDescription = "Opnemen") },
+                        label = { Text("Opnemen") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = {
+                            segments = archive.loadSegments()
+                            speakers = archive.loadSpeakers()
+                            selectedTab = 1
+                        },
+                        colors = navColors,
+                        icon = { Icon(Icons.Default.FormatListBulleted, contentDescription = "Tijdlijn") },
+                        label = { Text("Tijdlijn") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = {
+                            segments = archive.loadSegments()
+                            speakers = archive.loadSpeakers()
+                            selectedTab = 2
+                        },
+                        colors = navColors,
+                        icon = { Icon(Icons.Default.People, contentDescription = "Sprekers") },
+                        label = { Text("Sprekers") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 3,
+                        onClick = {
+                            speakers = archive.loadSpeakers()
+                            selectedTab = 3
+                        },
+                        colors = navColors,
+                        icon = { Icon(Icons.Default.Folder, contentDescription = "Bestanden") },
+                        label = { Text("Bestanden") }
+                    )
+                }
             }
         }
     ) { padding ->
@@ -408,6 +511,7 @@ private fun DaglogScreen(archive: LocalArchive) {
             }
         }
     }
+    }
 
     if (isLocked && pinEnabled) {
         val activity = context as? FragmentActivity
@@ -416,10 +520,10 @@ private fun DaglogScreen(archive: LocalArchive) {
             mode = PinMode.UNLOCK,
             isRecordingActive = snapshot.runState == RecorderRunState.RECORDING,
             biometricAvailable = canUseFingerprint,
-            onRequestBiometric = if (canUseFingerprint) {
+            onRequestBiometric = if (canUseFingerprint && activity != null) {
                 {
                     BiometricHelper.promptUnlock(
-                        activity = activity!!,
+                        activity = activity,
                         onSuccess = { isLocked = false },
                         onError = { /* gebruiker kan alsnog beide pincodes invoeren */ }
                     )
@@ -450,7 +554,8 @@ private fun DaglogScreen(archive: LocalArchive) {
     availableUpdate?.let { update ->
         AlertDialog(
             onDismissRequest = { if (!downloadingUpdate) availableUpdate = null },
-            containerColor = SurfaceCard,
+            containerColor = DialogSurface,
+            shape = RoundedCornerShape(28.dp),
             title = {
                 Text(
                     text = "Nieuwe update beschikbaar",
@@ -475,8 +580,8 @@ private fun DaglogScreen(archive: LocalArchive) {
                                 .fillMaxWidth()
                                 .height(6.dp)
                                 .clip(RoundedCornerShape(3.dp)),
-                            color = AccentOrange,
-                            trackColor = Color(0xFF232329)
+                            color = AccentBlue,
+                            trackColor = TrackColor
                         )
                         Text(
                             text = "Downloaden... $downloadProgress%",
@@ -486,14 +591,14 @@ private fun DaglogScreen(archive: LocalArchive) {
                         )
                     }
                     updateDialogError?.let { err ->
-                        Text(err, fontSize = 12.sp, color = Color(0xFFF87171))
+                        Text(err, fontSize = 12.sp, color = RecordRed)
                     }
                 }
             },
             confirmButton = {
                 Button(
                     enabled = !downloadingUpdate,
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
                     onClick = {
                         downloadingUpdate = true
                         downloadProgress = 0
@@ -554,8 +659,9 @@ private fun RecordTab(
     }
 
     Card(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+        border = GlassStroke,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -594,7 +700,7 @@ private fun RecordTab(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
-                    color = AccentOrange
+                    color = AccentBlue
                 )
             }
             if (snapshot.currentHourKey.isNotEmpty()) {
@@ -613,7 +719,7 @@ private fun RecordTab(
                 Icon(
                     imageVector = if (snapshot.activeMicIsHeadset) Icons.Default.Headset else Icons.Default.Mic,
                     contentDescription = null,
-                    tint = if (snapshot.activeMicIsHeadset) Color(0xFF10B981) else MutedZinc,
+                    tint = if (snapshot.activeMicIsHeadset) Color(0xFF30D158) else MutedZinc,
                     modifier = Modifier.size(14.dp)
                 )
                 Text(
@@ -638,8 +744,9 @@ private fun RecordTab(
             if (snapshot.runState == RecorderRunState.RECORDING) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xFF0B0B0E),
+                    shape = RoundedCornerShape(14.dp),
+                    color = SurfaceInset,
+                    border = GlassStroke,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -691,9 +798,12 @@ private fun RecordTab(
                 if (snapshot.runState == RecorderRunState.IDLE) {
                     Box(
                         modifier = Modifier
-                            .size(84.dp)
+                            .size(88.dp)
                             .clip(CircleShape)
-                            .background(AccentOrange)
+                            .border(3.dp, RecordRed.copy(alpha = 0.28f), CircleShape)
+                            .padding(4.dp)
+                            .clip(CircleShape)
+                            .background(RecordRed)
                             .clickable { onStart() },
                         contentAlignment = Alignment.Center
                     ) {
@@ -709,7 +819,8 @@ private fun RecordTab(
                         modifier = Modifier
                             .size(56.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF232329))
+                            .background(SurfaceInset)
+                            .border(1.dp, GlassBorder, CircleShape)
                             .clickable {
                                 if (snapshot.runState == RecorderRunState.RECORDING) onPause() else onResume()
                             },
@@ -723,7 +834,10 @@ private fun RecordTab(
                     }
                     Box(
                         modifier = Modifier
-                            .size(84.dp)
+                            .size(88.dp)
+                            .clip(CircleShape)
+                            .border(3.dp, InkLight.copy(alpha = 0.22f), CircleShape)
+                            .padding(4.dp)
                             .clip(CircleShape)
                             .background(InkLight)
                             .clickable { onStop() },
@@ -748,7 +862,7 @@ private fun RecordTab(
                     if (snapshot.queueCount >= 3) {
                         Button(
                             onClick = onCompactQueue,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                         ) {
                             Text("Bundel & verwerk wachtrij (${snapshot.queueCount})")
                         }
@@ -758,7 +872,7 @@ private fun RecordTab(
                     } else {
                         Button(
                             onClick = onFlushQueue,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                         ) {
                             Text("Mislukte opnieuw proberen (${snapshot.queueCount})")
                         }
@@ -772,13 +886,14 @@ private fun RecordTab(
 
     if (!ignoringBattery) {
         Card(
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+            border = GlassStroke,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(18.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.BatteryChargingFull, contentDescription = null, tint = AccentOrange)
+                    Icon(Icons.Default.BatteryChargingFull, contentDescription = null, tint = AccentBlue)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "Nodig voor broekzak-opnames",
@@ -800,7 +915,7 @@ private fun RecordTab(
                         }
                         runCatching { context.startActivity(intent) }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                 ) {
                     Text("Batterijbesparing uitschakelen")
                 }
@@ -817,9 +932,9 @@ private fun AudioLevelWaveform(
     peakDb: Int,
     bars: List<Float>
 ) {
-    val quietGray = Color(0xFF3F3F46)
-    val softAmber = Color(0xFFF59E0B)
-    val loudRed = Color(0xFFEF4444)
+    val quietGray = Color(0x47FFFFFF)
+    val softBlue = Color(0xFF5AC8FA)
+    val loudRed = RecordRed
 
     val levelLabel = when {
         !isRecording -> "Geen microfoon actief"
@@ -831,8 +946,8 @@ private fun AudioLevelWaveform(
     val levelColor = when {
         !isRecording -> MutedZinc
         level < 0.08f -> MutedZinc
-        level < 0.30f -> softAmber
-        level < 0.65f -> AccentOrange
+        level < 0.30f -> softBlue
+        level < 0.65f -> AccentBlue
         else -> loudRed
     }
 
@@ -841,8 +956,9 @@ private fun AudioLevelWaveform(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xFF0B0B0E))
+                .clip(RoundedCornerShape(16.dp))
+                .background(SurfaceInset)
+                .border(1.dp, GlassBorder, RoundedCornerShape(16.dp))
                 .padding(horizontal = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically
@@ -850,10 +966,10 @@ private fun AudioLevelWaveform(
             bars.forEach { value ->
                 val clamped = if (isRecording) value.coerceIn(0.08f, 1f) else 0.08f
                 val barColor = when {
-                    !isRecording -> Color(0xFF27272A)
+                    !isRecording -> TrackColor
                     clamped < 0.12f -> quietGray
-                    clamped < 0.35f -> softAmber
-                    clamped < 0.68f -> AccentOrange
+                    clamped < 0.35f -> softBlue
+                    clamped < 0.68f -> AccentBlue
                     else -> loudRed
                 }
                 val barHeightDp = (4f + clamped * 32f).dp
@@ -913,7 +1029,7 @@ private fun AudioLevelWaveform(
                         .width(64.dp)
                         .height(6.dp)
                         .clip(RoundedCornerShape(3.dp))
-                        .background(Color(0xFF232329))
+                        .background(TrackColor)
                 ) {
                     val fillWidth = (if (isRecording) level.coerceIn(0f, 1f) else 0f) * 64f
                     Box(
@@ -959,9 +1075,18 @@ private fun TimelineTab(
         value = searchQuery,
         onValueChange = onSearchChange,
         modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("Zoek in gesprekken of op spreker...") },
+        placeholder = { Text("Zoek in gesprekken of op spreker...", color = MutedZinc) },
         singleLine = true,
-        shape = RoundedCornerShape(16.dp)
+        shape = RoundedCornerShape(18.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = AccentBlue,
+            unfocusedBorderColor = GlassBorder,
+            focusedContainerColor = SurfaceCard,
+            unfocusedContainerColor = SurfaceCard,
+            focusedTextColor = InkLight,
+            unfocusedTextColor = InkLight,
+            cursorColor = AccentBlue
+        )
     )
     Spacer(modifier = Modifier.height(12.dp))
 
@@ -994,8 +1119,9 @@ private fun TimelineTab(
                 val isPlaying = playingEntryId == entry.id
 
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(20.dp),
                     color = SurfaceCard,
+                    border = GlassStroke,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -1040,7 +1166,7 @@ private fun TimelineTab(
                                 Icon(
                                     imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
                                     contentDescription = if (isPlaying) "Stop" else "Luister fragment",
-                                    tint = if (isPlaying) AccentOrange else InkLight
+                                    tint = if (isPlaying) AccentBlue else InkLight
                                 )
                             }
                         }
@@ -1113,8 +1239,9 @@ private fun SpeakersTab(
             var mergeMenuOpen by remember(sp.id) { mutableStateOf(false) }
 
             Card(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = GlassStroke,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -1139,6 +1266,16 @@ private fun SpeakersTab(
                                     value = draftName,
                                     onValueChange = { draftName = it },
                                     singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = AccentBlue,
+                                        unfocusedBorderColor = GlassBorder,
+                                        focusedContainerColor = SurfaceInset,
+                                        unfocusedContainerColor = SurfaceInset,
+                                        focusedTextColor = InkLight,
+                                        unfocusedTextColor = InkLight,
+                                        cursorColor = AccentBlue
+                                    ),
                                     modifier = Modifier.weight(1f)
                                 )
                             } else {
@@ -1166,7 +1303,7 @@ private fun SpeakersTab(
                                     onRename(sp.id, draftName)
                                     editing = false
                                 }) {
-                                    Icon(Icons.Default.Check, contentDescription = "Opslaan", tint = AccentOrange)
+                                    Icon(Icons.Default.Check, contentDescription = "Opslaan", tint = AccentBlue)
                                 }
                                 IconButton(onClick = {
                                     draftName = sp.name
@@ -1207,14 +1344,14 @@ private fun SpeakersTab(
                             .height(6.dp)
                             .clip(RoundedCornerShape(3.dp)),
                         color = Color(sp.colorHex),
-                        trackColor = Color(0xFF232329)
+                        trackColor = TrackColor
                     )
 
                     if (otherSpeakers.isNotEmpty() && !editing) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Box {
                             TextButton(onClick = { mergeMenuOpen = true }) {
-                                Text("Voeg samen met andere spreker", fontSize = 12.sp, color = AccentOrange)
+                                Text("Voeg samen met andere spreker", fontSize = 12.sp, color = AccentBlue)
                             }
                             DropdownMenu(
                                 expanded = mergeMenuOpen,
@@ -1290,8 +1427,9 @@ private fun FilesAndSettingsTab(
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Card(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = GlassStroke,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -1307,14 +1445,14 @@ private fun FilesAndSettingsTab(
                         if (pinEnabled) {
                             Button(
                                 onClick = onLockNow,
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                             ) { Text("Vergrendel") }
                             OutlinedButton(onClick = onChangePin) { Text("Wijzig") }
                             OutlinedButton(onClick = onRemovePin) { Text("Wis") }
                         } else {
                             Button(
                                 onClick = onSetupPin,
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                             ) { Text("Stel 2 codes in") }
                         }
                     }
@@ -1341,7 +1479,12 @@ private fun FilesAndSettingsTab(
                             }
                             Switch(
                                 checked = biometricEnabled,
-                                onCheckedChange = onToggleBiometric
+                                onCheckedChange = onToggleBiometric,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = AccentBlue,
+                                    uncheckedTrackColor = TrackColor
+                                )
                             )
                         }
                     }
@@ -1350,8 +1493,9 @@ private fun FilesAndSettingsTab(
         }
         item {
             Card(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = GlassStroke,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -1369,8 +1513,9 @@ private fun FilesAndSettingsTab(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFF0B0B0E),
+                        shape = RoundedCornerShape(14.dp),
+                        color = SurfaceInset,
+                        border = GlassStroke,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
@@ -1379,7 +1524,7 @@ private fun FilesAndSettingsTab(
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = AccentOrange
+                                color = AccentBlue
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
@@ -1416,7 +1561,7 @@ private fun FilesAndSettingsTab(
                             onClick = {
                                 storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Geef opslagtoestemming")
@@ -1429,7 +1574,7 @@ private fun FilesAndSettingsTab(
                             onClick = {
                                 storageFeedback = SharedAudioStore.openArchiveFolder(context)
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.FolderOpen,
@@ -1514,8 +1659,9 @@ private fun FilesAndSettingsTab(
                 }
             }
             Card(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = GlassStroke,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -1535,7 +1681,7 @@ private fun FilesAndSettingsTab(
                     Button(
                         enabled = !importingAudio,
                         onClick = { importLauncher.launch(arrayOf("audio/*")) },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                     ) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -1552,8 +1698,9 @@ private fun FilesAndSettingsTab(
             item {
                 var confirmClearQ by remember { mutableStateOf(false) }
                 Card(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(24.dp),
                     colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                    border = GlassStroke,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -1573,7 +1720,7 @@ private fun FilesAndSettingsTab(
                         if (queueCount >= 3) {
                             Button(
                                 onClick = onCompactQueue,
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White),
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text("Bundel & verwerk wachtrij ($queueCount)")
@@ -1590,7 +1737,7 @@ private fun FilesAndSettingsTab(
                                         onClearQueue()
                                         confirmClearQ = false
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626), contentColor = Color.White)
+                                    colors = ButtonDefaults.buttonColors(containerColor = RecordRed, contentColor = Color.White)
                                 ) {
                                     Text("Ja, wis", fontSize = 12.sp)
                                 }
@@ -1609,8 +1756,9 @@ private fun FilesAndSettingsTab(
         }
         item {
             Card(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = GlassStroke,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -1620,6 +1768,16 @@ private fun FilesAndSettingsTab(
                         value = serverUrl,
                         onValueChange = { serverUrl = it },
                         singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AccentBlue,
+                            unfocusedBorderColor = GlassBorder,
+                            focusedContainerColor = SurfaceInset,
+                            unfocusedContainerColor = SurfaceInset,
+                            focusedTextColor = InkLight,
+                            unfocusedTextColor = InkLight,
+                            cursorColor = AccentBlue
+                        ),
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(8.dp))
@@ -1629,7 +1787,7 @@ private fun FilesAndSettingsTab(
                                 archive.serverUrl = serverUrl
                                 serverStatus = "Server-URL opgeslagen."
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                         ) {
                             Text("Opslaan")
                         }
@@ -1662,8 +1820,9 @@ private fun FilesAndSettingsTab(
         item {
             var liveMode by remember { mutableStateOf(archive.liveSpeakerMode) }
             Card(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = GlassStroke,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -1687,7 +1846,12 @@ private fun FilesAndSettingsTab(
                         onCheckedChange = {
                             liveMode = it
                             archive.liveSpeakerMode = it
-                        }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AccentBlue,
+                            uncheckedTrackColor = TrackColor
+                        )
                     )
                 }
             }
@@ -1696,8 +1860,9 @@ private fun FilesAndSettingsTab(
         item {
             var selectedMicMode by remember { mutableStateOf(archive.micMode) }
             Card(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = GlassStroke,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -1705,7 +1870,7 @@ private fun FilesAndSettingsTab(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.Headset, contentDescription = null, tint = Color(0xFF10B981))
+                        Icon(Icons.Default.Headset, contentDescription = null, tint = Color(0xFF30D158))
                         Text("Microfoon & oortjes", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     }
                     Spacer(modifier = Modifier.height(4.dp))
@@ -1728,7 +1893,7 @@ private fun FilesAndSettingsTab(
                                         selectedMicMode = id
                                         archive.micMode = id
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                                 ) { Text(label, fontSize = 12.sp) }
                             } else {
                                 OutlinedButton(
@@ -1753,8 +1918,9 @@ private fun FilesAndSettingsTab(
             val uiHandler = remember { Handler(Looper.getMainLooper()) }
 
             Card(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = GlassStroke,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -1762,7 +1928,7 @@ private fun FilesAndSettingsTab(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = AccentOrange)
+                        Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = AccentBlue)
                         Column {
                             Text(
                                 text = "Daglog versie ${BuildConfig.VERSION_NAME}",
@@ -1789,14 +1955,24 @@ private fun FilesAndSettingsTab(
                         value = updateFeed,
                         onValueChange = { updateFeed = it },
                         singleLine = true,
-                        placeholder = { Text("https://github.com/naam/repo/releases/download/latest/latest.json", fontSize = 11.sp) },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AccentBlue,
+                            unfocusedBorderColor = GlassBorder,
+                            focusedContainerColor = SurfaceInset,
+                            unfocusedContainerColor = SurfaceInset,
+                            focusedTextColor = InkLight,
+                            unfocusedTextColor = InkLight,
+                            cursorColor = AccentBlue
+                        ),
+                        placeholder = { Text("https://github.com/naam/repo/releases/download/latest/latest.json", fontSize = 11.sp, color = MutedZinc) },
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             enabled = !checkingUpdate && !downloading,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
                             onClick = {
                                 archive.updateFeedUrl = updateFeed
                                 checkingUpdate = true
@@ -1855,8 +2031,9 @@ private fun FilesAndSettingsTab(
 
         item {
             Card(
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = GlassStroke,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -1864,7 +2041,7 @@ private fun FilesAndSettingsTab(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.Security, contentDescription = null, tint = Color(0xFF10B981))
+                        Icon(Icons.Default.Security, contentDescription = null, tint = Color(0xFF30D158))
                         Text("Privacy & bescherming", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     }
                     Spacer(modifier = Modifier.height(6.dp))
@@ -1899,8 +2076,9 @@ private fun FilesAndSettingsTab(
 
         items(files, key = { it.name }) { file: File ->
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(20.dp),
                 color = SurfaceCard,
+                border = GlassStroke,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(

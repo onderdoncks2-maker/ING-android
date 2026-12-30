@@ -154,7 +154,7 @@ class AudioDeviceHelper(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
-                if (selected.isHeadset) {
+                if (isBt) {
                     val commDevices = audioManager.availableCommunicationDevices
                     val match = commDevices.firstOrNull { it.id == dev.id || it.type == dev.type }
                     if (match != null) {
@@ -190,6 +190,10 @@ class AudioDeviceHelper(
             }
         }
         return selected
+    }
+
+    fun resetToNormalMode() {
+        clearRouting()
     }
 
     private fun clearRouting() {

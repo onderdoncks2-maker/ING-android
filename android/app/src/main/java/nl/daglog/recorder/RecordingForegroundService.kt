@@ -1,5 +1,6 @@
 package nl.daglog.recorder
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,12 +8,14 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,7 +43,7 @@ data class ServiceSnapshot(
     val currentDb: Int = 0,
     val peakDb: Int = 0,
     val activeSpeakerName: String = "",
-    val activeSpeakerColorHex: Long = 0xFFFF6200,
+    val activeSpeakerColorHex: Long = 0xFF0A84FF,
     val waveformBars: List<Float> = List(28) { 0.08f },
     val nextChunkRemainingSec: Long = 900L,
     val lastExportedAudioPath: String = "",
@@ -79,78 +82,169 @@ class RecordingForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_START -> startRecordingSession()
-            ACTION_PAUSE -> pauseRecording()
-            ACTION_RESUME -> resumeRecording()
-            ACTION_STOP -> stopRecordingSession()
-            ACTION_FLUSH_QUEUE -> triggerQueueWorker()
-            ACTION_RETRY_FAILED -> retryFailedAndStartWorker()
-            ACTION_COMPACT_QUEUE -> compactAndProcessQueue()
-            ACTION_CLEAR_QUEUE -> clearQueue()
+        try {
+            when (intent?.action) {
+                ACTION_START -> startRecordingSession()
+                ACTION_PAUSE -> pauseRecording()
+                ACTION_RESUME -> resumeRecording()
+                ACTION_STOP -> stopRecordingSession()
+                ACTION_FLUSH_QUEUE -> triggerQueueWorker()
+                ACTION_RETRY_FAILED -> retryFailedAndStartWorker()
+                ACTION_COMPACT_QUEUE -> compactAndProcessQueue()
+                ACTION_CLEAR_QUEUE -> clearQueue()
+            }
+        } catch (e: Throwable) {
+            stopRecordingWithError("Opnameservice fout: ${(e.message ?: e.javaClass.simpleName).take(80)}")
         }
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun hasRecordPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun startRecordingSession() {
         if (_snapshot.value.runState == RecorderRunState.RECORDING) return
-        acquireWakeLock()
 
-        val notification = buildNotification("Opname actief in achtergrond")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (!hasRecordPermission()) {
+            _snapshot.value = _snapshot.value.copy(
+                runState = RecorderRunState.IDLE,
+                lastStatus = "Geef eerst microfoontoestemming aan Daglog."
             )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+            stopSelf()
+            return
         }
 
+        val notification = buildNotification("Opname actief in achtergrond")
+        val foregroundStarted = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (e: Throwable) {
+            _snapshot.value = _snapshot.value.copy(
+                runState = RecorderRunState.IDLE,
+                lastStatus = "Kon achtergrondopname niet starten: ${(e.message ?: "geblokkeerd door Android").take(80)}"
+            )
+            false
+        }
+
+        if (!foregroundStarted) {
+            stopSelf()
+            return
+        }
+
+        acquireWakeLock()
         totalElapsedSeconds = 0L
-        val selectedMic = audioDevices.startMonitoring(archive.micMode)
+
+        val selectedMic = runCatching {
+            audioDevices.startMonitoring(archive.micMode)
+        }.getOrElse {
+            SelectedMicInfo(label = "Telefoonmicrofoon", isHeadset = false, device = null)
+        }
         _snapshot.value = _snapshot.value.copy(
             activeMicLabel = selectedMic.label,
             activeMicIsHeadset = selectedMic.isHeadset
         )
-        startNewChunk()
+
+        val started = startNewChunk()
+        if (!started) {
+            return
+        }
         updateSnapshot(RecorderRunState.RECORDING, "Opname actief — veilig in broekzak")
         startTimerLoop()
         startMeterLoop()
         triggerQueueWorker()
     }
 
-    private fun startNewChunk() {
-        val nowMs = System.currentTimeMillis()
-        val hourKey = LocalArchive.hourKeyFor(nowMs)
-        val fileName = "clip-${nowMs}.m4a"
-        val outFile = archive.getAudioFile(fileName)
+    private data class RecorderProfile(
+        val audioSource: Int,
+        val sampleRate: Int?,
+        val bitRate: Int?,
+        val resetAudioModeFirst: Boolean = false
+    )
 
-        val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    private fun createMediaRecorder(): MediaRecorder {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(this)
         } else {
             @Suppress("DEPRECATION")
             MediaRecorder()
         }
+    }
 
-        mr.apply {
-            setAudioSource(MediaRecorder.AudioSource.MIC)
-            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setAudioSamplingRate(16_000)
-            setAudioEncodingBitRate(32_000)
-            setOutputFile(outFile.absolutePath)
-            prepare()
-            start()
+    private fun startNewChunk(): Boolean {
+        val nowMs = System.currentTimeMillis()
+        val hourKey = LocalArchive.hourKeyFor(nowMs)
+        val fileName = "clip-${nowMs}.m4a"
+        val outFile = archive.getAudioFile(fileName)
+        runCatching { outFile.parentFile?.mkdirs() }
+
+        val profiles = listOf(
+            RecorderProfile(MediaRecorder.AudioSource.MIC, 16_000, 32_000, resetAudioModeFirst = false),
+            RecorderProfile(MediaRecorder.AudioSource.MIC, 44_100, 64_000, resetAudioModeFirst = true),
+            RecorderProfile(MediaRecorder.AudioSource.DEFAULT, null, null, resetAudioModeFirst = true)
+        )
+
+        var lastError: Throwable? = null
+        for (profile in profiles) {
+            if (profile.resetAudioModeFirst) {
+                runCatching { audioDevices.resetToNormalMode() }
+            }
+            var mr: MediaRecorder? = null
+            try {
+                mr = createMediaRecorder().apply {
+                    setAudioSource(profile.audioSource)
+                    setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    if (profile.sampleRate != null) setAudioSamplingRate(profile.sampleRate)
+                    if (profile.bitRate != null) setAudioEncodingBitRate(profile.bitRate)
+                    setOutputFile(outFile.absolutePath)
+                    prepare()
+                    start()
+                }
+                recorder = mr
+                activeFile = outFile
+                activeStartMs = nowMs
+                activeHourKey = hourKey
+                activeChunkSeconds = 0L
+                return true
+            } catch (e: Throwable) {
+                lastError = e
+                runCatching { mr?.reset() }
+                runCatching { mr?.release() }
+                runCatching { if (outFile.exists() && outFile.length() == 0L) outFile.delete() }
+            }
         }
 
-        recorder = mr
-        activeFile = outFile
-        activeStartMs = nowMs
-        activeHourKey = hourKey
-        activeChunkSeconds = 0L
+        val reason = (lastError?.message ?: lastError?.javaClass?.simpleName ?: "microfoon bezet").take(80)
+        stopRecordingWithError("Kon microfoon niet starten: $reason")
+        return false
+    }
+
+    private fun stopRecordingWithError(message: String) {
+        timerJob?.cancel()
+        meterJob?.cancel()
+        runCatching { recorder?.release() }
+        recorder = null
+        activeFile = null
+        runCatching { audioDevices.stopMonitoring() }
+        releaseWakeLock()
+        resetMeter()
+        updateSnapshot(RecorderRunState.IDLE, message)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
     }
 
     private fun finishCurrentChunkAndQueue() {
@@ -197,8 +291,9 @@ class RecordingForegroundService : Service() {
     private fun rotateChunk(reason: String) {
         finishCurrentChunkAndQueue()
         if (_snapshot.value.runState == RecorderRunState.RECORDING) {
-            startNewChunk()
-            updateSnapshot(RecorderRunState.RECORDING, reason)
+            if (startNewChunk()) {
+                updateSnapshot(RecorderRunState.RECORDING, reason)
+            }
         }
     }
 
@@ -212,7 +307,15 @@ class RecordingForegroundService : Service() {
 
     private fun resumeRecording() {
         if (_snapshot.value.runState != RecorderRunState.PAUSED) return
-        runCatching { recorder?.resume() }
+        val resumed = runCatching { recorder?.resume() }.isSuccess
+        if (!resumed) {
+            if (startNewChunk()) {
+                updateSnapshot(RecorderRunState.RECORDING, "Opname hervat")
+                startMeterLoop()
+                refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
+            }
+            return
+        }
         updateSnapshot(RecorderRunState.RECORDING, "Opname hervat")
         startMeterLoop()
         refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
@@ -222,11 +325,11 @@ class RecordingForegroundService : Service() {
         timerJob?.cancel()
         meterJob?.cancel()
         finishCurrentChunkAndQueue()
-        audioDevices.stopMonitoring()
+        runCatching { audioDevices.stopMonitoring() }
         releaseWakeLock()
         resetMeter()
         updateSnapshot(RecorderRunState.IDLE, "Opname opgeslagen")
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 
@@ -431,11 +534,13 @@ class RecordingForegroundService : Service() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Daglog::MicWakeLock").apply {
-            setReferenceCounted(false)
-            acquire(14 * 60 * 60 * 1000L) // tot 14 uur veilig
+        runCatching {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Daglog::MicWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(14 * 60 * 60 * 1000L) // tot 14 uur veilig
+            }
         }
     }
 
@@ -448,15 +553,17 @@ class RecordingForegroundService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Daglog achtergrondopname",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Houdt de microfoon actief terwijl je telefoon vergrendeld is."
+            runCatching {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Daglog achtergrondopname",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Houdt de microfoon actief terwijl je telefoon vergrendeld is."
+                }
+                val nm = getSystemService(NotificationManager::class.java)
+                nm?.createNotificationChannel(channel)
             }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
         }
     }
 
@@ -498,8 +605,10 @@ class RecordingForegroundService : Service() {
     }
 
     private fun refreshNotification(text: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(text))
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIFICATION_ID, buildNotification(text))
+        }
     }
 
     private fun updateSnapshot(state: RecorderRunState, status: String) {
