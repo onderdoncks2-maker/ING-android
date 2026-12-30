@@ -42,8 +42,11 @@ data class ServiceSnapshot(
     val currentLevel: Float = 0f,
     val currentDb: Int = 0,
     val peakDb: Int = 0,
+    val activeSpeakerId: String = "",
     val activeSpeakerName: String = "",
     val activeSpeakerColorHex: Long = 0xFF0A84FF,
+    val activeSpeakerConfidence: String = "",
+    val isActiveSpeakerUnknown: Boolean = false,
     val waveformBars: List<Float> = List(28) { 0.08f },
     val nextChunkRemainingSec: Long = 900L,
     val lastExportedAudioPath: String = "",
@@ -65,6 +68,7 @@ class RecordingForegroundService : Service() {
     private var meterJob: Job? = null
     private var queueJob: Job? = null
     private var locationJob: Job? = null
+    private var liveSpeakerJob: Job? = null
 
     private val recorderLock = Any()
     private var activeFile: File? = null
@@ -82,6 +86,10 @@ class RecordingForegroundService : Service() {
     private var isRotatingChunk: Boolean = false
     @Volatile
     private var pendingExportCount: Int = 0
+    @Volatile
+    private var lastLiveProbeAtMs: Long = 0L
+    @Volatile
+    private var liveRateLimitedUntilMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -184,19 +192,21 @@ class RecordingForegroundService : Service() {
         }
 
         audioDevices.isRecordingActive = true
-        val initialStatus = if (dualRecorder != null) {
+        val initialStatus = if (dualRecorder?.isDualActive == true) {
             "Opname actief (Combi: telefoon + headset)"
         } else if (archive.micMode == "dual") {
             "Opname actief (teruggevallen op 1 microfoon)"
         } else {
             "Opname actief — veilig in broekzak"
         }
+        clearLiveSpeaker()
         updateSnapshot(RecorderRunState.RECORDING, initialStatus)
         runCatching { callMonitor.start() }
         refreshLocationAsync()
         startLocationLoop()
         startTimerLoop()
         startMeterLoop()
+        startLiveSpeakerLoop()
         triggerQueueWorker()
     }
 
@@ -355,6 +365,37 @@ class RecordingForegroundService : Service() {
             }
         }
 
+        // Probeer eerst enkele-microfoon PCM+AAC recorder (geeft directe live stemherkenning via ringbuffer; valt bij fout direct terug op MediaRecorder)
+        val bestMic = runCatching { audioDevices.resolveBestMic(archive.micMode) }.getOrNull()
+        val singlePcmCandidate = DualMicM4aRecorder(
+            outputFile = outFile,
+            primaryDevice = bestMic?.device,
+            secondaryDevice = null,
+            primaryLabel = bestMic?.label ?: "Telefoonmicrofoon",
+            secondaryLabel = "",
+            onUnexpectedStop = { reason ->
+                recoverRecorderAsync(
+                    reason = "Microfoon automatisch hersteld ($reason)",
+                    allowDual = false
+                )
+            }
+        )
+        val singlePcmRes = singlePcmCandidate.start()
+        if (singlePcmRes.started) {
+            synchronized(recorderLock) {
+                dualRecorder = singlePcmCandidate
+                recorder = null
+                activeFile = outFile
+                activeStartMs = nowMs
+                activeHourKey = hourKey
+                activeChunkSeconds = 0L
+                activeChunkLocation = activeLocation
+            }
+            return true
+        } else {
+            runCatching { if (outFile.exists() && outFile.length() == 0L) outFile.delete() }
+        }
+
         // Hogere spraakkwaliteit (24 kHz / 64 kbps AAC) behoudt stemklank en formanten beter voor sprekerherkenning
         val profiles = listOf(
             RecorderProfile(MediaRecorder.AudioSource.MIC, 24_000, 64_000, resetAudioModeFirst = false),
@@ -468,6 +509,7 @@ class RecordingForegroundService : Service() {
         timerJob?.cancel()
         meterJob?.cancel()
         locationJob?.cancel()
+        liveSpeakerJob?.cancel()
         callResumeJob?.cancel()
         recoveryJob?.cancel()
         isRotatingChunk = false
@@ -486,6 +528,7 @@ class RecordingForegroundService : Service() {
         runCatching { audioDevices.stopMonitoring() }
         releaseWakeLock()
         resetMeter()
+        clearLiveSpeaker()
         _snapshot.value = _snapshot.value.copy(activeLocationLabel = "")
         updateSnapshot(RecorderRunState.IDLE, message)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -638,6 +681,7 @@ class RecordingForegroundService : Service() {
         timerJob?.cancel()
         meterJob?.cancel()
         locationJob?.cancel()
+        liveSpeakerJob?.cancel()
         callResumeJob?.cancel()
         recoveryJob?.cancel()
         isRotatingChunk = false
@@ -650,6 +694,7 @@ class RecordingForegroundService : Service() {
         runCatching { audioDevices.stopMonitoring() }
         releaseWakeLock()
         resetMeter()
+        clearLiveSpeaker()
         _snapshot.value = _snapshot.value.copy(activeLocationLabel = "")
         val remainingQ = archive.loadQueue().size
         if (remainingQ > 0 || queueJob?.isActive == true || pendingExportCount > 0) {
@@ -721,6 +766,97 @@ class RecordingForegroundService : Service() {
             peakDb = 0,
             waveformBars = List(WAVEFORM_BAR_COUNT) { 0.08f }
         )
+    }
+
+    private fun clearLiveSpeaker() {
+        _snapshot.value = _snapshot.value.copy(
+            activeSpeakerId = "",
+            activeSpeakerName = "",
+            activeSpeakerColorHex = 0xFF0A84FF,
+            activeSpeakerConfidence = "",
+            isActiveSpeakerUnknown = false
+        )
+    }
+
+    private fun startLiveSpeakerLoop() {
+        liveSpeakerJob?.cancel()
+        lastLiveProbeAtMs = 0L
+        liveSpeakerJob = scope.launch {
+            while (true) {
+                delay(1_500L)
+                if (_snapshot.value.runState != RecorderRunState.RECORDING || isRotatingChunk) continue
+
+                val pcmRec = synchronized(recorderLock) { dualRecorder } ?: continue
+                val now = System.currentTimeMillis()
+                val lastSpeech = pcmRec.lastSpeechTimestampMs
+
+                // Reset active speaker banner na >10s stilte zodat oude spreker niet blijft hangen
+                if (_snapshot.value.activeSpeakerName.isNotBlank() && lastSpeech > 0L && now - lastSpeech > 10_000L) {
+                    clearLiveSpeaker()
+                }
+
+                if (now < liveRateLimitedUntilMs) continue
+                if (lastSpeech == 0L || now - lastSpeech > 3_500L) continue
+
+                val serverUrl = archive.serverUrl.trim()
+                if (serverUrl.isBlank()) continue
+                val speakers = archive.loadSpeakers()
+                if (speakers.isEmpty()) continue
+
+                val shiftReason = pcmRec.peekPendingProbeReason()
+                val elapsed = now - lastLiveProbeAtMs
+                val shouldProbe = if (shiftReason != null) elapsed >= 5_500L else elapsed >= 14_000L
+                if (!shouldProbe) continue
+
+                val wavBytes = pcmRec.exportRecentWavBytes(seconds = 3) ?: continue
+                pcmRec.consumePendingProbeReason()
+                lastLiveProbeAtMs = now
+
+                val prevId = _snapshot.value.activeSpeakerId
+                val prevName = _snapshot.value.activeSpeakerName
+
+                val res = runCatching {
+                    DaglogApiClient.identifyLiveSpeaker(
+                        serverUrl = serverUrl,
+                        wavBytes = wavBytes,
+                        knownSpeakers = speakers,
+                        previousSpeakerId = prevId,
+                        previousSpeakerLabel = prevName
+                    )
+                }.getOrNull() ?: continue
+
+                if (_snapshot.value.runState != RecorderRunState.RECORDING) continue
+                if (res.rateLimited) {
+                    liveRateLimitedUntilMs = System.currentTimeMillis() + (res.retryAfterSec.coerceAtLeast(15) * 1_000L)
+                    continue
+                }
+                if (res.skippedCooldown) continue
+
+                if (res.isSpeechDetected && res.speakerLabel.isNotBlank()) {
+                    val matched = speakers.find {
+                        it.id.equals(res.speakerId, ignoreCase = true) ||
+                            it.name.equals(res.speakerLabel, ignoreCase = true)
+                    }
+                    val isUnknown = matched == null && res.speakerId.equals("unknown", ignoreCase = true)
+                    _snapshot.value = _snapshot.value.copy(
+                        activeSpeakerId = matched?.id ?: res.speakerId,
+                        activeSpeakerName = matched?.name ?: res.speakerLabel,
+                        activeSpeakerColorHex = matched?.colorHex ?: if (isUnknown) 0xFFFF9F0AL else 0xFF0A84FF,
+                        activeSpeakerConfidence = res.confidence,
+                        isActiveSpeakerUnknown = isUnknown
+                    )
+                    pcmRec.confirmBaselineZcr()
+
+                    if (matched != null && matched.voiceProfile.isBlank() && res.voiceProfile.isNotBlank()) {
+                        val updatedSpeakers = speakers.map {
+                            if (it.id == matched.id) it.copy(voiceProfile = res.voiceProfile) else it
+                        }
+                        archive.saveSpeakersWithoutBackup(updatedSpeakers)
+                        _events.value = System.currentTimeMillis()
+                    }
+                }
+            }
+        }
     }
 
     private fun currentMaxChunkSec(): Long = 900L
@@ -842,8 +978,11 @@ class RecordingForegroundService : Service() {
                     _snapshot.value = _snapshot.value.copy(
                         queueCount = archive.loadQueue().size,
                         lastStatus = msg,
+                        activeSpeakerId = latestSpeaker?.id ?: _snapshot.value.activeSpeakerId,
                         activeSpeakerName = latestSpeaker?.name ?: _snapshot.value.activeSpeakerName,
-                        activeSpeakerColorHex = latestSpeaker?.colorHex ?: _snapshot.value.activeSpeakerColorHex
+                        activeSpeakerColorHex = latestSpeaker?.colorHex ?: _snapshot.value.activeSpeakerColorHex,
+                        activeSpeakerConfidence = if (latestSpeaker != null) "hoog" else _snapshot.value.activeSpeakerConfidence,
+                        isActiveSpeakerUnknown = if (latestSpeaker != null) false else _snapshot.value.isActiveSpeakerUnknown
                     )
                 } catch (e: RateLimitException) {
                     lastRequestFinishedMs = System.currentTimeMillis()
@@ -1007,6 +1146,7 @@ class RecordingForegroundService : Service() {
         timerJob?.cancel()
         meterJob?.cancel()
         locationJob?.cancel()
+        liveSpeakerJob?.cancel()
         callResumeJob?.cancel()
         recoveryJob?.cancel()
         audioDevices.isRecordingActive = false

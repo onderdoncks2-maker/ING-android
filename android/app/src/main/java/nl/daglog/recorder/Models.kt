@@ -113,3 +113,14 @@ data class ServerHealthInfo(
     val deepgram: ApiProviderQuota? = null,
     val groq: ApiProviderQuota? = null
 )
+
+data class LiveSpeakerIdentifyResult(
+    val isSpeechDetected: Boolean = false,
+    val speakerId: String = "",
+    val speakerLabel: String = "",
+    val voiceProfile: String = "",
+    val confidence: String = "gemiddeld",
+    val skippedCooldown: Boolean = false,
+    val rateLimited: Boolean = false,
+    val retryAfterSec: Int = 0
+)

@@ -280,7 +280,14 @@ export const RecordView: React.FC<RecordViewProps> = ({
                     </span>
                   ) : liveSpeaker ? (
                     (() => {
-                      const matched = knownSpeakers.find((s) => s.id === liveSpeaker.speakerId);
+                      const normLabel = liveSpeaker.speakerLabel.trim().toLowerCase();
+                      const matched = knownSpeakers.find(
+                        (s) =>
+                          s.id === liveSpeaker.speakerId ||
+                          (normLabel && s.name.trim().toLowerCase() === normLabel)
+                      );
+                      const isUnknown = liveSpeaker.speakerId === 'unknown' && !matched;
+                      const dotColor = matched?.color || (isUnknown ? '#FF9F0A' : '#007AFF');
                       return (
                         <>
                           <span className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200 min-w-0">
@@ -293,26 +300,27 @@ export const RecordView: React.FC<RecordViewProps> = ({
                               />
                             ) : (
                               <span
-                                className="w-2.5 h-2.5 rounded-full shrink-0"
-                                style={{ backgroundColor: matched?.color || '#007AFF' }}
+                                className="w-2.5 h-2.5 rounded-full shrink-0 animate-pulse"
+                                style={{ backgroundColor: dotColor }}
                               />
                             )}
                             <span className="truncate">
                               Aan het woord:{' '}
                               <strong className="font-semibold text-zinc-900 dark:text-zinc-50">
-                                {liveSpeaker.speakerLabel}
+                                {matched?.name || liveSpeaker.speakerLabel}
                               </strong>
                             </span>
                           </span>
-                          <span className="text-[11px] text-zinc-500 dark:text-zinc-400 shrink-0">
-                            {liveSpeaker.confidence}
+                          <span className="text-[11px] text-zinc-500 dark:text-zinc-400 shrink-0 tabular-nums">
+                            {isUnknown ? 'Andere stem' : `Live · ${liveSpeaker.confidence}`}
                           </span>
                         </>
                       );
                     })()
                   ) : (
-                    <span className="text-zinc-500 dark:text-zinc-400">
-                      Luisteren naar bekende sprekers…
+                    <span className="inline-flex items-center gap-2 text-zinc-500 dark:text-zinc-400">
+                      <span className="w-2 h-2 rounded-full bg-zinc-400/70 dark:bg-zinc-500 animate-pulse shrink-0" />
+                      <span>Luisteren naar bekende sprekers (wisselt live)…</span>
                     </span>
                   )}
                 </div>

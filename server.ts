@@ -2071,16 +2071,18 @@ app.get('/api/app-version', async (_req, res) => {
 });
 
 let lastLiveIdentifyAtMs = 0;
-const LIVE_IDENTIFY_COOLDOWN_MS = 60_000;
+const LIVE_IDENTIFY_COOLDOWN_MS = 4_000;
 
 app.post('/api/identify-speaker', async (req, res) => {
   try {
     const nowMs = Date.now();
     if (nowMs - lastLiveIdentifyAtMs < LIVE_IDENTIFY_COOLDOWN_MS) {
       res.json({
+        skippedCooldown: true,
         isSpeechDetected: false,
         speakerId: '',
         speakerLabel: '',
+        voiceProfile: '',
         confidence: 'laag',
       });
       return;
@@ -2090,10 +2092,14 @@ app.post('/api/identify-speaker', async (req, res) => {
       audioBase64,
       mimeType,
       knownSpeakers = [],
+      previousSpeakerId = '',
+      previousSpeakerLabel = '',
     } = req.body as {
       audioBase64?: string;
       mimeType?: string;
       knownSpeakers?: KnownSpeakerInput[];
+      previousSpeakerId?: string;
+      previousSpeakerLabel?: string;
     };
 
     if (!Array.isArray(knownSpeakers) || knownSpeakers.length === 0) {
@@ -2101,37 +2107,90 @@ app.post('/api/identify-speaker', async (req, res) => {
         isSpeechDetected: false,
         speakerId: '',
         speakerLabel: '',
+        voiceProfile: '',
         confidence: 'laag',
       });
       return;
     }
-    lastLiveIdentifyAtMs = nowMs;
 
     if (!audioBase64 || typeof audioBase64 !== 'string') {
       res.status(400).json({ error: 'Geen audiodata ontvangen.' });
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY) {
+    const safeMime = normalizeMimeType(mimeType);
+    const cleanBase64 = audioBase64.includes(',') ? audioBase64.split(',')[1] : audioBase64;
+    if (cleanBase64.length < 120) {
+      res.json({
+        isSpeechDetected: false,
+        speakerId: '',
+        speakerLabel: '',
+        voiceProfile: '',
+        confidence: 'laag',
+      });
+      return;
+    }
+
+    if (safeMime === 'audio/wav') {
+      const wavBuf = Buffer.from(cleanBase64, 'base64');
+      if (wavBuf.length > 44 && wavBuf.toString('ascii', 0, 4) === 'RIFF') {
+        let maxAbs = 0;
+        let activeCount = 0;
+        const totalSamples = Math.floor((wavBuf.length - 44) / 2);
+        for (let i = 44; i + 1 < wavBuf.length; i += 2) {
+          const sample = wavBuf.readInt16LE(i);
+          const mag = sample < 0 ? -sample : sample;
+          if (mag > maxAbs) maxAbs = mag;
+          if (mag >= 320) activeCount++;
+        }
+        if (maxAbs < 350 || totalSamples === 0 || activeCount / totalSamples < 0.015) {
+          res.json({
+            isSpeechDetected: false,
+            speakerId: '',
+            speakerLabel: '',
+            voiceProfile: '',
+            confidence: 'laag',
+          });
+          return;
+        }
+      }
+    }
+
+    if (!hasGeminiKey()) {
+      if (hasGroqKey() || hasDeepgramKey()) {
+        res.json({
+          isSpeechDetected: true,
+          speakerId: 'unknown',
+          speakerLabel: 'Spraak gedetecteerd',
+          voiceProfile: '',
+          confidence: 'laag',
+        });
+        return;
+      }
       res.status(500).json({ error: 'Geen GEMINI_API_KEY geconfigureerd op de server.' });
       return;
     }
 
-    const safeMime = normalizeMimeType(mimeType);
-    const cleanBase64 = audioBase64.includes(',') ? audioBase64.split(',')[1] : audioBase64;
-    if (cleanBase64.length < 120) {
-      res.json({ isSpeechDetected: false, speakerId: '', speakerLabel: '', confidence: 'laag' });
-      return;
-    }
+    lastLiveIdentifyAtMs = nowMs;
 
-    const speakerContext = knownSpeakers
-      .slice(0, 12)
-      .map((s) => `- id: "${s.id}", naam: "${s.name}"${s.voiceProfile ? `, stemprofiel: "${s.voiceProfile}"` : ''}`)
+    const cleanKnown = knownSpeakers.slice(0, 14);
+    const speakerContext = cleanKnown
+      .map(
+        (s) =>
+          `- id: "${s.id}", naam: "${s.name}"${
+            s.voiceProfile ? `, stemprofiel: "${s.voiceProfile}"` : ', stemprofiel: (nog onbekend)'
+          }`
+      )
       .join('\n');
+
+    const prevHint =
+      previousSpeakerLabel && previousSpeakerLabel.trim()
+        ? `Vorige getoonde spreker: "${previousSpeakerLabel.trim()}"${previousSpeakerId ? ` (id: "${previousSpeakerId.trim()}")` : ''}. Controleer extra kritisch of de stem NU op het einde echt bij dezelfde persoon hoort of dat een ANDERE spreker aan het woord is.`
+        : '';
 
     const { interaction } = await createInteractionWithFallback({
       system_instruction:
-        'Je identificeert razendsnel welke bekende spreker je hoort in een kort audiofragment. Antwoord uitsluitend in geldige JSON volgens het schema.',
+        'Je bent een uiterst strenge live stemherkenner voor Nederlandse en Engelse spraak. Herken NOOIT een spreker bij stilte of ruis, en wijs stemmen alleen aan een bekende spreker toe als geslacht, toonhoogte en klankkleur echt passen. Antwoord uitsluitend in geldige JSON.',
       input: [
         {
           type: 'audio',
@@ -2141,14 +2200,20 @@ app.post('/api/identify-speaker', async (req, res) => {
         {
           type: 'text',
           text: [
-            'Luister naar dit korte live fragment en bepaal wie het meest aan het woord is.',
+            'Luister alleen naar echte menselijke spraak op het LAATSTE sprekende deel van dit korte fragment.',
+            prevHint,
+            '',
             'Bekende sprekers:',
             speakerContext,
             '',
-            'Als er geen duidelijke spraak is, zet isSpeechDetected op false.',
-            'Als er wel spraak is maar de stem komt met geen enkele bekende spreker overeen, zet speakerId op "unknown" en speakerLabel op "Onbekende spreker".',
-            'Anders: hergebruik exact het speakerId en de naam uit de lijst.',
-          ].join('\n'),
+            'Strikte regels:',
+            '1. Als je geen duidelijk verstaanbare woorden hoort (stilte, ruis, gekraak, brom), zet isSpeechDetected=false, speakerId="", speakerLabel="", voiceProfile="", confidence="laag".',
+            '2. Als er wel spraak is maar de stemklank (geslacht, toonhoogte, timbre) duidelijk verschilt van de bekende profielen — of als een nieuwe spreker heeft overgenomen die niet in de lijst past — zet speakerId="unknown", speakerLabel="Onbekende spreker" en BLIJF NOOIT hangen op de vorige spreker.',
+            '3. Kies alleen een speakerId uit de lijst als de stem hoorbaar overeenkomt met dat profiel (of noem de naam als de spreker zichzelf expliciet voorstelt).',
+            '4. Beschrijf in voiceProfile kort en objectief de werkelijk gehoorde stemklank in 3-6 woorden.',
+          ]
+            .filter(Boolean)
+            .join('\n'),
         },
       ],
       generation_config: {
@@ -2164,9 +2229,10 @@ app.post('/api/identify-speaker', async (req, res) => {
             isSpeechDetected: { type: 'boolean' },
             speakerId: { type: 'string' },
             speakerLabel: { type: 'string' },
+            voiceProfile: { type: 'string' },
             confidence: { type: 'string', enum: ['hoog', 'gemiddeld', 'laag'] },
           },
-          required: ['isSpeechDetected', 'speakerId', 'speakerLabel', 'confidence'],
+          required: ['isSpeechDetected', 'speakerId', 'speakerLabel', 'voiceProfile', 'confidence'],
         },
       },
     });
@@ -2175,19 +2241,70 @@ app.post('/api/identify-speaker', async (req, res) => {
       isSpeechDetected?: boolean;
       speakerId?: string;
       speakerLabel?: string;
+      voiceProfile?: string;
       confidence?: string;
     };
 
+    const isSpeech = Boolean(parsed.isSpeechDetected);
+    let outId = (parsed.speakerId || '').trim();
+    let outLabel = (parsed.speakerLabel || '').trim();
+    const outVoice = (parsed.voiceProfile || '').trim();
+    const outConf =
+      parsed.confidence === 'hoog' || parsed.confidence === 'gemiddeld' || parsed.confidence === 'laag'
+        ? parsed.confidence
+        : 'gemiddeld';
+
+    if (!isSpeech) {
+      res.json({
+        isSpeechDetected: false,
+        speakerId: '',
+        speakerLabel: '',
+        voiceProfile: '',
+        confidence: 'laag',
+      });
+      return;
+    }
+
+    // Reconcile returned ID/label cleanly against knownSpeakers
+    const byId = cleanKnown.find((s) => s.id.toLowerCase() === outId.toLowerCase());
+    const byName = !byId
+      ? cleanKnown.find(
+          (s) =>
+            s.name.trim().toLowerCase() === outLabel.toLowerCase() ||
+            s.name.trim().toLowerCase() === outId.toLowerCase()
+        )
+      : undefined;
+    const matched = byId || byName;
+    if (matched) {
+      outId = matched.id;
+      outLabel = matched.name;
+    } else if (!outId || outId.toLowerCase() !== 'unknown') {
+      if (/onbekend|unknown/i.test(outLabel) || !outLabel) {
+        outId = 'unknown';
+        outLabel = 'Onbekende spreker';
+      } else {
+        outId = 'unknown';
+      }
+    } else {
+      outId = 'unknown';
+      if (!outLabel) outLabel = 'Onbekende spreker';
+    }
+
     res.json({
-      isSpeechDetected: Boolean(parsed.isSpeechDetected),
-      speakerId: (parsed.speakerId || '').trim(),
-      speakerLabel: (parsed.speakerLabel || '').trim(),
-      confidence: parsed.confidence || 'gemiddeld',
+      isSpeechDetected: true,
+      speakerId: outId,
+      speakerLabel: outLabel,
+      voiceProfile: outVoice,
+      confidence: outConf,
     });
   } catch (err) {
     console.error('[identify-speaker error]', err);
-    const { status, message } = extractGeminiError(err);
-    res.status(status).json({ error: message });
+    const info = extractGeminiError(err);
+    res.status(info.status).json({
+      error: info.message,
+      rateLimited: info.status === 429,
+      retryAfterSec: info.retryAfterSec ?? 35,
+    });
   }
 });
 

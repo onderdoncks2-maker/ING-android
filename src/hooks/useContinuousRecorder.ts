@@ -80,6 +80,7 @@ interface UseContinuousRecorderOptions {
   isOnline?: boolean;
   onChunkReady: (payload: ReadyChunkPayload) => void;
   onHourBoundary?: (previousHourKey: string) => void;
+  onSpeakerVoiceProfileDiscovered?: (speakerId: string, voiceProfile: string) => void;
   onError: (message: string) => void;
 }
 
@@ -110,6 +111,7 @@ export function useContinuousRecorder({
   isOnline = true,
   onChunkReady,
   onHourBoundary,
+  onSpeakerVoiceProfileDiscovered,
   onError,
 }: UseContinuousRecorderOptions) {
   const [status, setStatus] = useState<'idle' | 'recording' | 'paused'>('idle');
@@ -136,6 +138,15 @@ export function useContinuousRecorder({
   const probeIntervalRef = useRef<number | null>(null);
   const probingRef = useRef(false);
   const recentSpeechAtRef = useRef(0);
+  const lastSilenceAtRef = useRef(0);
+  const lastProbeAtRef = useRef(0);
+  const rateLimitedUntilRef = useRef(0);
+  const pendingProbeReasonRef = useRef<'speech_start' | 'voice_shift' | null>(null);
+  const smoothedCentroidRef = useRef(0);
+  const voiceBaselineCentroidRef = useRef(0);
+  const shiftAccumMsRef = useRef(0);
+  const lastShiftCheckAtRef = useRef(0);
+  const liveSpeakerRef = useRef<LiveSpeakerState | null>(null);
   const peakDbRef = useRef(0);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -160,6 +171,7 @@ export function useContinuousRecorder({
   const isOnlineRef = useRef(isOnline);
   const onChunkReadyRef = useRef(onChunkReady);
   const onHourBoundaryRef = useRef(onHourBoundary);
+  const onVoiceProfileRef = useRef(onSpeakerVoiceProfileDiscovered);
   const onErrorRef = useRef(onError);
 
   useEffect(() => {
@@ -183,12 +195,20 @@ export function useContinuousRecorder({
   }, [onHourBoundary]);
 
   useEffect(() => {
+    onVoiceProfileRef.current = onSpeakerVoiceProfileDiscovered;
+  }, [onSpeakerVoiceProfileDiscovered]);
+
+  useEffect(() => {
     onErrorRef.current = onError;
   }, [onError]);
 
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
+
+  useEffect(() => {
+    liveSpeakerRef.current = liveSpeaker;
+  }, [liveSpeaker]);
 
   const computeSecondsToNextHour = () => {
     const now = new Date();
@@ -422,11 +442,70 @@ export function useContinuousRecorder({
         }
         const rms = Math.sqrt(sumSq / timeData.length);
 
+        analyserRef.current.getByteFrequencyData(freqData);
+
         if (statusRef.current === 'recording') {
+          const wallNow = Date.now();
           if (rms > chunkPeakRmsRef.current) chunkPeakRmsRef.current = rms;
           if (rms >= settingsRef.current.silenceThreshold) {
             chunkSpeechFramesRef.current += 1;
-            recentSpeechAtRef.current = Date.now();
+            const prevSpeechAt = recentSpeechAtRef.current;
+            recentSpeechAtRef.current = wallNow;
+
+            // Compute spectral centroid across vocal bins (~1..48) to spot timbre/pitch speaker switches locally
+            let weightedSum = 0;
+            let magSum = 0;
+            const maxBin = Math.min(freqData.length - 1, 48);
+            for (let b = 1; b <= maxBin; b++) {
+              const mag = freqData[b];
+              weightedSum += b * mag;
+              magSum += mag;
+            }
+            const centroid = magSum > 25 ? weightedSum / magSum : 0;
+            if (centroid > 0) {
+              smoothedCentroidRef.current =
+                smoothedCentroidRef.current > 0
+                  ? smoothedCentroidRef.current * 0.8 + centroid * 0.2
+                  : centroid;
+            }
+
+            if (prevSpeechAt === 0 || wallNow - prevSpeechAt >= 1_100 || !liveSpeakerRef.current) {
+              pendingProbeReasonRef.current = 'speech_start';
+              if (centroid > 0) {
+                voiceBaselineCentroidRef.current = centroid;
+              }
+              shiftAccumMsRef.current = 0;
+            } else if (
+              voiceBaselineCentroidRef.current > 0 &&
+              smoothedCentroidRef.current > 0
+            ) {
+              const relDiff =
+                Math.abs(smoothedCentroidRef.current - voiceBaselineCentroidRef.current) /
+                voiceBaselineCentroidRef.current;
+              const dt = lastShiftCheckAtRef.current > 0 ? Math.min(120, wallNow - lastShiftCheckAtRef.current) : 16;
+              if (relDiff > 0.22) {
+                shiftAccumMsRef.current += dt;
+                if (shiftAccumMsRef.current >= 420) {
+                  pendingProbeReasonRef.current = 'voice_shift';
+                  voiceBaselineCentroidRef.current = smoothedCentroidRef.current;
+                  shiftAccumMsRef.current = 0;
+                }
+              } else {
+                shiftAccumMsRef.current = Math.max(0, shiftAccumMsRef.current - dt);
+              }
+            }
+            lastShiftCheckAtRef.current = wallNow;
+          } else {
+            lastSilenceAtRef.current = wallNow;
+            if (
+              liveSpeakerRef.current &&
+              recentSpeechAtRef.current > 0 &&
+              wallNow - recentSpeechAtRef.current > 10_000
+            ) {
+              liveSpeakerRef.current = null;
+              voiceBaselineCentroidRef.current = 0;
+              setLiveSpeaker(null);
+            }
           }
         }
 
@@ -441,7 +520,6 @@ export function useContinuousRecorder({
               peakDbRef.current = dbEstimate;
               setPeakDb(dbEstimate);
             }
-            analyserRef.current.getByteFrequencyData(freqData);
             const nextBars: number[] = [];
             const step = Math.max(1, Math.floor((freqData.length * 0.65) / WAVE_BARS));
             for (let i = 0; i < WAVE_BARS; i++) {
@@ -481,26 +559,34 @@ export function useContinuousRecorder({
 
   const runLiveSpeakerProbe = useCallback(() => {
     const stream = streamRef.current;
+    const now = Date.now();
     if (
       !stream ||
       statusRef.current !== 'recording' ||
       !isOnlineRef.current ||
       !settingsRef.current.diarize ||
       knownSpeakersRef.current.length === 0 ||
-      probingRef.current
+      probingRef.current ||
+      now < rateLimitedUntilRef.current
     ) {
       return;
     }
-    // Only probe if speech was actually detected in the last 6 seconds
-    if (Date.now() - recentSpeechAtRef.current > 6000) {
+    // Only probe when someone spoke in the last 3.5 seconds
+    if (recentSpeechAtRef.current === 0 || now - recentSpeechAtRef.current > 3_500) {
       return;
     }
+
+    const reason = pendingProbeReasonRef.current;
+    const elapsedSinceProbe = now - lastProbeAtRef.current;
+    const shouldRun =
+      reason !== null ? elapsedSinceProbe >= 5_500 : elapsedSinceProbe >= 14_000;
+    if (!shouldRun) return;
 
     const mimeType = chooseMimeType();
     let probe: MediaRecorder;
     try {
       probe = mimeType
-        ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 24000 })
+        ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 32000 })
         : new MediaRecorder(stream);
     } catch {
       return;
@@ -508,6 +594,8 @@ export function useContinuousRecorder({
 
     const probeParts: BlobPart[] = [];
     probingRef.current = true;
+    lastProbeAtRef.current = now;
+    pendingProbeReasonRef.current = null;
     probeRecorderRef.current = probe;
 
     probe.ondataavailable = (ev: BlobEvent) => {
@@ -524,20 +612,43 @@ export function useContinuousRecorder({
         return;
       }
 
+      const prev = liveSpeakerRef.current;
       identifyLiveSpeaker({
         blob,
         mimeType: blobType,
         knownSpeakers: knownSpeakersRef.current,
+        previousSpeakerId: prev?.speakerId,
+        previousSpeakerLabel: prev?.speakerLabel,
       })
         .then((res) => {
           if (statusRef.current !== 'recording') return;
+          if (res.rateLimited) {
+            rateLimitedUntilRef.current = Date.now() + (res.retryAfterSec || 35) * 1000;
+            return;
+          }
+          if (res.skippedCooldown) {
+            return;
+          }
           if (res.isSpeechDetected && res.speakerLabel) {
-            setLiveSpeaker({
+            const nextState: LiveSpeakerState = {
               speakerId: res.speakerId,
               speakerLabel: res.speakerLabel,
               confidence: res.confidence,
               detectedAt: Date.now(),
-            });
+            };
+            liveSpeakerRef.current = nextState;
+            setLiveSpeaker(nextState);
+            if (smoothedCentroidRef.current > 0) {
+              voiceBaselineCentroidRef.current = smoothedCentroidRef.current;
+            }
+            if (
+              res.speakerId &&
+              res.speakerId !== 'unknown' &&
+              res.voiceProfile &&
+              onVoiceProfileRef.current
+            ) {
+              onVoiceProfileRef.current(res.speakerId, res.voiceProfile);
+            }
           }
         })
         .catch(() => {
@@ -557,7 +668,7 @@ export function useContinuousRecorder({
           probingRef.current = false;
         }
       }
-    }, 3500);
+    }, 2600);
   }, []);
 
   const cleanupHardware = useCallback(() => {
@@ -883,12 +994,18 @@ export function useContinuousRecorder({
       refreshLocationAsync();
       acquireWakeLock();
 
-      // Live speaker probing every 7s disabled to avoid draining Gemini API quota (HTTP 429).
-      // Full speaker recognition (diarization) still runs automatically on every transcribed chunk.
+      // Start smart live speaker probe scheduler (only fires on speech-onset, timbre shifts, or every 14s while talking)
       if (probeIntervalRef.current !== null) {
         window.clearInterval(probeIntervalRef.current);
-        probeIntervalRef.current = null;
       }
+      lastProbeAtRef.current = 0;
+      pendingProbeReasonRef.current = null;
+      voiceBaselineCentroidRef.current = 0;
+      smoothedCentroidRef.current = 0;
+      shiftAccumMsRef.current = 0;
+      probeIntervalRef.current = window.setInterval(() => {
+        runLiveSpeakerProbe();
+      }, 1_500);
 
       if ('mediaSession' in navigator) {
         try {
@@ -972,6 +1089,26 @@ export function useContinuousRecorder({
     }
   }, [rotateChunk]);
 
+  const setExternalLiveSpeaker = useCallback(
+    (hint: { speakerId: string; speakerLabel: string; confidence?: 'hoog' | 'gemiddeld' | 'laag' } | null) => {
+      if (statusRef.current !== 'recording') return;
+      if (!hint) {
+        liveSpeakerRef.current = null;
+        setLiveSpeaker(null);
+        return;
+      }
+      const nextState: LiveSpeakerState = {
+        speakerId: hint.speakerId,
+        speakerLabel: hint.speakerLabel,
+        confidence: hint.confidence || 'hoog',
+        detectedAt: Date.now(),
+      };
+      liveSpeakerRef.current = nextState;
+      setLiveSpeaker(nextState);
+    },
+    []
+  );
+
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible' && statusRef.current === 'recording') {
@@ -1017,5 +1154,6 @@ export function useContinuousRecorder({
     resume,
     stop,
     flushChunkNow,
+    setExternalLiveSpeaker,
   };
 }

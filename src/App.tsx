@@ -336,12 +336,25 @@ export default function App() {
     [showNotice]
   );
 
+  const handleDiscoveredVoiceProfile = useCallback((speakerId: string, voiceProfile: string) => {
+    const cleanVoice = voiceProfile.trim();
+    if (!speakerId || !cleanVoice) return;
+    const existing = speakersRef.current.find((s) => s.id === speakerId);
+    if (!existing || existing.voiceProfile.trim()) return;
+    const updated: SpeakerProfile = { ...existing, voiceProfile: cleanVoice };
+    const nextList = speakersRef.current.map((s) => (s.id === speakerId ? updated : s));
+    speakersRef.current = nextList;
+    setSpeakers(nextList);
+    void saveSpeakers([updated]);
+  }, []);
+
   const recorder = useContinuousRecorder({
     settings,
     knownSpeakers: speakers,
     isOnline,
     onChunkReady: handleChunkReady,
     onHourBoundary: handleHourBoundary,
+    onSpeakerVoiceProfileDiscovered: handleDiscoveredVoiceProfile,
     onError: (msg) => setErrorMessage(msg),
   });
 
@@ -644,6 +657,18 @@ export default function App() {
           [...prev, ...resolvedSegments].sort(compareSegmentsChronologically)
         );
         setSelectedDate(resolvedSegments[0]?.dateKey || processingItem.dateKey);
+
+        const lastResolved = resolvedSegments[resolvedSegments.length - 1];
+        if (lastResolved && processingItem.source === 'live') {
+          const sp = currentSpeakers.find((s) => s.id === lastResolved.speakerId);
+          if (sp) {
+            recorder.setExternalLiveSpeaker({
+              speakerId: sp.id,
+              speakerLabel: sp.name,
+              confidence: 'hoog',
+            });
+          }
+        }
 
         const handle = autoSaveHandleRef.current;
         if (handle) {

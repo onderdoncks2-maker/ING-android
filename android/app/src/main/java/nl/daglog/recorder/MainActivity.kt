@@ -1686,22 +1686,45 @@ private fun RecordTab(
                                 )
                             }
                             snapshot.activeSpeakerName.isNotBlank() -> {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(snapshot.activeSpeakerColorHex))
-                                )
-                                Text(
-                                    text = "Aan het woord: ${snapshot.activeSpeakerName}",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = InkLight
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(10.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(snapshot.activeSpeakerColorHex))
+                                        )
+                                        Text(
+                                            text = "Aan het woord: ${snapshot.activeSpeakerName}",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = InkLight,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    val badgeText = when {
+                                        snapshot.isActiveSpeakerUnknown -> "Andere stem"
+                                        snapshot.activeSpeakerConfidence.isNotBlank() -> "Live · ${snapshot.activeSpeakerConfidence}"
+                                        else -> "Live"
+                                    }
+                                    Text(
+                                        text = badgeText,
+                                        fontSize = 11.sp,
+                                        color = MutedZinc
+                                    )
+                                }
                             }
                             else -> {
                                 Text(
-                                    text = "Luisteren naar bekende sprekers...",
+                                    text = "Luisteren naar bekende sprekers (wisselt live)...",
                                     fontSize = 12.sp,
                                     color = MutedZinc
                                 )

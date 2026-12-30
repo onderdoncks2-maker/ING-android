@@ -136,13 +136,19 @@ export interface LiveSpeakerResponseDTO {
   isSpeechDetected: boolean;
   speakerId: string;
   speakerLabel: string;
+  voiceProfile?: string;
   confidence: 'hoog' | 'gemiddeld' | 'laag';
+  skippedCooldown?: boolean;
+  rateLimited?: boolean;
+  retryAfterSec?: number;
 }
 
 export async function identifyLiveSpeaker(params: {
   blob: Blob;
   mimeType: string;
   knownSpeakers: SpeakerProfile[];
+  previousSpeakerId?: string;
+  previousSpeakerLabel?: string;
 }): Promise<LiveSpeakerResponseDTO> {
   const audioBase64 = await blobToBase64(params.blob);
   const response = await fetch('/api/identify-speaker', {
@@ -151,6 +157,8 @@ export async function identifyLiveSpeaker(params: {
     body: JSON.stringify({
       audioBase64,
       mimeType: params.mimeType,
+      previousSpeakerId: params.previousSpeakerId || '',
+      previousSpeakerLabel: params.previousSpeakerLabel || '',
       knownSpeakers: params.knownSpeakers.map((s) => ({
         id: s.id,
         name: s.name,
@@ -158,6 +166,26 @@ export async function identifyLiveSpeaker(params: {
       })),
     }),
   });
+
+  if (response.status === 429) {
+    let retryAfterSec = 35;
+    try {
+      const data = (await response.json()) as { retryAfterSec?: number };
+      if (typeof data?.retryAfterSec === 'number' && data.retryAfterSec > 0) {
+        retryAfterSec = data.retryAfterSec;
+      }
+    } catch {
+      // ignore
+    }
+    return {
+      isSpeechDetected: false,
+      speakerId: '',
+      speakerLabel: '',
+      confidence: 'laag',
+      rateLimited: true,
+      retryAfterSec,
+    };
+  }
 
   if (!response.ok) {
     throw new Error(`Kon live spreker niet bepalen (${response.status}).`);

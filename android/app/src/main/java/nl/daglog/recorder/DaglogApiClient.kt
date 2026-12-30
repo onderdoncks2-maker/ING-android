@@ -247,6 +247,75 @@ object DaglogApiClient {
         }
     }
 
+    fun identifyLiveSpeaker(
+        serverUrl: String,
+        wavBytes: ByteArray,
+        knownSpeakers: List<SpeakerInfo>,
+        previousSpeakerId: String = "",
+        previousSpeakerLabel: String = ""
+    ): LiveSpeakerIdentifyResult {
+        val clean = serverUrl.trim().trimEnd('/')
+        if (clean.isEmpty() || wavBytes.isEmpty() || knownSpeakers.isEmpty()) {
+            return LiveSpeakerIdentifyResult()
+        }
+        val b64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+        val speakersJson = JSONArray()
+        for (s in knownSpeakers.take(14)) {
+            speakersJson.put(
+                JSONObject().apply {
+                    put("id", s.id)
+                    put("name", s.name)
+                    put("voiceProfile", s.voiceProfile)
+                }
+            )
+        }
+        val body = JSONObject().apply {
+            put("audioBase64", b64)
+            put("mimeType", "audio/wav")
+            put("previousSpeakerId", previousSpeakerId)
+            put("previousSpeakerLabel", previousSpeakerLabel)
+            put("knownSpeakers", speakersJson)
+        }
+        val endpoint = URL("$clean/api/identify-speaker")
+        val conn = (endpoint.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 8_000
+            readTimeout = 15_000
+            instanceFollowRedirects = false
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        }
+        try {
+            conn.outputStream.use { out ->
+                out.write(body.toString().toByteArray(Charsets.UTF_8))
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            if (code == 429) {
+                val parsed = runCatching { JSONObject(raw) }.getOrNull()
+                return LiveSpeakerIdentifyResult(
+                    rateLimited = true,
+                    retryAfterSec = parsed?.optInt("retryAfterSec", 35) ?: 35
+                )
+            }
+            if (code !in 200..299) {
+                return LiveSpeakerIdentifyResult()
+            }
+            val json = JSONObject(raw)
+            return LiveSpeakerIdentifyResult(
+                isSpeechDetected = json.optBoolean("isSpeechDetected", false),
+                speakerId = json.optString("speakerId", "").trim(),
+                speakerLabel = json.optString("speakerLabel", "").trim(),
+                voiceProfile = json.optString("voiceProfile", "").trim(),
+                confidence = json.optString("confidence", "gemiddeld").trim(),
+                skippedCooldown = json.optBoolean("skippedCooldown", false)
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun JSONObject.optNullableDouble(key: String): Double? {
         if (!has(key) || isNull(key)) return null
         val v = optDouble(key, Double.NaN)
