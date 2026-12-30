@@ -700,7 +700,8 @@ class LocalArchive(context: Context) {
                     callDirection = obj.optString("callDirection", ""),
                     phoneNumber = obj.optString("phoneNumber", ""),
                     endTimeIso = obj.optString("endTimeIso", ""),
-                    source = obj.optString("source", defaultSource)
+                    source = obj.optString("source", defaultSource),
+                    notes = obj.optString("notes", "")
                 )
 
                 val normalized = if (needsUtcMigration) {
@@ -816,10 +817,20 @@ class LocalArchive(context: Context) {
                     if (e.phoneNumber.isNotBlank()) put("phoneNumber", e.phoneNumber)
                     if (e.endTimeIso.isNotBlank()) put("endTimeIso", e.endTimeIso)
                     if (e.source != "mic") put("source", e.source)
+                    if (e.notes.isNotBlank()) put("notes", e.notes)
                 }
             )
         }
         writeFileAtomic(segmentsFile, arr.toString(2))
+    }
+
+    @Synchronized
+    fun updateSegmentNotes(segmentId: String, notes: String) {
+        val segments = loadSegments()
+        val updated = segments.map {
+            if (it.id == segmentId) it.copy(notes = notes.trim()) else it
+        }
+        saveSegments(updated)
     }
 
     @Synchronized

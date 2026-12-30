@@ -2324,6 +2324,7 @@ private fun TimelineTab(
     val scope = rememberCoroutineScope()
     val speakerMap = remember(speakers) { speakers.associateBy { it.id } }
     var editingSpeakerEntry by remember { mutableStateOf<TranscriptEntry?>(null) }
+    var editingNoteEntry by remember { mutableStateOf<TranscriptEntry?>(null) }
     var showAuditDialog by remember { mutableStateOf(false) }
     var auditBusy by remember { mutableStateOf(false) }
     var auditProgressText by remember { mutableStateOf("") }
@@ -2379,7 +2380,7 @@ private fun TimelineTab(
                 } else {
                     ""
                 }
-                val rawHaystack = "${entry.text} $spName ${entry.topic} ${entry.locationLabel} $callMeta"
+                val rawHaystack = "${entry.text} $spName ${entry.topic} ${entry.locationLabel} $callMeta ${entry.notes}"
                 val normHaystack = normalizeSearchText(rawHaystack)
                 val compactHaystack = compactSearchText(rawHaystack)
                 val words = normHaystack.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotBlank() }
@@ -2858,6 +2859,51 @@ private fun TimelineTab(
             },
             dismissButton = {
                 TextButton(onClick = { editingSpeakerEntry = null }) {
+                    Text("Annuleer", color = MutedZinc)
+                }
+            }
+        )
+    }
+
+    editingNoteEntry?.let { target ->
+        var noteDraft by remember(target.id) { mutableStateOf(target.notes) }
+        AlertDialog(
+            onDismissRequest = { editingNoteEntry = null },
+            title = { Text("Notitie bij gesprekskaart", color = InkLight, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Schrijf of bewerk een persoonlijke notitie voor dit gesprek:", fontSize = 12.sp, color = MutedZinc)
+                    OutlinedTextField(
+                        value = noteDraft,
+                        onValueChange = { noteDraft = it },
+                        modifier = Modifier.fillMaxWidth().height(120.dp),
+                        placeholder = { Text("Bijv. Belangrijke afspraak / terugbellen...", color = MutedZinc) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AccentBlue,
+                            unfocusedBorderColor = GlassBorder,
+                            focusedContainerColor = SurfaceInset,
+                            unfocusedContainerColor = SurfaceInset,
+                            focusedTextColor = InkLight,
+                            unfocusedTextColor = InkLight
+                        )
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
+                    onClick = {
+                        archive.updateSegmentNotes(target.id, noteDraft)
+                        onArchiveUpdated()
+                        editingNoteEntry = null
+                    }
+                ) {
+                    Text("Opslaan")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingNoteEntry = null }) {
                     Text("Annuleer", color = MutedZinc)
                 }
             }
@@ -3701,6 +3747,15 @@ private fun TimelineFlipCard(
                             fontSize = 11.sp,
                             color = MutedZinc
                         )
+                        if (entry.notes.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = highlightFluo("Notitie: ${entry.notes}", searchQuery),
+                                fontSize = 12.sp,
+                                color = AccentBlue,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 }
             } else {
@@ -3846,6 +3901,33 @@ private fun TimelineFlipCard(
                                         color = InkLight
                                     )
                                 }
+                            }
+                        }
+                        Surface(
+                            onClick = {
+                                editingNoteEntry = entry
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = AccentBlue.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.35f))
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Description,
+                                    contentDescription = "Notitie toevoegen",
+                                    tint = AccentBlue,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = "Notitie",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = InkLight
+                                )
                             }
                         }
                         Surface(
