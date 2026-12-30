@@ -66,6 +66,37 @@ function normalizeMimeType(raw?: string): string {
   return allowed[base] ?? 'audio/webm';
 }
 
+function hasGeminiKey(): boolean {
+  return Boolean((process.env.GEMINI_API_KEY || '').trim());
+}
+
+function hasDeepgramKey(): boolean {
+  return Boolean((process.env.DEEPGRAM_API_KEY || '').trim());
+}
+
+function hasGroqKey(): boolean {
+  return Boolean((process.env.GROQ_API_KEY || '').trim());
+}
+
+function mimeToExtension(mime: string): string {
+  switch (mime) {
+    case 'audio/mp4':
+      return 'm4a';
+    case 'audio/mp3':
+      return 'mp3';
+    case 'audio/wav':
+      return 'wav';
+    case 'audio/ogg':
+      return 'ogg';
+    case 'audio/flac':
+      return 'flac';
+    case 'audio/aac':
+      return 'aac';
+    default:
+      return 'webm';
+  }
+}
+
 interface GeminiErrorInfo {
   status: number;
   message: string;
@@ -90,7 +121,7 @@ function extractGeminiError(err: unknown): GeminiErrorInfo {
   if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('401') || raw.includes('403')) {
     return {
       status: 403,
-      message: 'API-sleutel ontbreekt of is ongeldig. Controleer de GEMINI_API_KEY in Settings > Secrets.',
+      message: 'API-sleutel ontbreekt of is ongeldig. Controleer je sleutels in Settings > Secrets.',
     };
   }
   if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
@@ -102,12 +133,14 @@ function extractGeminiError(err: unknown): GeminiErrorInfo {
       lower.includes('daily');
     const retryAfterSec = parseRetryAfterSeconds(raw);
     if (isDaily) {
+      const hasBackup = hasDeepgramKey() || hasGroqKey();
       return {
         status: 429,
         quotaType: 'daily',
         retryAfterSec: 300,
-        message:
-          'Daglimiet (429) van alle gratis Gemini-modellen bereikt. Wacht tot morgen of stel een betaalde GEMINI_API_KEY in via Settings > Secrets.',
+        message: hasBackup
+          ? 'Daglimiet (429) van alle gratis modellen (Gemini, Deepgram/Groq) bereikt. Probeer later opnieuw.'
+          : 'Daglimiet (429) van alle gratis Gemini-modellen bereikt. Voeg DEEPGRAM_API_KEY of GROQ_API_KEY toe in Settings > Secrets voor gratis extra capaciteit.',
       };
     }
     return {
@@ -117,10 +150,10 @@ function extractGeminiError(err: unknown): GeminiErrorInfo {
       message: `Limiet (429) bereikt — wacht ${retryAfterSec}s en probeer opnieuw.`,
     };
   }
-  if (!process.env.GEMINI_API_KEY) {
+  if (!hasGeminiKey() && !hasDeepgramKey() && !hasGroqKey()) {
     return {
       status: 500,
-      message: 'Geen GEMINI_API_KEY geconfigureerd op de server. Stel deze in via Settings > Secrets.',
+      message: 'Geen API-sleutel geconfigureerd op de server. Stel GEMINI_API_KEY, DEEPGRAM_API_KEY of GROQ_API_KEY in via Settings > Secrets.',
     };
   }
   return {
@@ -237,6 +270,406 @@ function parseTranscribeModelText(
     endOffsetSec: Math.max(Math.round(idx * step) + 1, Math.round((idx + 1) * step)),
     text: item.text,
   }));
+}
+
+async function transcribeWithDeepgram(params: {
+  cleanBase64: string;
+  safeMime: string;
+  totalDur: number;
+  languageHint: string;
+  diarize: boolean;
+}): Promise<Partial<DiarizationResult>> {
+  const apiKey = (process.env.DEEPGRAM_API_KEY || '').trim();
+  if (!apiKey) throw new Error('DEEPGRAM_API_KEY missing');
+
+  const query = new URLSearchParams({
+    model: 'nova-2',
+    smart_format: 'true',
+    punctuate: 'true',
+  });
+  if (params.diarize) {
+    query.set('diarize', 'true');
+    query.set('utterances', 'true');
+  }
+  if (params.languageHint === 'auto') {
+    query.set('detect_language', 'true');
+  } else if (params.languageHint) {
+    query.set('language', params.languageHint);
+  }
+
+  const audioBuffer = Buffer.from(params.cleanBase64, 'base64');
+  const upstream = await fetch(`https://api.deepgram.com/v1/listen?${query.toString()}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Token ${apiKey}`,
+      'Content-Type': params.safeMime,
+    },
+    body: audioBuffer,
+    signal: AbortSignal.timeout(120_000),
+  });
+
+  if (!upstream.ok) {
+    const errText = await upstream.text().catch(() => '');
+    throw new Error(`Deepgram ${upstream.status}: ${errText.slice(0, 220)}`);
+  }
+
+  const data = (await upstream.json()) as {
+    results?: {
+      utterances?: Array<{
+        speaker?: number;
+        start?: number;
+        end?: number;
+        transcript?: string;
+      }>;
+      channels?: Array<{
+        detected_language?: string;
+        alternatives?: Array<{
+          transcript?: string;
+          words?: Array<{
+            speaker?: number;
+            start?: number;
+            end?: number;
+            punctuated_word?: string;
+            word?: string;
+          }>;
+        }>;
+      }>;
+    };
+  };
+
+  const detectedLang = data.results?.channels?.[0]?.detected_language || params.languageHint;
+  const utterances = Array.isArray(data.results?.utterances) ? data.results.utterances : [];
+  const segments: DiarizedSegmentOutput[] = [];
+
+  if (utterances.length > 0) {
+    for (const u of utterances) {
+      const text = (u.transcript || '').trim();
+      if (!text) continue;
+      const spkIdx = typeof u.speaker === 'number' && Number.isFinite(u.speaker) ? u.speaker : 0;
+      const spkNum = spkIdx + 1;
+      const start = Math.max(0, Math.round(Number(u.start) || 0));
+      const end = Math.max(start + 1, Math.round(Number(u.end) || start + 2));
+      segments.push({
+        speakerId: `speaker-${spkNum}`,
+        speakerLabel: `Spreker ${spkNum}`,
+        voiceProfile: '',
+        startOffsetSec: start,
+        endOffsetSec: end,
+        text,
+      });
+    }
+  } else {
+    const alt = data.results?.channels?.[0]?.alternatives?.[0];
+    const words = Array.isArray(alt?.words) ? alt.words : [];
+    if (params.diarize && words.length > 0) {
+      let currentSpk = typeof words[0].speaker === 'number' ? words[0].speaker : 0;
+      let currentStart = Number(words[0].start) || 0;
+      let currentEnd = Number(words[0].end) || currentStart + 1;
+      let currentWords: string[] = [];
+
+      const flush = () => {
+        const text = currentWords.join(' ').trim();
+        if (!text) return;
+        const spkNum = currentSpk + 1;
+        segments.push({
+          speakerId: `speaker-${spkNum}`,
+          speakerLabel: `Spreker ${spkNum}`,
+          voiceProfile: '',
+          startOffsetSec: Math.max(0, Math.round(currentStart)),
+          endOffsetSec: Math.max(Math.round(currentStart) + 1, Math.round(currentEnd)),
+          text,
+        });
+      };
+
+      for (const w of words) {
+        const spk = typeof w.speaker === 'number' ? w.speaker : 0;
+        const token = (w.punctuated_word || w.word || '').trim();
+        if (!token) continue;
+        if (spk !== currentSpk && currentWords.length > 0) {
+          flush();
+          currentSpk = spk;
+          currentStart = Number(w.start) || currentEnd;
+          currentWords = [];
+        }
+        currentWords.push(token);
+        currentEnd = Number(w.end) || currentEnd;
+      }
+      flush();
+    } else {
+      const text = (alt?.transcript || '').trim();
+      if (text) {
+        segments.push({
+          speakerId: 'speaker-1',
+          speakerLabel: 'Spreker 1',
+          voiceProfile: '',
+          startOffsetSec: 0,
+          endOffsetSec: Math.max(1, params.totalDur),
+          text,
+        });
+      }
+    }
+  }
+
+  return {
+    isSpeechDetected: segments.length > 0,
+    language: detectedLang,
+    topic: '',
+    segments,
+  };
+}
+
+async function transcribeWithGroq(params: {
+  cleanBase64: string;
+  safeMime: string;
+  totalDur: number;
+  languageHint: string;
+  diarize: boolean;
+  knownSpeakers: KnownSpeakerInput[];
+}): Promise<Partial<DiarizationResult>> {
+  const apiKey = (process.env.GROQ_API_KEY || '').trim();
+  if (!apiKey) throw new Error('GROQ_API_KEY missing');
+
+  const audioBuffer = Buffer.from(params.cleanBase64, 'base64');
+  if (audioBuffer.byteLength > 25 * 1024 * 1024) {
+    throw new Error('Groq 413: audio groter dan 25 MB limiet');
+  }
+
+  const ext = mimeToExtension(params.safeMime);
+  const form = new FormData();
+  form.append('file', new Blob([audioBuffer], { type: params.safeMime }), `audio.${ext}`);
+  form.append('model', 'whisper-large-v3-turbo');
+  form.append('response_format', 'verbose_json');
+  form.append('temperature', '0');
+  if (params.languageHint === 'nl' || params.languageHint === 'en') {
+    form.append('language', params.languageHint);
+  }
+
+  const sttRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: form,
+    signal: AbortSignal.timeout(120_000),
+  });
+
+  if (!sttRes.ok) {
+    const errText = await sttRes.text().catch(() => '');
+    throw new Error(`Groq Whisper ${sttRes.status}: ${errText.slice(0, 220)}`);
+  }
+
+  const sttData = (await sttRes.json()) as {
+    text?: string;
+    language?: string;
+    segments?: Array<{ start?: number; end?: number; text?: string }>;
+  };
+
+  const rawText = (sttData.text || '').trim();
+  const detectedLang = (sttData.language || params.languageHint || 'nl').trim();
+  const rawSegments = Array.isArray(sttData.segments)
+    ? sttData.segments
+        .map((s) => ({
+          start: Math.max(0, Math.round(Number(s.start) || 0)),
+          end: Math.max(1, Math.round(Number(s.end) || (Number(s.start) || 0) + 2)),
+          text: (s.text || '').trim(),
+        }))
+        .filter((s) => s.text.length > 0)
+    : [];
+
+  if (!rawText && rawSegments.length === 0) {
+    return {
+      isSpeechDetected: false,
+      language: detectedLang,
+      topic: '',
+      segments: [],
+    };
+  }
+
+  const baseSegments: DiarizedSegmentOutput[] =
+    rawSegments.length > 0
+      ? rawSegments.map((s) => ({
+          speakerId: 'speaker-1',
+          speakerLabel: 'Spreker 1',
+          voiceProfile: '',
+          startOffsetSec: s.start,
+          endOffsetSec: Math.max(s.start + 1, s.end),
+          text: s.text,
+        }))
+      : [
+          {
+            speakerId: 'speaker-1',
+            speakerLabel: 'Spreker 1',
+            voiceProfile: '',
+            startOffsetSec: 0,
+            endOffsetSec: Math.max(1, params.totalDur),
+            text: rawText,
+          },
+        ];
+
+  if (!params.diarize || baseSegments.length === 0) {
+    return {
+      isSpeechDetected: true,
+      language: detectedLang,
+      topic: '',
+      segments: baseSegments,
+    };
+  }
+
+  // Try post-processing Whisper segments with Llama 3.3 70B on Groq to infer conversational turns + topic
+  try {
+    const timelineText = baseSegments
+      .slice(0, 120)
+      .map((s, idx) => `[${idx}] (${s.startOffsetSec}s-${s.endOffsetSec}s): ${s.text}`)
+      .join('\n');
+    const knownNames = params.knownSpeakers
+      .slice(0, 12)
+      .map((s) => `- id: "${s.id}", naam: "${s.name}"`)
+      .join('\n');
+
+    const chatRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'llama-3.3-70b-versatile',
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Je splitst getranscribeerde Nederlandse/Engelse spraaksegmenten logisch op in sprekerbeurten op basis van vraag-antwoordpatronen, toon en context. Verander de gesproken tekst NIET. Antwoord uitsluitend in geldige JSON met exact de velden: {"topic": string, "turns": [{"index": number, "speakerId": string, "speakerLabel": string}]}.',
+          },
+          {
+            role: 'user',
+            content: [
+              knownNames
+                ? `Bekende sprekernamen (gebruik alleen als ze duidelijk uit de tekst blijken, anders "Spreker 1", "Spreker 2", ...):\n${knownNames}`
+                : 'Label sprekers consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), enz.',
+              'Geef ook een kort onderwerp (2-5 woorden) in "topic".',
+              'Segmenten:',
+              timelineText,
+            ].join('\n\n'),
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(45_000),
+    });
+
+    if (chatRes.ok) {
+      const chatData = (await chatRes.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = chatData.choices?.[0]?.message?.content?.trim() || '{}';
+      const parsedChat = JSON.parse(content) as {
+        topic?: string;
+        turns?: Array<{ index?: number; speakerId?: string; speakerLabel?: string }>;
+      };
+
+      const turnMap = new Map<number, { speakerId: string; speakerLabel: string }>();
+      if (Array.isArray(parsedChat.turns)) {
+        for (const t of parsedChat.turns) {
+          if (typeof t.index === 'number' && t.speakerLabel?.trim()) {
+            turnMap.set(t.index, {
+              speakerId: (t.speakerId || 'speaker-1').trim(),
+              speakerLabel: t.speakerLabel.trim(),
+            });
+          }
+        }
+      }
+
+      const labeledSegments = baseSegments.map((seg, idx) => {
+        const mapped = turnMap.get(idx);
+        if (!mapped) return seg;
+        return {
+          ...seg,
+          speakerId: mapped.speakerId,
+          speakerLabel: mapped.speakerLabel,
+        };
+      });
+
+      return {
+        isSpeechDetected: true,
+        language: detectedLang,
+        topic: typeof parsedChat.topic === 'string' ? parsedChat.topic.trim() : '',
+        segments: labeledSegments,
+      };
+    }
+  } catch (diarizeErr) {
+    console.warn('[groq llama diarization fallback] using plain whisper segments:', diarizeErr);
+  }
+
+  return {
+    isSpeechDetected: true,
+    language: detectedLang,
+    topic: '',
+    segments: baseSegments,
+  };
+}
+
+async function summarizeDayWithGroq(params: {
+  dateLabel: string;
+  formattedTranscript: string;
+}): Promise<{
+  title: string;
+  summary: string;
+  keyPoints: string[];
+  actionItems: string[];
+  topics: string[];
+}> {
+  const apiKey = (process.env.GROQ_API_KEY || '').trim();
+  if (!apiKey) throw new Error('GROQ_API_KEY missing');
+
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: 'llama-3.3-70b-versatile',
+      temperature: 0.2,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content:
+            'Je maakt heldere, beknopte Nederlandse dagoverzichten van opgenomen gesprekken. Gebruik uitsluitend feiten uit het transcript. Antwoord uitsluitend in geldige JSON met velden: {"title": string, "summary": string, "keyPoints": string[], "actionItems": string[], "topics": string[]}.',
+        },
+        {
+          role: 'user',
+          content: `Maak een dagoverzicht voor ${params.dateLabel || 'vandaag'} op basis van dit transcript:\n\n${params.formattedTranscript}`,
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(60_000),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Groq summary ${res.status}: ${errText.slice(0, 220)}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const parsed = JSON.parse(data.choices?.[0]?.message?.content?.trim() || '{}') as {
+    title?: string;
+    summary?: string;
+    keyPoints?: string[];
+    actionItems?: string[];
+    topics?: string[];
+  };
+
+  return {
+    title: parsed.title || `Dagoverzicht ${params.dateLabel || ''}`.trim(),
+    summary: parsed.summary || '',
+    keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints : [],
+    actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
+    topics: Array.isArray(parsed.topics) ? parsed.topics : [],
+  };
 }
 
 // Never cache or index audio/transcript API payloads
@@ -494,8 +927,11 @@ app.post('/api/transcribe', async (req, res) => {
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(500).json({ error: 'Geen GEMINI_API_KEY geconfigureerd op de server.' });
+    if (!hasGeminiKey() && !hasDeepgramKey() && !hasGroqKey()) {
+      res.status(500).json({
+        error:
+          'Geen API-sleutel geconfigureerd op de server. Stel GEMINI_API_KEY, DEEPGRAM_API_KEY of GROQ_API_KEY in via Settings > Secrets.',
+      });
       return;
     }
 
@@ -568,70 +1004,12 @@ app.post('/api/transcribe', async (req, res) => {
     let parsed: Partial<DiarizationResult> | null = null;
     let usedModel = '';
     let usedFallback = false;
+    let lastProviderError: unknown = null;
 
-    try {
-      const result = await createInteractionWithFallback({
-        system_instruction: systemInstruction,
-        input: [
-          {
-            type: 'audio',
-            data: cleanBase64,
-            mime_type: safeMime,
-          },
-          {
-            type: 'text',
-            text: userPrompt,
-          },
-        ],
-        generation_config: {
-          thinking_level: 'low',
-        },
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              isSpeechDetected: { type: 'boolean' },
-              language: { type: 'string' },
-              topic: { type: 'string' },
-              segments: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    speakerId: { type: 'string' },
-                    speakerLabel: { type: 'string' },
-                    voiceProfile: { type: 'string' },
-                    startOffsetSec: { type: 'number' },
-                    endOffsetSec: { type: 'number' },
-                    text: { type: 'string' },
-                  },
-                  required: ['speakerId', 'speakerLabel', 'startOffsetSec', 'endOffsetSec', 'text'],
-                },
-              },
-            },
-            required: ['isSpeechDetected', 'language', 'topic', 'segments'],
-          },
-        },
-      });
-      usedModel = result.usedModel;
-      usedFallback = result.usedFallback;
-      parsed = JSON.parse(result.interaction.output_text?.trim() || '{}') as Partial<DiarizationResult>;
-    } catch (primaryCascadeErr) {
-      if (!isRetryableModelError(primaryCascadeErr) || isModelInCooldown(TRANSCRIBE_AUDIO_MODEL)) {
-        throw primaryCascadeErr;
-      }
-      console.warn(
-        `[gemini fallback] General models exhausted — trying ${TRANSCRIBE_AUDIO_MODEL} (v1beta)`
-      );
+    if (hasGeminiKey()) {
       try {
-        const audioPrompt = diarize
-          ? `Transcribeer deze audio woordelijk in ${langLabel}. Zet bij elke stemwisseling de spreker ervoor als "[Spreker 1]: tekst" en "[Spreker 2]: tekst". Als er geen spraak is, antwoord uitsluitend [GEEN_SPRAAK].`
-          : `Transcribeer deze audio woordelijk in ${langLabel}. Als er geen spraak is, antwoord uitsluitend [GEEN_SPRAAK].`;
-        const audioInteraction = (await audioAi.interactions.create({
-          model: TRANSCRIBE_AUDIO_MODEL,
+        const result = await createInteractionWithFallback({
+          system_instruction: systemInstruction,
           input: [
             {
               type: 'audio',
@@ -640,29 +1018,135 @@ app.post('/api/transcribe', async (req, res) => {
             },
             {
               type: 'text',
-              text: audioPrompt,
+              text: userPrompt,
             },
           ],
+          generation_config: {
+            thinking_level: 'low',
+          },
           store: false,
-        } as never)) as { output_text?: string };
-        const fallbackSegments = parseTranscribeModelText(
-          audioInteraction.output_text || '',
-          totalDur,
-          Array.isArray(knownSpeakers) ? knownSpeakers : []
-        );
-        usedModel = TRANSCRIBE_AUDIO_MODEL;
-        usedFallback = true;
-        parsed = {
-          isSpeechDetected: fallbackSegments.length > 0,
-          language: languageHint,
-          topic: '',
-          segments: fallbackSegments,
-        };
-      } catch (audioErr) {
-        const info = extractGeminiError(audioErr);
-        markModelCooldown(TRANSCRIBE_AUDIO_MODEL, info.quotaType);
-        throw audioErr;
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                isSpeechDetected: { type: 'boolean' },
+                language: { type: 'string' },
+                topic: { type: 'string' },
+                segments: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      speakerId: { type: 'string' },
+                      speakerLabel: { type: 'string' },
+                      voiceProfile: { type: 'string' },
+                      startOffsetSec: { type: 'number' },
+                      endOffsetSec: { type: 'number' },
+                      text: { type: 'string' },
+                    },
+                    required: ['speakerId', 'speakerLabel', 'startOffsetSec', 'endOffsetSec', 'text'],
+                  },
+                },
+              },
+              required: ['isSpeechDetected', 'language', 'topic', 'segments'],
+            },
+          },
+        });
+        usedModel = result.usedModel;
+        usedFallback = result.usedFallback;
+        parsed = JSON.parse(result.interaction.output_text?.trim() || '{}') as Partial<DiarizationResult>;
+      } catch (primaryCascadeErr) {
+        lastProviderError = primaryCascadeErr;
+        if (!isRetryableModelError(primaryCascadeErr)) {
+          throw primaryCascadeErr;
+        }
+        if (!isModelInCooldown(TRANSCRIBE_AUDIO_MODEL)) {
+          console.warn(
+            `[gemini fallback] General models exhausted — trying ${TRANSCRIBE_AUDIO_MODEL} (v1beta)`
+          );
+          try {
+            const audioPrompt = diarize
+              ? `Transcribeer deze audio woordelijk in ${langLabel}. Zet bij elke stemwisseling de spreker ervoor als "[Spreker 1]: tekst" en "[Spreker 2]: tekst". Als er geen spraak is, antwoord uitsluitend [GEEN_SPRAAK].`
+              : `Transcribeer deze audio woordelijk in ${langLabel}. Als er geen spraak is, antwoord uitsluitend [GEEN_SPRAAK].`;
+            const audioInteraction = (await audioAi.interactions.create({
+              model: TRANSCRIBE_AUDIO_MODEL,
+              input: [
+                {
+                  type: 'audio',
+                  data: cleanBase64,
+                  mime_type: safeMime,
+                },
+                {
+                  type: 'text',
+                  text: audioPrompt,
+                },
+              ],
+              store: false,
+            } as never)) as { output_text?: string };
+            const fallbackSegments = parseTranscribeModelText(
+              audioInteraction.output_text || '',
+              totalDur,
+              Array.isArray(knownSpeakers) ? knownSpeakers : []
+            );
+            usedModel = TRANSCRIBE_AUDIO_MODEL;
+            usedFallback = true;
+            parsed = {
+              isSpeechDetected: fallbackSegments.length > 0,
+              language: languageHint,
+              topic: '',
+              segments: fallbackSegments,
+            };
+          } catch (audioErr) {
+            lastProviderError = audioErr;
+            const info = extractGeminiError(audioErr);
+            markModelCooldown(TRANSCRIBE_AUDIO_MODEL, info.quotaType);
+            console.warn(`[gemini fallback] ${TRANSCRIBE_AUDIO_MODEL} failed — checking Deepgram/Groq`);
+          }
+        }
       }
+    }
+
+    if (!parsed && hasDeepgramKey()) {
+      console.warn('[transcription fallback] Trying Deepgram Nova-2');
+      try {
+        parsed = await transcribeWithDeepgram({
+          cleanBase64,
+          safeMime,
+          totalDur,
+          languageHint,
+          diarize,
+        });
+        usedModel = 'deepgram-nova-2';
+        usedFallback = hasGeminiKey();
+      } catch (dgErr) {
+        lastProviderError = dgErr;
+        console.warn('[transcription fallback] Deepgram failed — checking Groq:', dgErr);
+      }
+    }
+
+    if (!parsed && hasGroqKey()) {
+      console.warn('[transcription fallback] Trying Groq Whisper + Llama');
+      try {
+        parsed = await transcribeWithGroq({
+          cleanBase64,
+          safeMime,
+          totalDur,
+          languageHint,
+          diarize,
+          knownSpeakers: Array.isArray(knownSpeakers) ? knownSpeakers : [],
+        });
+        usedModel = 'groq-whisper-large-v3-turbo';
+        usedFallback = hasGeminiKey() || hasDeepgramKey();
+      } catch (groqErr) {
+        lastProviderError = groqErr;
+        console.warn('[transcription fallback] Groq failed:', groqErr);
+      }
+    }
+
+    if (!parsed) {
+      throw lastProviderError ?? new Error('RESOURCE_EXHAUSTED: RequestsPerDay limit reached across all models');
     }
 
     const rawSegments = Array.isArray(parsed?.segments) ? parsed.segments : [];
@@ -720,8 +1204,8 @@ app.post('/api/summarize-day', async (req, res) => {
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(500).json({ error: 'Geen GEMINI_API_KEY geconfigureerd op de server.' });
+    if (!hasGeminiKey() && !hasGroqKey()) {
+      res.status(500).json({ error: 'Geen GEMINI_API_KEY of GROQ_API_KEY geconfigureerd op de server.' });
       return;
     }
 
@@ -730,39 +1214,71 @@ app.post('/api/summarize-day', async (req, res) => {
       .map((line) => `[${line.time}] ${line.speaker}: ${line.text}`)
       .join('\n');
 
-    const { interaction } = await createInteractionWithFallback({
-      system_instruction:
-        'Je maakt heldere, beknopte Nederlandse dagoverzichten van opgenomen gesprekken. Gebruik uitsluitend feiten uit het transcript.',
-      input: `Maak een dagoverzicht voor ${dateLabel || 'vandaag'} op basis van dit transcript:\n\n${formatted}`,
-      generation_config: {
-        thinking_level: 'low',
-      },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            title: { type: 'string' },
-            summary: { type: 'string' },
-            keyPoints: { type: 'array', items: { type: 'string' } },
-            actionItems: { type: 'array', items: { type: 'string' } },
-            topics: { type: 'array', items: { type: 'string' } },
-          },
-          required: ['title', 'summary', 'keyPoints', 'actionItems', 'topics'],
-        },
-      },
-    });
+    let summaryPayload: {
+      title: string;
+      summary: string;
+      keyPoints: string[];
+      actionItems: string[];
+      topics: string[];
+    } | null = null;
+    let lastSummaryErr: unknown = null;
 
-    const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
-    res.json({
-      title: parsed.title || `Dagoverzicht ${dateLabel || ''}`.trim(),
-      summary: parsed.summary || '',
-      keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints : [],
-      actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
-      topics: Array.isArray(parsed.topics) ? parsed.topics : [],
-    });
+    if (hasGeminiKey()) {
+      try {
+        const { interaction } = await createInteractionWithFallback({
+          system_instruction:
+            'Je maakt heldere, beknopte Nederlandse dagoverzichten van opgenomen gesprekken. Gebruik uitsluitend feiten uit het transcript.',
+          input: `Maak een dagoverzicht voor ${dateLabel || 'vandaag'} op basis van dit transcript:\n\n${formatted}`,
+          generation_config: {
+            thinking_level: 'low',
+          },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                summary: { type: 'string' },
+                keyPoints: { type: 'array', items: { type: 'string' } },
+                actionItems: { type: 'array', items: { type: 'string' } },
+                topics: { type: 'array', items: { type: 'string' } },
+              },
+              required: ['title', 'summary', 'keyPoints', 'actionItems', 'topics'],
+            },
+          },
+        });
+
+        const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+        summaryPayload = {
+          title: parsed.title || `Dagoverzicht ${dateLabel || ''}`.trim(),
+          summary: parsed.summary || '',
+          keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints : [],
+          actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
+          topics: Array.isArray(parsed.topics) ? parsed.topics : [],
+        };
+      } catch (err) {
+        lastSummaryErr = err;
+        if (!isRetryableModelError(err) || !hasGroqKey()) {
+          throw err;
+        }
+        console.warn('[summarize-day fallback] Gemini exhausted — trying Groq Llama');
+      }
+    }
+
+    if (!summaryPayload && hasGroqKey()) {
+      summaryPayload = await summarizeDayWithGroq({
+        dateLabel: dateLabel || 'vandaag',
+        formattedTranscript: formatted,
+      });
+    }
+
+    if (!summaryPayload) {
+      throw lastSummaryErr ?? new Error('RESOURCE_EXHAUSTED: Kon geen dagoverzicht genereren');
+    }
+
+    res.json(summaryPayload);
   } catch (err) {
     console.error('[summarize-day error]', err);
     const { status, message } = extractGeminiError(err);
