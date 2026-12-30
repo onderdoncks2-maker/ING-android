@@ -129,6 +129,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -174,6 +175,41 @@ class MainActivity : FragmentActivity() {
                 DaglogScreen(archive = archive)
             }
         }
+    }
+
+    @Deprecated("Fallback for devices/activities requiring 16-bit request codes")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != Activity.RESULT_OK || data == null) return
+        when (requestCode) {
+            REQ_PICK_BACKUP_TREE -> {
+                data.data?.let { uri ->
+                    folderPickerResults.value = System.nanoTime() to uri
+                }
+            }
+            REQ_PICK_AUDIO_FILES -> {
+                val picked = mutableListOf<Uri>()
+                val clip = data.clipData
+                if (clip != null) {
+                    for (i in 0 until clip.itemCount) {
+                        clip.getItemAt(i).uri?.let { picked.add(it) }
+                    }
+                } else {
+                    data.data?.let { picked.add(it) }
+                }
+                if (picked.isNotEmpty()) {
+                    audioPickerResults.value = System.nanoTime() to picked
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val REQ_PICK_BACKUP_TREE = 4101
+        const val REQ_PICK_AUDIO_FILES = 4102
+        val folderPickerResults = MutableStateFlow<Pair<Long, Uri>?>(null)
+        val audioPickerResults = MutableStateFlow<Pair<Long, List<Uri>>?>(null)
     }
 }
 
@@ -266,11 +302,11 @@ private fun DaglogScreen(archive: LocalArchive) {
         handlePickedBackupTreeUri(uri)
     }
 
-    val fallbackFolderPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            handlePickedBackupTreeUri(result.data?.data)
+    val legacyFolderResult by MainActivity.folderPickerResults.collectAsState()
+    LaunchedEffect(legacyFolderResult) {
+        legacyFolderResult?.let { (_, uri) ->
+            MainActivity.folderPickerResults.value = null
+            handlePickedBackupTreeUri(uri)
         }
     }
 
@@ -288,7 +324,10 @@ private fun DaglogScreen(archive: LocalArchive) {
                             Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
                     )
                 }
-                fallbackFolderPickerLauncher.launch(intent)
+                val activity = context as? Activity
+                    ?: throw IllegalStateException("Geen actieve Activity")
+                @Suppress("DEPRECATION")
+                activity.startActivityForResult(intent, MainActivity.REQ_PICK_BACKUP_TREE)
             }.onFailure { err ->
                 val detail = (err.message ?: firstErr.message ?: err.javaClass.simpleName).take(80)
                 backupFeedback = "Kon mapkiezer niet openen ($detail)."
@@ -299,6 +338,11 @@ private fun DaglogScreen(archive: LocalArchive) {
 
     LaunchedEffect(Unit) {
         refreshHeaderLocation()
+        if (archive.loadQueue().size >= 2) {
+            withContext(Dispatchers.IO) {
+                runCatching { AudioMerger.compactQueue(archive) }
+            }
+        }
         runBackupSyncAndRestore(showFeedback = false)
     }
 
@@ -970,21 +1014,11 @@ private fun RecordTab(
         handlePickedAudioUris(uris)
     }
 
-    val fallbackImportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val data = result.data
-            val picked = mutableListOf<Uri>()
-            val clip = data?.clipData
-            if (clip != null) {
-                for (i in 0 until clip.itemCount) {
-                    clip.getItemAt(i).uri?.let { picked.add(it) }
-                }
-            } else {
-                data?.data?.let { picked.add(it) }
-            }
-            handlePickedAudioUris(picked)
+    val legacyAudioResult by MainActivity.audioPickerResults.collectAsState()
+    LaunchedEffect(legacyAudioResult) {
+        legacyAudioResult?.let { (_, uris) ->
+            MainActivity.audioPickerResults.value = null
+            handlePickedAudioUris(uris)
         }
     }
 
@@ -992,6 +1026,7 @@ private fun RecordTab(
         runCatching {
             importLauncher.launch(arrayOf("audio/*"))
         }.onFailure { firstErr ->
+            val activity = context as? Activity
             val openedDoc = runCatching {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
@@ -999,7 +1034,11 @@ private fun RecordTab(
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                fallbackImportLauncher.launch(intent)
+                @Suppress("DEPRECATION")
+                (activity ?: throw IllegalStateException("Geen Activity")).startActivityForResult(
+                    intent,
+                    MainActivity.REQ_PICK_AUDIO_FILES
+                )
                 true
             }.getOrDefault(false)
             if (!openedDoc) {
@@ -1010,7 +1049,11 @@ private fun RecordTab(
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    fallbackImportLauncher.launch(Intent.createChooser(getContent, "Kies audiobestand"))
+                    @Suppress("DEPRECATION")
+                    (activity ?: throw IllegalStateException("Geen Activity")).startActivityForResult(
+                        Intent.createChooser(getContent, "Kies audiobestand"),
+                        MainActivity.REQ_PICK_AUDIO_FILES
+                    )
                 }.onFailure { err ->
                     val detail = (err.message ?: firstErr.message ?: err.javaClass.simpleName).take(80)
                     importFeedback = "Kon bestandskiezer niet openen ($detail)."
@@ -1248,28 +1291,11 @@ private fun RecordTab(
                     "Wachtrij verwerken (${snapshot.queueCount})"
                 }
                 Spacer(modifier = Modifier.height(20.dp))
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Button(
+                    onClick = onFlushQueue,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
                 ) {
-                    if (snapshot.queueCount >= 3) {
-                        Button(
-                            onClick = onCompactQueue,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
-                        ) {
-                            Text("Bundel & verwerk wachtrij (${snapshot.queueCount})")
-                        }
-                        OutlinedButton(onClick = onFlushQueue) {
-                            Text(if (hasFailed) "Mislukte opnieuw proberen" else "Wachtrij nu verwerken")
-                        }
-                    } else {
-                        Button(
-                            onClick = onFlushQueue,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
-                        ) {
-                            Text(actionLabel)
-                        }
-                    }
+                    Text(actionLabel)
                 }
             }
         }
@@ -2681,21 +2707,11 @@ private fun FilesAndSettingsTab(
         handlePickedAudioUris(uris)
     }
 
-    val fallbackImportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val data = result.data
-            val picked = mutableListOf<Uri>()
-            val clip = data?.clipData
-            if (clip != null) {
-                for (i in 0 until clip.itemCount) {
-                    clip.getItemAt(i).uri?.let { picked.add(it) }
-                }
-            } else {
-                data?.data?.let { picked.add(it) }
-            }
-            handlePickedAudioUris(picked)
+    val legacyAudioResult by MainActivity.audioPickerResults.collectAsState()
+    LaunchedEffect(legacyAudioResult) {
+        legacyAudioResult?.let { (_, uris) ->
+            MainActivity.audioPickerResults.value = null
+            handlePickedAudioUris(uris)
         }
     }
 
@@ -2703,6 +2719,7 @@ private fun FilesAndSettingsTab(
         runCatching {
             importLauncher.launch(arrayOf("audio/*"))
         }.onFailure { firstErr ->
+            val activity = context as? Activity
             val openedDoc = runCatching {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
@@ -2710,7 +2727,11 @@ private fun FilesAndSettingsTab(
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                fallbackImportLauncher.launch(intent)
+                @Suppress("DEPRECATION")
+                (activity ?: throw IllegalStateException("Geen Activity")).startActivityForResult(
+                    intent,
+                    MainActivity.REQ_PICK_AUDIO_FILES
+                )
                 true
             }.getOrDefault(false)
             if (!openedDoc) {
@@ -2721,7 +2742,11 @@ private fun FilesAndSettingsTab(
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    fallbackImportLauncher.launch(Intent.createChooser(getContent, "Kies audiobestand"))
+                    @Suppress("DEPRECATION")
+                    (activity ?: throw IllegalStateException("Geen Activity")).startActivityForResult(
+                        Intent.createChooser(getContent, "Kies audiobestand"),
+                        MainActivity.REQ_PICK_AUDIO_FILES
+                    )
                 }.onFailure { err ->
                     val detail = (err.message ?: firstErr.message ?: err.javaClass.simpleName).take(80)
                     importFeedback = "Kon bestandskiezer niet openen ($detail)."
@@ -3141,24 +3166,17 @@ private fun FilesAndSettingsTab(
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Staan er veel kleine blokken in de wachtrij door eerdere rate-limits? Tik op 'Bundel & verwerk' om ze automatisch samen te voegen tot blokken van ~10 min zodat ze snel uitgeschreven worden.",
+                            text = "Meerdere blokken in de wachtrij worden automatisch samengevoegd tot blokken van max. 15 min voordat ze worden verwerkt.",
                             fontSize = 12.sp,
                             color = MutedZinc
                         )
                         Spacer(modifier = Modifier.height(10.dp))
-                        if (queueCount >= 3) {
-                            Button(
-                                onClick = onCompactQueue,
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Bundel & verwerk wachtrij ($queueCount)")
-                            }
-                            Spacer(modifier = Modifier.height(6.dp))
-                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = onRetryFailedQueue) {
-                                Text(if (hasFailedItem) "Mislukte opnieuw" else "Verwerk nu", fontSize = 12.sp)
+                            Button(
+                                onClick = onRetryFailedQueue,
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
+                            ) {
+                                Text(if (hasFailedItem) "Wachtrij opnieuw verwerken" else "Verwerk wachtrij", fontSize = 12.sp)
                             }
                             if (confirmClearQ) {
                                 Button(

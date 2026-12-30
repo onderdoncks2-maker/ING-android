@@ -69,7 +69,7 @@ import {
   saveClipToDirectory,
   type DirectoryHandleLike,
 } from './lib/audioArchive';
-import { prepareImportedAudioFile } from './lib/audioSplit';
+import { mergeAudioBlobsToWav, prepareImportedAudioFile } from './lib/audioSplit';
 import { captureLocationInfo } from './lib/location';
 
 function makeId(prefix: string): string {
@@ -361,11 +361,12 @@ export default function App() {
     setPendingHourExports((prev) => prev.filter((hk) => !readyHours.includes(hk)));
   }, [pendingHourExports, queue, showNotice]);
 
-  // Sequential queue processor with 10s gap between requests and 30s retry on HTTP 429
+  // Sequential queue processor: automatically bundles small queued clips before transcribing
   useEffect(() => {
     if (!hydrated || !isOnline || processingRef.current || retryTimerRef.current !== null) return;
 
-    const nextChunk = queue.find((item) => item.status === 'queued');
+    const queuedItems = queue.filter((item) => item.status === 'queued');
+    const nextChunk = queuedItems[0];
     if (!nextChunk) return;
 
     const minGapMs = 25_000;
@@ -384,28 +385,85 @@ export default function App() {
 
     setQueueWaitNotice(null);
     processingRef.current = true;
-    const processingItem: PendingChunk = {
-      ...nextChunk,
-      status: 'processing',
-      attempts: nextChunk.attempts + 1,
-    };
-
-    setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? processingItem : item)));
-    void savePendingChunk(processingItem);
 
     (async () => {
+      let processingItem: PendingChunk = {
+        ...nextChunk,
+        status: 'processing',
+        attempts: nextChunk.attempts + 1,
+      };
+
       try {
+        if (queuedItems.length >= 2 && nextChunk.durationSec < 600) {
+          const batch: PendingChunk[] = [nextChunk];
+          let batchDur = nextChunk.durationSec;
+          const firstStartMs = new Date(nextChunk.startTimeIso).getTime();
+
+          for (let i = 1; i < queuedItems.length; i++) {
+            const cand = queuedItems[i];
+            if (cand.durationSec >= 600) break;
+            const sameHour = cand.hourKey === nextChunk.hourKey;
+            const sameDayClose =
+              cand.dateKey === nextChunk.dateKey &&
+              Math.abs(new Date(cand.startTimeIso).getTime() - firstStartMs) <= 20 * 60_000;
+            if (!(sameHour || sameDayClose)) break;
+            if (batchDur + cand.durationSec > 660) break;
+            batch.push(cand);
+            batchDur += cand.durationSec;
+          }
+
+          if (batch.length >= 2) {
+            try {
+              const merged = await mergeAudioBlobsToWav(batch.map((b) => b.blob));
+              if (merged) {
+                const bundledItem: PendingChunk = {
+                  id: makeId('bundle'),
+                  dateKey: batch[0].dateKey,
+                  hourKey: batch[0].hourKey,
+                  startTimeIso: batch[0].startTimeIso,
+                  durationSec: merged.durationSec,
+                  mimeType: merged.mimeType,
+                  blob: merged.blob,
+                  status: 'processing',
+                  attempts: 1,
+                  source: batch[0].source,
+                  locationLabel: batch[0].locationLabel,
+                  latitude: batch[0].latitude,
+                  longitude: batch[0].longitude,
+                };
+                const batchIds = new Set(batch.map((b) => b.id));
+                await savePendingChunk(bundledItem);
+                await Promise.all(batch.map((b) => removePendingChunk(b.id)));
+                processingItem = bundledItem;
+                setQueue((prev) =>
+                  [bundledItem, ...prev.filter((item) => !batchIds.has(item.id))].sort((a, b) =>
+                    a.startTimeIso.localeCompare(b.startTimeIso)
+                  )
+                );
+                showNotice(`Wachtrij automatisch samengevoegd (${batch.length} → 1 blok)`);
+              }
+            } catch {
+              // Fall back to single-chunk processing if browser fails to decode/merge
+            }
+          }
+        }
+
+        if (processingItem.id === nextChunk.id) {
+          setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? processingItem : item)));
+          await savePendingChunk(processingItem);
+        }
+
         const result = await transcribeAudioChunk({
-          blob: nextChunk.blob,
-          mimeType: nextChunk.mimeType,
-          durationSec: nextChunk.durationSec,
+          blob: processingItem.blob,
+          mimeType: processingItem.mimeType,
+          durationSec: processingItem.durationSec,
           knownSpeakers: speakersRef.current,
           languageHint: settingsRef.current.languageHint,
           diarize: settingsRef.current.diarize,
         });
 
-        await removePendingChunk(nextChunk.id);
-        setQueue((prev) => prev.filter((item) => item.id !== nextChunk.id));
+        await removePendingChunk(processingItem.id);
+        setQueue((prev) => prev.filter((item) => item.id !== processingItem.id));
 
         if (!result.isSpeechDetected || result.segments.length === 0) {
           showNotice('Geen spraak gehoord in laatste blok');
@@ -414,7 +472,7 @@ export default function App() {
 
         const currentSpeakers = [...speakersRef.current];
         const newSpeakersToSave: SpeakerProfile[] = [];
-        const baseStartMs = new Date(nextChunk.startTimeIso).getTime();
+        const baseStartMs = new Date(processingItem.startTimeIso).getTime();
 
         const resolvedSegments: TranscriptSegment[] = result.segments.map((seg, idx) => {
           const rawId = seg.speakerId.trim() || 'speaker-1';
@@ -431,7 +489,7 @@ export default function App() {
               name: rawLabel,
               color,
               voiceProfile: seg.voiceProfile || '',
-              createdAt: nextChunk.startTimeIso,
+              createdAt: processingItem.startTimeIso,
             };
             currentSpeakers.push(speaker);
             newSpeakersToSave.push(speaker);
@@ -446,13 +504,13 @@ export default function App() {
           const offsetEndSec = Math.max(offsetStartSec + 1, Number(seg.endOffsetSec) || offsetStartSec + 2);
           const startIso = new Date(baseStartMs + offsetStartSec * 1000).toISOString();
           const endIso = new Date(baseStartMs + offsetEndSec * 1000).toISOString();
-          const segHourKey = nextChunk.hourKey || getLocalHourKey(startIso);
+          const segHourKey = getLocalHourKey(startIso) || processingItem.hourKey;
 
           return {
             id: makeId(`seg-${idx}`),
             dateKey: getLocalDateKey(startIso),
             hourKey: segHourKey,
-            chunkId: nextChunk.id,
+            chunkId: processingItem.id,
             speakerId: speaker.id,
             startTimeIso: startIso,
             endTimeIso: endIso,
@@ -461,11 +519,11 @@ export default function App() {
             durationSec: Math.max(1, offsetEndSec - offsetStartSec),
             text: seg.text,
             topic: idx === 0 && result.topic ? result.topic : undefined,
-            source: nextChunk.source,
+            source: processingItem.source,
             language: result.language,
-            locationLabel: nextChunk.locationLabel,
-            latitude: nextChunk.latitude,
-            longitude: nextChunk.longitude,
+            locationLabel: processingItem.locationLabel,
+            latitude: processingItem.latitude,
+            longitude: processingItem.longitude,
           };
         });
 
@@ -479,7 +537,7 @@ export default function App() {
         setSegments((prev) =>
           [...prev, ...resolvedSegments].sort((a, b) => a.startTimeIso.localeCompare(b.startTimeIso))
         );
-        setSelectedDate(resolvedSegments[0]?.dateKey || nextChunk.dateKey);
+        setSelectedDate(resolvedSegments[0]?.dateKey || processingItem.dateKey);
 
         const handle = autoSaveHandleRef.current;
         if (handle) {
@@ -500,14 +558,14 @@ export default function App() {
           if (err.quotaType === 'daily') {
             const dailyMsg =
               err.message ||
-              'Daglimiet (429) van de gratis Gemini API bereikt. Wacht tot morgen of gebruik een betaalde API-sleutel.';
+              'Daglimiet (429) van alle gratis Gemini-modellen bereikt. Wacht tot morgen of gebruik een betaalde API-sleutel.';
             const errored: PendingChunk = {
               ...processingItem,
               status: 'error',
               errorMessage: dailyMsg,
             };
             await savePendingChunk(errored);
-            setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? errored : item)));
+            setQueue((prev) => prev.map((item) => (item.id === processingItem.id ? errored : item)));
             setQueueWaitNotice('Daglimiet bereikt — wachtrij gepauzeerd');
             setErrorMessage(dailyMsg);
             return;
@@ -521,7 +579,7 @@ export default function App() {
             errorMessage: `Limiet bereikt (429) — herprobeert automatisch over ${backoffSec}s`,
           };
           await savePendingChunk(retryItem);
-          setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? retryItem : item)));
+          setQueue((prev) => prev.map((item) => (item.id === processingItem.id ? retryItem : item)));
           setQueueWaitNotice(
             `Limiet bereikt (429) — herprobeert automatisch over ${backoffSec}s (poging ${processingItem.attempts})`
           );
@@ -542,7 +600,7 @@ export default function App() {
           errorMessage: msg,
         };
         await savePendingChunk(errored);
-        setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? errored : item)));
+        setQueue((prev) => prev.map((item) => (item.id === processingItem.id ? errored : item)));
         setErrorMessage(msg);
       } finally {
         lastTranscribeFinishedAtRef.current = Date.now();

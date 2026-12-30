@@ -79,17 +79,21 @@ object AudioMerger {
             val isM4a = file.name.lowercase(Locale.ROOT).endsWith(".m4a")
             val isSmall = job.durationSec < SMALL_CLIP_THRESHOLD_SEC
             val sameHour = batch.isEmpty() || batch.first().hourKey == job.hourKey
+            val sameDayClose = batch.isEmpty() || (
+                batch.first().dateKey == job.dateKey &&
+                    kotlin.math.abs(parseIsoMs(job.startTimeIso) - parseIsoMs(batch.first().startTimeIso)) <= 20 * 60_000L
+                )
             val fitsDuration = batchDuration + job.durationSec <= MAX_GROUP_DURATION_SEC
 
             if (isM4a && isSmall) {
-                if (!sameHour || !fitsDuration) {
+                if (!(sameHour || sameDayClose) || !fitsDuration) {
                     flushBatch()
                 }
                 batch.add(job)
                 batchDuration += job.durationSec
             } else {
                 flushBatch()
-                resultJobs.add(job.copy(attempts = 0, lastError = ""))
+                resultJobs.add(job)
             }
         }
         flushBatch()
@@ -236,6 +240,23 @@ object AudioMerger {
             )
             archive.enqueueJob(job)
             job
+        }
+    }
+
+    private fun parseIsoMs(iso: String): Long {
+        if (iso.isBlank()) return 0L
+        return runCatching {
+            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
+            fmt.parse(iso)?.time ?: 0L
+        }.getOrElse {
+            runCatching {
+                val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                    timeZone = java.util.TimeZone.getTimeZone("UTC")
+                }
+                fmt.parse(iso)?.time ?: 0L
+            }.getOrDefault(0L)
         }
     }
 

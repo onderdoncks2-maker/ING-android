@@ -17,6 +17,13 @@ const ai = new GoogleGenAI({
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
 
+// Dedicated v1beta client for gemini-3.5-transcribe audio fallback
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
 interface KnownSpeakerInput {
   id: string;
   name: string;
@@ -100,7 +107,7 @@ function extractGeminiError(err: unknown): GeminiErrorInfo {
         quotaType: 'daily',
         retryAfterSec: 300,
         message:
-          'Daglimiet (429) van de gratis Gemini API bereikt. Wacht tot de daglimiet reset of stel een betaalde GEMINI_API_KEY in via Settings > Secrets.',
+          'Daglimiet (429) van alle gratis Gemini-modellen bereikt. Wacht tot morgen of stel een betaalde GEMINI_API_KEY in via Settings > Secrets.',
       };
     }
     return {
@@ -122,41 +129,114 @@ function extractGeminiError(err: unknown): GeminiErrorInfo {
   };
 }
 
-const PRIMARY_MODEL = 'gemini-helium';
-const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
-let primaryDailyCooldownUntilMs = 0;
-const PRIMARY_DAILY_COOLDOWN_MS = 60 * 60 * 1000;
+const FREE_FALLBACK_MODELS = [
+  'gemini-helium',
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+] as const;
+const TRANSCRIBE_AUDIO_MODEL = 'gemini-3.5-transcribe';
+const modelDailyCooldownUntilMs = new Map<string, number>();
+const MODEL_DAILY_COOLDOWN_MS = 60 * 60 * 1000;
+
+function isModelInCooldown(model: string): boolean {
+  const until = modelDailyCooldownUntilMs.get(model) ?? 0;
+  return Date.now() < until;
+}
+
+function markModelCooldown(model: string, quotaType?: string): void {
+  if (quotaType === 'daily') {
+    modelDailyCooldownUntilMs.set(model, Date.now() + MODEL_DAILY_COOLDOWN_MS);
+  }
+}
+
+function isRetryableModelError(err: unknown): boolean {
+  const info = extractGeminiError(err);
+  if (info.status === 403) return false;
+  if (info.status === 429) return true;
+  const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    raw.includes('404') ||
+    raw.includes('not_found') ||
+    raw.includes('503') ||
+    raw.includes('unavailable') ||
+    raw.includes('overloaded')
+  );
+}
 
 async function createInteractionWithFallback(
   params: Record<string, unknown>
 ): Promise<{ interaction: { output_text?: string }; usedModel: string; usedFallback: boolean }> {
-  const skipPrimary = Date.now() < primaryDailyCooldownUntilMs;
-  if (!skipPrimary) {
+  let lastErr: unknown = null;
+
+  for (let i = 0; i < FREE_FALLBACK_MODELS.length; i++) {
+    const model = FREE_FALLBACK_MODELS[i];
+    if (isModelInCooldown(model)) continue;
+
     try {
       const interaction = (await ai.interactions.create({
         ...params,
-        model: PRIMARY_MODEL,
+        model,
         stream: false,
       } as never)) as { output_text?: string };
-      return { interaction, usedModel: PRIMARY_MODEL, usedFallback: false };
+      return { interaction, usedModel: model, usedFallback: i > 0 };
     } catch (err) {
+      lastErr = err;
       const info = extractGeminiError(err);
-      if (info.status !== 429) throw err;
-      if (info.quotaType === 'daily') {
-        primaryDailyCooldownUntilMs = Date.now() + PRIMARY_DAILY_COOLDOWN_MS;
-      }
+      if (!isRetryableModelError(err)) throw err;
+      markModelCooldown(model, info.quotaType);
       console.warn(
-        `[gemini fallback] ${PRIMARY_MODEL} hit ${info.quotaType ?? 'rate'} 429 — retrying with ${FALLBACK_MODEL}`
+        `[gemini fallback] ${model} failed (${info.status}${info.quotaType ? `/${info.quotaType}` : ''}) — trying next free model`
       );
     }
   }
 
-  const interaction = (await ai.interactions.create({
-    ...params,
-    model: FALLBACK_MODEL,
-    stream: false,
-  } as never)) as { output_text?: string };
-  return { interaction, usedModel: FALLBACK_MODEL, usedFallback: true };
+  throw lastErr ?? new Error('RESOURCE_EXHAUSTED: RequestsPerDay limit reached across all free models');
+}
+
+function parseTranscribeModelText(
+  rawText: string,
+  totalDur: number,
+  knownSpeakers: KnownSpeakerInput[]
+): DiarizedSegmentOutput[] {
+  const cleaned = rawText.trim();
+  if (!cleaned || cleaned.includes('[GEEN_SPRAAK]')) return [];
+
+  const knownMap = new Map<string, KnownSpeakerInput>();
+  for (const s of knownSpeakers) {
+    if (s.name) knownMap.set(s.name.trim().toLowerCase(), s);
+  }
+
+  const lines = cleaned
+    .split(/\r?\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const parsedLines: Array<{ speakerId: string; speakerLabel: string; text: string }> = [];
+  for (const line of lines) {
+    const match = line.match(/^\[?((?:Spreker|Speaker)\s*\d+|[^:\]\n]{2,28})\]?\s*:\s*(.+)$/i);
+    if (match) {
+      const label = match[1].trim();
+      const text = match[2].trim();
+      if (!text) continue;
+      const known = knownMap.get(label.toLowerCase());
+      const numMatch = label.match(/^spreker\s*(\d+)$/i);
+      const speakerId = known?.id || (numMatch ? `speaker-${numMatch[1]}` : 'speaker-1');
+      parsedLines.push({ speakerId, speakerLabel: known?.name || label, text });
+    } else {
+      parsedLines.push({ speakerId: 'speaker-1', speakerLabel: 'Spreker 1', text: line });
+    }
+  }
+
+  if (parsedLines.length === 0) return [];
+  const step = Math.max(1, totalDur / parsedLines.length);
+  return parsedLines.map((item, idx) => ({
+    speakerId: item.speakerId,
+    speakerLabel: item.speakerLabel,
+    voiceProfile: '',
+    startOffsetSec: Math.round(idx * step),
+    endOffsetSec: Math.max(Math.round(idx * step) + 1, Math.round((idx + 1) * step)),
+    text: item.text,
+  }));
 }
 
 // Never cache or index audio/transcript API payloads
@@ -485,58 +565,110 @@ app.post('/api/transcribe', async (req, res) => {
         ].join('\n\n')
       : `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel} in één segment met speakerId "speaker-1" en speakerLabel "Spreker 1".`;
 
-    const { interaction, usedModel, usedFallback } = await createInteractionWithFallback({
-      system_instruction: systemInstruction,
-      input: [
-        {
-          type: 'audio',
-          data: cleanBase64,
-          mime_type: safeMime,
+    let parsed: Partial<DiarizationResult> | null = null;
+    let usedModel = '';
+    let usedFallback = false;
+
+    try {
+      const result = await createInteractionWithFallback({
+        system_instruction: systemInstruction,
+        input: [
+          {
+            type: 'audio',
+            data: cleanBase64,
+            mime_type: safeMime,
+          },
+          {
+            type: 'text',
+            text: userPrompt,
+          },
+        ],
+        generation_config: {
+          thinking_level: 'low',
         },
-        {
+        store: false,
+        response_format: {
           type: 'text',
-          text: userPrompt,
-        },
-      ],
-      generation_config: {
-        thinking_level: 'low',
-      },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            isSpeechDetected: { type: 'boolean' },
-            language: { type: 'string' },
-            topic: { type: 'string' },
-            segments: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  speakerId: { type: 'string' },
-                  speakerLabel: { type: 'string' },
-                  voiceProfile: { type: 'string' },
-                  startOffsetSec: { type: 'number' },
-                  endOffsetSec: { type: 'number' },
-                  text: { type: 'string' },
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              isSpeechDetected: { type: 'boolean' },
+              language: { type: 'string' },
+              topic: { type: 'string' },
+              segments: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    speakerId: { type: 'string' },
+                    speakerLabel: { type: 'string' },
+                    voiceProfile: { type: 'string' },
+                    startOffsetSec: { type: 'number' },
+                    endOffsetSec: { type: 'number' },
+                    text: { type: 'string' },
+                  },
+                  required: ['speakerId', 'speakerLabel', 'startOffsetSec', 'endOffsetSec', 'text'],
                 },
-                required: ['speakerId', 'speakerLabel', 'startOffsetSec', 'endOffsetSec', 'text'],
               },
             },
+            required: ['isSpeechDetected', 'language', 'topic', 'segments'],
           },
-          required: ['isSpeechDetected', 'language', 'topic', 'segments'],
         },
-      },
-    });
+      });
+      usedModel = result.usedModel;
+      usedFallback = result.usedFallback;
+      parsed = JSON.parse(result.interaction.output_text?.trim() || '{}') as Partial<DiarizationResult>;
+    } catch (primaryCascadeErr) {
+      if (!isRetryableModelError(primaryCascadeErr) || isModelInCooldown(TRANSCRIBE_AUDIO_MODEL)) {
+        throw primaryCascadeErr;
+      }
+      console.warn(
+        `[gemini fallback] General models exhausted — trying ${TRANSCRIBE_AUDIO_MODEL} (v1beta)`
+      );
+      try {
+        const audioPrompt = diarize
+          ? `Transcribeer deze audio woordelijk in ${langLabel}. Zet bij elke stemwisseling de spreker ervoor als "[Spreker 1]: tekst" en "[Spreker 2]: tekst". Als er geen spraak is, antwoord uitsluitend [GEEN_SPRAAK].`
+          : `Transcribeer deze audio woordelijk in ${langLabel}. Als er geen spraak is, antwoord uitsluitend [GEEN_SPRAAK].`;
+        const audioInteraction = (await audioAi.interactions.create({
+          model: TRANSCRIBE_AUDIO_MODEL,
+          input: [
+            {
+              type: 'audio',
+              data: cleanBase64,
+              mime_type: safeMime,
+            },
+            {
+              type: 'text',
+              text: audioPrompt,
+            },
+          ],
+          store: false,
+        } as never)) as { output_text?: string };
+        const fallbackSegments = parseTranscribeModelText(
+          audioInteraction.output_text || '',
+          totalDur,
+          Array.isArray(knownSpeakers) ? knownSpeakers : []
+        );
+        usedModel = TRANSCRIBE_AUDIO_MODEL;
+        usedFallback = true;
+        parsed = {
+          isSpeechDetected: fallbackSegments.length > 0,
+          language: languageHint,
+          topic: '',
+          segments: fallbackSegments,
+        };
+      } catch (audioErr) {
+        const info = extractGeminiError(audioErr);
+        markModelCooldown(TRANSCRIBE_AUDIO_MODEL, info.quotaType);
+        throw audioErr;
+      }
+    }
 
-    const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as Partial<DiarizationResult>;
-    const rawSegments = Array.isArray(parsed.segments) ? parsed.segments : [];
+    const rawSegments = Array.isArray(parsed?.segments) ? parsed.segments : [];
     const cleanSegments: DiarizedSegmentOutput[] = rawSegments
       .filter((s) => typeof s?.text === 'string' && s.text.trim().length > 0)
-      .map((s, idx) => {
+      .map((s) => {
         const startOffsetSec = Math.max(0, Math.min(totalDur, Number(s.startOffsetSec) || 0));
         const endOffsetSec = Math.max(
           startOffsetSec + 1,
@@ -557,9 +689,9 @@ app.post('/api/transcribe', async (req, res) => {
       });
 
     res.json({
-      isSpeechDetected: Boolean(parsed.isSpeechDetected) && cleanSegments.length > 0,
-      language: typeof parsed.language === 'string' && parsed.language.trim() ? parsed.language.trim() : languageHint,
-      topic: typeof parsed.topic === 'string' ? parsed.topic.trim() : '',
+      isSpeechDetected: Boolean(parsed?.isSpeechDetected) && cleanSegments.length > 0,
+      language: typeof parsed?.language === 'string' && parsed.language.trim() ? parsed.language.trim() : languageHint,
+      topic: typeof parsed?.topic === 'string' ? parsed.topic.trim() : '',
       segments: cleanSegments,
       mode: diarize ? 'diarized' : 'verbatim',
       model: usedModel,

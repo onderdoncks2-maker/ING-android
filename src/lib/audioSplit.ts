@@ -140,3 +140,48 @@ export async function prepareImportedAudioFile(file: File): Promise<PreparedAudi
 
   return await decodeAndSplitToWavChunks(file);
 }
+
+export async function mergeAudioBlobsToWav(
+  blobs: Blob[]
+): Promise<{ blob: Blob; mimeType: string; durationSec: number } | null> {
+  if (blobs.length < 2) return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const decodeCtx = new AudioCtx();
+  const renderedChannels: Float32Array[] = [];
+  let totalSamples = 0;
+
+  try {
+    for (const blob of blobs) {
+      const buf = await blob.arrayBuffer();
+      const decoded = await decodeCtx.decodeAudioData(buf.slice(0));
+      const targetLen = Math.max(1, Math.ceil(decoded.duration * TARGET_SAMPLE_RATE));
+      const offline = new OfflineAudioContext(1, targetLen, TARGET_SAMPLE_RATE);
+      const src = offline.createBufferSource();
+      src.buffer = decoded;
+      src.connect(offline.destination);
+      src.start(0);
+      const rendered = await offline.startRendering();
+      const data = rendered.getChannelData(0);
+      renderedChannels.push(data);
+      totalSamples += data.length;
+    }
+  } finally {
+    await decodeCtx.close().catch(() => {});
+  }
+
+  if (renderedChannels.length < 2 || totalSamples <= 0) return null;
+  const combined = new Float32Array(totalSamples);
+  let offset = 0;
+  for (const ch of renderedChannels) {
+    combined.set(ch, offset);
+    offset += ch.length;
+  }
+
+  return {
+    blob: encodeMonoWav(combined, TARGET_SAMPLE_RATE),
+    mimeType: 'audio/wav',
+    durationSec: Math.max(1, totalSamples / TARGET_SAMPLE_RATE),
+  };
+}

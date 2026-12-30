@@ -632,13 +632,13 @@ class RecordingForegroundService : Service() {
                     if (e.quotaType == "daily") {
                         val updated = archive.loadQueue().map {
                             if (it.id == pending.id) {
-                                it.copy(lastError = "Daglimiet (429) bereikt — wacht op reset of gebruik betaalde sleutel")
+                                it.copy(lastError = "Daglimiet gratis modellen (429) bereikt — wacht op reset of gebruik betaalde sleutel")
                             } else it
                         }
                         archive.saveQueue(updated)
                         _snapshot.value = _snapshot.value.copy(
                             queueCount = updated.size,
-                            lastStatus = "Daglimiet API (429) bereikt — wacht tot morgen of stel een betaalde GEMINI_API_KEY in (${updated.size} in wachtrij)"
+                            lastStatus = "Daglimiet gratis Gemini-modellen bereikt — wacht tot morgen of stel betaalde sleutel in (${updated.size} in wachtrij)"
                         )
                         break
                     }
@@ -657,7 +657,7 @@ class RecordingForegroundService : Service() {
                     if (nextAttempts >= MAX_RATE_LIMIT_ATTEMPTS) {
                         _snapshot.value = _snapshot.value.copy(
                             queueCount = updated.size,
-                            lastStatus = "Rate-limit (429) na $nextAttempts pogingen — tik 'Bundel & verwerk' (${updated.size} in wachtrij)"
+                            lastStatus = "Rate-limit (429) na $nextAttempts pogingen — tik 'Wachtrij verwerken' (${updated.size} in wachtrij)"
                         )
                         break
                     }
@@ -796,17 +796,25 @@ class RecordingForegroundService : Service() {
     }
 
     private fun retryFailedAndStartWorker() {
-        val reset = archive.loadQueue().map {
-            it.copy(attempts = 0, lastError = "")
+        scope.launch {
+            val reset = archive.loadQueue().map {
+                it.copy(attempts = 0, lastError = "")
+            }
+            if (reset.isNotEmpty()) {
+                archive.saveQueue(reset)
+                val compacted = runCatching { AudioMerger.compactQueue(archive) }.getOrNull()
+                val afterCount = compacted?.afterCount ?: reset.size
+                _snapshot.value = _snapshot.value.copy(
+                    queueCount = afterCount,
+                    lastStatus = if (compacted != null && compacted.afterCount < compacted.beforeCount) {
+                        "Wachtrij automatisch samengevoegd (${compacted.beforeCount} → ${compacted.afterCount} blok${if (compacted.afterCount == 1) "" else "ken"}). Verwerken..."
+                    } else {
+                        "Wachtrij verwerken ($afterCount)..."
+                    }
+                )
+            }
+            triggerQueueWorker()
         }
-        if (reset.isNotEmpty()) {
-            archive.saveQueue(reset)
-            _snapshot.value = _snapshot.value.copy(
-                queueCount = reset.size,
-                lastStatus = "Mislukte fragmenten worden één voor één opnieuw geprobeerd (${reset.size})"
-            )
-        }
-        triggerQueueWorker()
     }
 
     private fun compactAndProcessQueue() {
