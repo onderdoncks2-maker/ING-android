@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Mic, AlignLeft, Users, FolderDown, Moon, Sun, WifiOff, Lock } from 'lucide-react';
+import { Mic, AlignLeft, Users, FolderDown, Moon, Sun, WifiOff, Lock, MapPin } from 'lucide-react';
 import {
   SPEAKER_PALETTE,
   type AppTab,
@@ -70,6 +70,7 @@ import {
   type DirectoryHandleLike,
 } from './lib/audioArchive';
 import { prepareImportedAudioFile } from './lib/audioSplit';
+import { captureLocationInfo } from './lib/location';
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -104,6 +105,8 @@ export default function App() {
   const [pinModalMode, setPinModalMode] = useState<'setup' | 'change' | null>(null);
   const [biometricSupported, setBiometricSupported] = useState(false);
   const [biometricEnabled, setBiometricEnabled] = useState<boolean>(() => isBiometricEnabled());
+  const [currentLocationLabel, setCurrentLocationLabel] = useState<string>('');
+  const [locationLoading, setLocationLoading] = useState<boolean>(false);
 
   const isOnline = useOnlineStatus();
 
@@ -155,6 +158,28 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  const refreshCurrentLocation = useCallback(() => {
+    setLocationLoading(true);
+    void captureLocationInfo()
+      .then((info) => {
+        if (info.label) setCurrentLocationLabel(info.label);
+      })
+      .finally(() => {
+        setLocationLoading(false);
+      });
+  }, []);
+
+  useEffect(() => {
+    refreshCurrentLocation();
+    if (activeTab !== 'record') return;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshCurrentLocation();
+      }
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [activeTab, refreshCurrentLocation]);
 
   useEffect(() => {
     return () => {
@@ -279,6 +304,9 @@ export default function App() {
         status: 'queued',
         attempts: 0,
         source: 'live',
+        locationLabel: payload.locationLabel,
+        latitude: payload.latitude,
+        longitude: payload.longitude,
       };
       void enqueueChunk(chunk);
     },
@@ -435,6 +463,9 @@ export default function App() {
             topic: idx === 0 && result.topic ? result.topic : undefined,
             source: nextChunk.source,
             language: result.language,
+            locationLabel: nextChunk.locationLabel,
+            latitude: nextChunk.latitude,
+            longitude: nextChunk.longitude,
           };
         });
 
@@ -843,18 +874,34 @@ export default function App() {
       {/* Top Bar — 3-Zone Contract */}
       <header className="sticky top-0 z-30 h-[52px] lg:h-[64px] liquid-glass-strong border-x-0 border-t-0 pt-safe">
         <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-6 lg:gap-8">
-          <button
-            type="button"
-            onClick={() => setActiveTab('record')}
-            className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-[#1D1D1F] dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <img
-              src="/assets/aistudio/image_5a6deb32.png"
-              alt="Daglog logo"
-              className="w-7 h-7 rounded-lg object-cover shrink-0"
-            />
-            <span>Daglog</span>
-          </button>
+          {activeTab === 'record' ? (
+            <button
+              type="button"
+              onClick={refreshCurrentLocation}
+              title="Tik om huidige locatie te vernieuwen"
+              className="flex items-center gap-1.5 min-w-0 max-w-[65vw] sm:max-w-xs text-sm font-medium text-[#1D1D1F] dark:text-[#F5F5F7] hover:text-[#007AFF] dark:hover:text-[#0A84FF] transition-colors cursor-pointer"
+            >
+              <MapPin className="w-4 h-4 text-[#007AFF] dark:text-[#0A84FF] shrink-0" />
+              <span className="truncate">
+                {recorder.activeLocationLabel ||
+                  currentLocationLabel ||
+                  (locationLoading ? 'Locatie ophalen...' : 'Locatie onbekend')}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setActiveTab('record')}
+              className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-[#1D1D1F] dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <img
+                src="/assets/aistudio/image_5a6deb32.png"
+                alt="Daglog logo"
+                className="w-7 h-7 rounded-lg object-cover shrink-0"
+              />
+              <span>Daglog</span>
+            </button>
+          )}
 
           <nav className="hidden lg:flex items-center gap-7 text-sm font-medium">
             {navItems.map((item) => (
@@ -943,6 +990,7 @@ export default function App() {
                 availableMics={recorder.availableMics}
                 activeMicLabel={recorder.activeMicLabel}
                 activeMicIsHeadset={recorder.activeMicIsHeadset}
+                activeLocationLabel={recorder.activeLocationLabel}
                 onRefreshMics={() => void recorder.refreshMics()}
                 lastNotice={queueWaitNotice || lastNotice}
                 errorMessage={errorMessage}

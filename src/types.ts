@@ -24,6 +24,12 @@ export interface TranscriptSegment {
   topic?: string;
   source: 'live' | 'upload';
   language?: string;
+  locationLabel?: string;
+  latitude?: number;
+  longitude?: number;
+  entryType?: 'transcript' | 'call';
+  callDirection?: 'incoming' | 'outgoing' | 'missed';
+  phoneNumber?: string;
 }
 
 export interface AudioClip {
@@ -71,6 +77,9 @@ export interface PendingChunk {
   errorMessage?: string;
   attempts: number;
   source: 'live' | 'upload';
+  locationLabel?: string;
+  latitude?: number;
+  longitude?: number;
 }
 
 export type MicSelectionMode = 'auto' | 'headset' | 'device';

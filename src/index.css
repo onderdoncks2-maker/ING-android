@@ -81,3 +81,29 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(113, 113, 122, 0.45);
 }
+
+/* 3D flip card for timeline location reveal */
+.flip-scene {
+  perspective: 1200px;
+}
+
+.flip-card {
+  display: grid;
+  transform-style: preserve-3d;
+  transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.flip-card-flipped {
+  transform: rotateY(180deg);
+}
+
+.flip-face {
+  grid-area: 1 / 1;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.flip-face-back {
+  transform: rotateY(180deg);
+}
+

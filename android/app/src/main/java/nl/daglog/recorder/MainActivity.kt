@@ -17,6 +17,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,10 +37,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallMade
+import androidx.compose.material.icons.filled.CallReceived
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -46,6 +53,9 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Headset
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
@@ -55,6 +65,8 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.FormatListBulleted
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -96,12 +108,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -177,17 +196,42 @@ private fun DaglogScreen(archive: LocalArchive) {
     var downloadProgress by remember { mutableIntStateOf(0) }
     var updateDialogError by remember { mutableStateOf<String?>(null) }
     var showMicPermissionDialog by remember { mutableStateOf(false) }
+    var currentLocationLabel by remember { mutableStateOf("") }
+    var loadingLocation by remember { mutableStateOf(false) }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var stopPlaybackRunnable by remember { mutableStateOf<Runnable?>(null) }
 
+    fun refreshHeaderLocation() {
+        if (!LocationHelper.hasLocationPermission(context)) return
+        loadingLocation = true
+        appScope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                runCatching { LocationHelper.resolveCurrentLocationLabel(context) }.getOrDefault("")
+            }
+            if (resolved.isNotBlank()) currentLocationLabel = resolved
+            loadingLocation = false
+        }
+    }
+
     LaunchedEffect(Unit) {
+        refreshHeaderLocation()
         val found = withContext(Dispatchers.IO) {
             AppUpdater.checkForUpdate(archive)
         }
         if (found != null) {
             availableUpdate = found
+        }
+    }
+
+    LaunchedEffect(selectedTab) {
+        if (selectedTab != 0) return@LaunchedEffect
+        while (true) {
+            kotlinx.coroutines.delay(60_000L)
+            if (LocationHelper.hasLocationPermission(context)) {
+                refreshHeaderLocation()
+            }
         }
     }
 
@@ -263,6 +307,7 @@ private fun DaglogScreen(archive: LocalArchive) {
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
         if (hasMic) {
+            refreshHeaderLocation()
             startRecordingServiceSafely()
         } else {
             RecordingForegroundService.setStatus("Microfoontoestemming is geweigerd. Sta deze toe in Instellingen.")
@@ -275,14 +320,33 @@ private fun DaglogScreen(archive: LocalArchive) {
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
+        val hasLocation = LocationHelper.hasLocationPermission(context)
+        val hasPhoneState = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCallLog = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CALL_LOG
+        ) == PackageManager.PERMISSION_GRANTED
+        val needsPhonePrompt = (!hasPhoneState || !hasCallLog) && !archive.askedPhoneOnce
 
-        if (hasMic) {
+        if (hasMic && (hasLocation || archive.askedLocationOnce) && !needsPhonePrompt) {
             startRecordingServiceSafely()
             return
         }
 
-        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val perms = mutableListOf<String>()
+        if (!hasMic) perms.add(Manifest.permission.RECORD_AUDIO)
+        if (!hasLocation && !archive.askedLocationOnce) {
+            perms.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (needsPhonePrompt) {
+            if (!hasPhoneState) perms.add(Manifest.permission.READ_PHONE_STATE)
+            if (!hasCallLog) perms.add(Manifest.permission.READ_CALL_LOG)
+        }
+        if (!hasMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         val missing = perms.filter {
@@ -291,13 +355,26 @@ private fun DaglogScreen(archive: LocalArchive) {
         if (missing.isEmpty()) {
             startRecordingServiceSafely()
         } else {
-            RecordingForegroundService.setStatus("Microfoontoestemming vragen...")
+            if (!hasLocation) archive.askedLocationOnce = true
+            if (needsPhonePrompt) archive.askedPhoneOnce = true
+            RecordingForegroundService.setStatus(
+                when {
+                    !hasMic -> "Microfoontoestemming vragen..."
+                    !hasLocation && !archive.askedLocationOnce -> "Locatietoestemming vragen..."
+                    needsPhonePrompt -> "Telefoontoestemming vragen..."
+                    else -> "Locatietoestemming vragen..."
+                }
+            )
             val launched = runCatching {
                 permissionLauncher.launch(missing.toTypedArray())
                 true
             }.getOrDefault(false)
             if (!launched) {
-                showMicPermissionDialog = true
+                if (hasMic) {
+                    startRecordingServiceSafely()
+                } else {
+                    showMicPermissionDialog = true
+                }
             }
         }
     }
@@ -409,30 +486,60 @@ private fun DaglogScreen(archive: LocalArchive) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_daglog_logo),
-                        contentDescription = "Daglog logo",
+                if (selectedTab == 0) {
+                    val headerLoc = snapshot.activeLocationLabel.ifBlank { currentLocationLabel }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
-                            .size(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                    )
-                    Column {
-                        Text(
-                            text = "Daglog",
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = InkLight
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { refreshHeaderLocation() }
+                            .padding(vertical = 4.dp, horizontal = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LocationOn,
+                            contentDescription = "Huidige locatie",
+                            tint = AccentBlue,
+                            modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
-                            color = MutedZinc
+                            text = headerLoc.ifBlank {
+                                if (loadingLocation) "Locatie ophalen..." else "Locatie onbekend"
+                            },
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = InkLight,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_daglog_logo),
+                            contentDescription = "Daglog logo",
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                        )
+                        Column {
+                            Text(
+                                text = "Daglog",
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = InkLight
+                            )
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = MutedZinc
+                            )
+                        }
                     }
                 }
                 IconButton(onClick = {
@@ -449,15 +556,17 @@ private fun DaglogScreen(archive: LocalArchive) {
 
             when (selectedTab) {
                 0 -> RecordTab(
+                    archive = archive,
                     snapshot = snapshot,
                     knownSpeakerCount = speakers.size,
-                    chunkSeconds = archive.chunkSeconds,
                     onStart = { requestStart() },
                     onPause = { sendServiceAction(RecordingForegroundService.ACTION_PAUSE) },
                     onResume = { sendServiceAction(RecordingForegroundService.ACTION_RESUME) },
                     onStop = { sendServiceAction(RecordingForegroundService.ACTION_STOP) },
                     onFlushQueue = { sendServiceAction(RecordingForegroundService.ACTION_RETRY_FAILED) },
-                    onCompactQueue = { sendServiceAction(RecordingForegroundService.ACTION_COMPACT_QUEUE) }
+                    onCompactQueue = { sendServiceAction(RecordingForegroundService.ACTION_COMPACT_QUEUE) },
+                    onTriggerQueue = { sendServiceAction(RecordingForegroundService.ACTION_FLUSH_QUEUE) },
+                    onOpenFilesTab = { selectedTab = 3 }
                 )
 
                 1 -> TimelineTab(
@@ -685,22 +794,70 @@ private fun DaglogScreen(archive: LocalArchive) {
 @SuppressLint("BatteryLife")
 @Composable
 private fun RecordTab(
+    archive: LocalArchive,
     snapshot: ServiceSnapshot,
     knownSpeakerCount: Int,
-    chunkSeconds: Int,
     onStart: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onStop: () -> Unit,
     onFlushQueue: () -> Unit,
-    onCompactQueue: () -> Unit
+    onCompactQueue: () -> Unit,
+    onTriggerQueue: () -> Unit,
+    onOpenFilesTab: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
     val pm = remember { context.getSystemService(PowerManager::class.java) }
     val ignoringBattery = remember(snapshot.runState) {
         pm?.isIgnoringBatteryOptimizations(context.packageName) == true
     }
 
+    var chunkSeconds by remember { mutableIntStateOf(archive.chunkSeconds) }
+    var micMode by remember { mutableStateOf(archive.micMode) }
+    var languageHint by remember { mutableStateOf(archive.languageHint) }
+    var liveSpeakerMode by remember { mutableStateOf(archive.liveSpeakerMode) }
+    var showQuickSettings by remember { mutableStateOf(false) }
+    var importingAudio by remember { mutableStateOf(false) }
+    var importFeedback by remember { mutableStateOf<String?>(null) }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        importingAudio = true
+        importFeedback = "Audio importeren..."
+        scope.launch {
+            var okCount = 0
+            var errMsg: String? = null
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    for (uri in uris) {
+                        val res = AudioMerger.importExternalAudioUri(context, archive, uri)
+                        if (res.isSuccess) okCount++
+                        else errMsg = res.exceptionOrNull()?.message
+                    }
+                }
+            }.onFailure { err ->
+                errMsg = err.message ?: "Importeren mislukt."
+            }
+            importingAudio = false
+            if (okCount > 0) {
+                importFeedback = "$okCount ${if (okCount == 1) "opname" else "opnames"} toegevoegd aan wachtrij."
+                onTriggerQueue()
+            } else if (errMsg != null) {
+                importFeedback = errMsg
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
     Card(
         shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceCard),
@@ -943,7 +1100,277 @@ private fun RecordTab(
         }
     }
 
-    Spacer(modifier = Modifier.height(16.dp))
+    // Rij met Upload audio + Instellingen knoppen
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Surface(
+            onClick = {
+                if (!importingAudio) {
+                    val launched = runCatching {
+                        importLauncher.launch(arrayOf("audio/*"))
+                        true
+                    }.getOrDefault(false)
+                    if (!launched) {
+                        importFeedback = "Kon bestandskiezer niet openen."
+                    }
+                }
+            },
+            shape = RoundedCornerShape(18.dp),
+            color = SurfaceCard,
+            border = GlassStroke,
+            modifier = Modifier
+                .weight(1f)
+                .height(50.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.UploadFile,
+                    contentDescription = "Upload audio",
+                    tint = InkLight,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (importingAudio) "Importeren..." else "Upload audio",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = InkLight,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Surface(
+            onClick = { showQuickSettings = !showQuickSettings },
+            shape = RoundedCornerShape(18.dp),
+            color = if (showQuickSettings) AccentBlue.copy(alpha = 0.22f) else SurfaceCard,
+            border = if (showQuickSettings) BorderStroke(1.dp, AccentBlue.copy(alpha = 0.55f)) else GlassStroke,
+            modifier = Modifier
+                .weight(1f)
+                .height(50.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Tune,
+                    contentDescription = "Instellingen",
+                    tint = if (showQuickSettings) AccentBlue else InkLight,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Instellingen",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (showQuickSettings) AccentBlue else InkLight,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.width(2.dp))
+                Icon(
+                    imageVector = if (showQuickSettings) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = if (showQuickSettings) AccentBlue else MutedZinc,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+
+    importFeedback?.let { feedback ->
+        Text(
+            text = feedback,
+            fontSize = 12.sp,
+            color = MutedZinc,
+            modifier = Modifier.padding(horizontal = 4.dp)
+        )
+    }
+
+    if (showQuickSettings) {
+        Card(
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+            border = GlassStroke,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Bloklengte per transcriptie",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = InkLight
+                    )
+                    val chunkOptions = listOf(60 to "1m", 120 to "2m", 300 to "5m", 600 to "10m", 900 to "15m")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        chunkOptions.forEach { (sec, label) ->
+                            val selected = chunkSeconds == sec
+                            Surface(
+                                onClick = {
+                                    chunkSeconds = sec
+                                    archive.chunkSeconds = sec
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) AccentBlue else SurfaceInset,
+                                border = if (selected) null else GlassStroke,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (selected) Color.White else MutedZinc
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Microfoon",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = InkLight
+                    )
+                    val micOptions = listOf("auto" to "Auto", "headset" to "Headset", "device" to "Telefoon")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        micOptions.forEach { (id, label) ->
+                            val selected = micMode == id
+                            Surface(
+                                onClick = {
+                                    micMode = id
+                                    archive.micMode = id
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) AccentBlue else SurfaceInset,
+                                border = if (selected) null else GlassStroke,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (selected) Color.White else MutedZinc
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Taal",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = InkLight
+                    )
+                    val langOptions = listOf("nl" to "Nederlands", "en" to "Engels", "auto" to "Auto")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        langOptions.forEach { (code, label) ->
+                            val selected = languageHint == code
+                            Surface(
+                                onClick = {
+                                    languageHint = code
+                                    archive.languageHint = code
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) AccentBlue else SurfaceInset,
+                                border = if (selected) null else GlassStroke,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (selected) Color.White else MutedZinc
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Snelle sprekermodus",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = InkLight
+                        )
+                        Text(
+                            text = "Beperkt blokken tot maximaal 5 min",
+                            fontSize = 11.sp,
+                            color = MutedZinc
+                        )
+                    }
+                    Switch(
+                        checked = liveSpeakerMode,
+                        onCheckedChange = {
+                            liveSpeakerMode = it
+                            archive.liveSpeakerMode = it
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AccentBlue
+                        )
+                    )
+                }
+
+                TextButton(
+                    onClick = onOpenFilesTab,
+                    modifier = Modifier.align(Alignment.End)
+                ) {
+                    Text("Alle bestanden & instellingen", fontSize = 12.sp, color = AccentBlue)
+                }
+            }
+        }
+    }
 
     if (!ignoringBattery) {
         Card(
@@ -982,6 +1409,8 @@ private fun RecordTab(
                 }
             }
         }
+    }
+    Spacer(modifier = Modifier.height(8.dp))
     }
 }
 
@@ -1117,14 +1546,60 @@ private fun TimelineTab(
     onPlayEntry: (TranscriptEntry) -> Unit
 ) {
     val speakerMap = remember(speakers) { speakers.associateBy { it.id } }
-    val filtered = remember(segments, searchQuery, speakerMap) {
-        val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) segments
-        else segments.filter { entry ->
-            val spName = speakerMap[entry.speakerId]?.name ?: entry.speakerId
-            entry.text.lowercase().contains(q) ||
-                spName.lowercase().contains(q) ||
-                entry.topic.lowercase().contains(q)
+    val filtered = remember(segments, searchQuery, speakerMap, speakers) {
+        val terms = extractSearchTerms(searchQuery)
+        if (terms.isEmpty()) segments
+        else {
+            val knownSpeakerNames = speakers.map { normalizeSearchText(it.name).trim() }
+                .filter { it.isNotBlank() }
+                .toSet()
+            val speakerTerms = mutableListOf<String>()
+            val otherTerms = mutableListOf<String>()
+            for (term in terms) {
+                val norm = normalizeSearchText(term)
+                if (norm in knownSpeakerNames || norm == "ik") {
+                    speakerTerms.add(term)
+                } else {
+                    otherTerms.add(term)
+                }
+            }
+            val useSpeakerOr = speakerTerms.size >= 2
+            val requiredOther = if (otherTerms.size > 1) {
+                otherTerms.filterNot { normalizeSearchText(it) in OPTIONAL_COMPANY_SUFFIXES }
+                    .ifEmpty { otherTerms }
+            } else {
+                otherTerms
+            }
+
+            segments.filter { entry ->
+                val spName = speakerMap[entry.speakerId]?.name ?: entry.speakerId
+                val callMeta = if (entry.entryType == "call") {
+                    val dirLabel = when (entry.callDirection) {
+                        "incoming" -> "inkomend telefoongesprek van"
+                        "outgoing" -> "uitgaand telefoongesprek naar"
+                        "missed" -> "gemist telefoongesprek van"
+                        else -> "telefoongesprek"
+                    }
+                    "$dirLabel ${entry.phoneNumber}"
+                } else {
+                    ""
+                }
+                val rawHaystack = "${entry.text} $spName ${entry.topic} ${entry.locationLabel} $callMeta"
+                val normHaystack = normalizeSearchText(rawHaystack)
+                val compactHaystack = compactSearchText(rawHaystack)
+                val words = normHaystack.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotBlank() }
+
+                if (useSpeakerOr) {
+                    val normSp = normalizeSearchText(spName)
+                    val speakerMatched = speakerTerms.any { st ->
+                        val nst = normalizeSearchText(st)
+                        normSp.contains(nst) || termMatches(st, normHaystack, compactHaystack, words)
+                    }
+                    speakerMatched && requiredOther.all { termMatches(it, normHaystack, compactHaystack, words) }
+                } else {
+                    (speakerTerms + requiredOther).all { termMatches(it, normHaystack, compactHaystack, words) }
+                }
+            }
         }
     }
 
@@ -1136,7 +1611,7 @@ private fun TimelineTab(
         value = searchQuery,
         onValueChange = onSearchChange,
         modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("Zoek in gesprekken of op spreker...", color = MutedZinc) },
+        placeholder = { Text("Zoek op tekst, spreker of locatie (bv. Marc, Dorpsplein)...", color = MutedZinc) },
         singleLine = true,
         shape = RoundedCornerShape(18.dp),
         colors = OutlinedTextFieldDefaults.colors(
@@ -1179,59 +1654,482 @@ private fun TimelineTab(
                 val hasAudio = archive.getAudioFile(entry.clipFileName).exists()
                 val isPlaying = playingEntryId == entry.id
 
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = SurfaceCard,
-                    border = GlassStroke,
-                    modifier = Modifier.fillMaxWidth()
+                TimelineFlipCard(
+                    entry = entry,
+                    speaker = sp,
+                    searchQuery = searchQuery,
+                    hasAudio = hasAudio,
+                    isPlaying = isPlaying,
+                    onPlayEntry = { onPlayEntry(entry) }
+                )
+            }
+        }
+    }
+}
+
+private val SEARCH_CONNECTORS = setOf("en", "of", "&")
+private val OPTIONAL_COMPANY_SUFFIXES = setOf("bv", "nv", "bvba", "vof", "cv", "cvba", "vzw")
+
+private fun extractSearchTerms(query: String): List<String> {
+    val raw = query.split(Regex("[\\s,;]+"))
+        .map { it.trim('.', '!', '?', ' ') }
+        .filter { it.isNotBlank() }
+    if (raw.size <= 1) return raw
+    val withoutConnectors = raw.filterNot { normalizeSearchText(it) in SEARCH_CONNECTORS }
+    return withoutConnectors.ifEmpty { raw }
+}
+
+private fun normalizeSearchText(value: String): String {
+    val decomposed = java.text.Normalizer.normalize(value, java.text.Normalizer.Form.NFD)
+    return decomposed.replace(Regex("[\\u0300-\\u036f]"), "").lowercase()
+}
+
+private fun compactSearchText(value: String): String {
+    return normalizeSearchText(value).replace(Regex("[\\s\\-_.']+"), "")
+}
+
+private fun damerauLevenshteinWithin(a: String, b: String, maxDist: Int): Boolean {
+    if (kotlin.math.abs(a.length - b.length) > maxDist) return false
+    val dp = Array(a.length + 1) { IntArray(b.length + 1) }
+    for (i in 0..a.length) dp[i][0] = i
+    for (j in 0..b.length) dp[0][j] = j
+    for (i in 1..a.length) {
+        var rowMin = maxDist + 1
+        for (j in 1..b.length) {
+            val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+            var value = minOf(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+                value = minOf(value, dp[i - 2][j - 2] + 1)
+            }
+            dp[i][j] = value
+            if (value < rowMin) rowMin = value
+        }
+        if (rowMin > maxDist) return false
+    }
+    return dp[a.length][b.length] <= maxDist
+}
+
+private fun termMatches(
+    term: String,
+    normHaystack: String,
+    compactHaystack: String,
+    words: List<String>
+): Boolean {
+    val normTerm = normalizeSearchText(term)
+    if (normTerm.isBlank()) return true
+    if (normHaystack.contains(normTerm)) return true
+
+    val compTerm = compactSearchText(term)
+    if (compTerm.length >= 4 && compactHaystack.contains(compTerm)) return true
+
+    if (normTerm.length >= 5) {
+        val maxDist = if (normTerm.length >= 8) 2 else 1
+        for (w in words) {
+            if (w.length >= 4 && damerauLevenshteinWithin(normTerm, w, maxDist)) return true
+            if (w.length >= normTerm.length) {
+                val prefixLen = (normTerm.length - 2).coerceAtLeast(4)
+                if (w.startsWith(normTerm.substring(0, prefixLen)) &&
+                    damerauLevenshteinWithin(normTerm, w.substring(0, normTerm.length), maxDist)
+                ) return true
+            }
+        }
+    }
+    return false
+}
+
+private fun highlightFluo(text: String, query: String): AnnotatedString {
+    val terms = extractSearchTerms(query)
+        .distinctBy { normalizeSearchText(it) }
+    if (terms.isEmpty() || text.isEmpty()) return AnnotatedString(text)
+
+    val normText = normalizeSearchText(text)
+    val ranges = mutableListOf<IntRange>()
+    val wordRegex = Regex("[\\p{L}\\p{N}]+")
+
+    for (rawTerm in terms) {
+        val normTerm = normalizeSearchText(rawTerm)
+        if (normTerm.isBlank()) continue
+
+        val flexPattern = if (normTerm.length >= 4) {
+            normTerm.replace(Regex("[\\s\\-_.'']+"), "")
+                .map { Regex.escape(it.toString()) }
+                .joinToString("[\\s\\-]*")
+        } else {
+            Regex.escape(normTerm)
+        }
+        runCatching {
+            Regex(flexPattern, RegexOption.IGNORE_CASE).findAll(normText).forEach { match ->
+                if (match.range.first <= match.range.last) {
+                    ranges.add(match.range)
+                }
+            }
+        }
+
+        if (normTerm.length >= 5) {
+            val maxDist = if (normTerm.length >= 8) 2 else 1
+            wordRegex.findAll(normText).forEach { wm ->
+                val word = wm.value
+                if (word.length >= 4 && damerauLevenshteinWithin(normTerm, word, maxDist)) {
+                    ranges.add(wm.range)
+                }
+            }
+        }
+    }
+
+    if (ranges.isEmpty()) return AnnotatedString(text)
+
+    val fluoStyle = SpanStyle(
+        background = Color(0xFFE6FF00),
+        color = Color(0xFF000000),
+        fontWeight = FontWeight.Medium
+    )
+    return buildAnnotatedString {
+        append(text)
+        for (r in ranges) {
+            addStyle(
+                style = fluoStyle,
+                start = r.first.coerceIn(0, text.length),
+                end = (r.last + 1).coerceIn(0, text.length)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TimelineFlipCard(
+    entry: TranscriptEntry,
+    speaker: SpeakerInfo?,
+    searchQuery: String,
+    hasAudio: Boolean,
+    isPlaying: Boolean,
+    onPlayEntry: () -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current.density
+    var isFlipped by remember(entry.id) { mutableStateOf(false) }
+    val rotation by animateFloatAsState(
+        targetValue = if (isFlipped) 180f else 0f,
+        animationSpec = tween(durationMillis = 450),
+        label = "timelineCardFlip"
+    )
+    val hasCoords = entry.latitude != null && entry.longitude != null
+    val hasLocation = entry.locationLabel.isNotBlank() || hasCoords
+    val clockTime = entry.startTimeIso.substringAfter("T").take(5)
+    val endClock = entry.endTimeIso.substringAfter("T").take(5)
+    val isCall = entry.entryType == "call"
+
+    var mapBitmap by remember(entry.id, entry.latitude, entry.longitude) {
+        mutableStateOf<android.graphics.Bitmap?>(null)
+    }
+    var mapLoadFailed by remember(entry.id) { mutableStateOf(false) }
+
+    LaunchedEffect(isFlipped, entry.latitude, entry.longitude) {
+        if (isFlipped && hasCoords && mapBitmap == null && !mapLoadFailed) {
+            val loaded = withContext(Dispatchers.IO) {
+                LocationHelper.loadPinnedMapBitmap(entry.latitude!!, entry.longitude!!)
+            }
+            if (loaded != null) {
+                mapBitmap = loaded
+            } else {
+                mapLoadFailed = true
+            }
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = SurfaceCard,
+        border = GlassStroke,
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                rotationY = rotation
+                cameraDistance = 12f * density
+            }
+            .clickable { isFlipped = !isFlipped }
+    ) {
+        if (rotation <= 90f) {
+            if (isCall) {
+                val callTitle = when (entry.callDirection) {
+                    "incoming" -> "Inkomend telefoongesprek"
+                    "outgoing" -> "Uitgaand telefoongesprek"
+                    "missed" -> "Gemist telefoongesprek"
+                    else -> "Telefoongesprek"
+                }
+                val callPrep = when (entry.callDirection) {
+                    "outgoing" -> "naar"
+                    else -> "van"
+                }
+                val callNumber = entry.phoneNumber.ifBlank { "onbekend nummer" }
+                val callIcon = when (entry.callDirection) {
+                    "incoming" -> Icons.Default.CallReceived
+                    "outgoing" -> Icons.Default.CallMade
+                    else -> Icons.Default.Call
+                }
+                val callColor = when (entry.callDirection) {
+                    "incoming" -> Color(0xFF30D158)
+                    "outgoing" -> AccentBlue
+                    "missed" -> RecordRed
+                    else -> MutedZinc
+                }
+                val timeRangeLabel = if (endClock.isNotBlank()) {
+                    "Start: $clockTime · Stop: $endClock"
+                } else {
+                    "Start: $clockTime"
+                }
+
+                // Voorkant voor telefoongesprek
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.Top
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(callColor.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(sp?.colorHex ?: 0xFF71717A))
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = sp?.name ?: entry.speakerId,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 13.sp,
-                                    color = InkLight
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = entry.startTimeIso.substringAfter("T").take(5),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    color = MutedZinc
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
+                        Icon(
+                            imageVector = callIcon,
+                            contentDescription = callTitle,
+                            tint = callColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = entry.text,
-                                fontSize = 14.sp,
+                                text = highlightFluo(callTitle, searchQuery),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
                                 color = InkLight
                             )
-                        }
-
-                        if (hasAudio) {
-                            IconButton(onClick = { onPlayEntry(entry) }) {
+                            if (hasLocation) {
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Icon(
-                                    imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
-                                    contentDescription = if (isPlaying) "Stop" else "Luister fragment",
-                                    tint = if (isPlaying) AccentBlue else InkLight
+                                    imageVector = Icons.Default.LocationOn,
+                                    contentDescription = "Locatie beschikbaar",
+                                    tint = AccentBlue.copy(alpha = 0.8f),
+                                    modifier = Modifier.size(12.dp)
                                 )
                             }
                         }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = highlightFluo("$callPrep $callNumber", searchQuery),
+                            fontSize = 14.sp,
+                            color = InkLight
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = timeRangeLabel,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = MutedZinc
+                        )
                     }
+                }
+            } else {
+                // Voorkant: schoon script, subtiel pin-icoon als er een locatie is opgeslagen
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(speaker?.colorHex ?: 0xFF71717A))
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = highlightFluo(speaker?.name ?: entry.speakerId, searchQuery),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                color = InkLight
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = clockTime,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = MutedZinc
+                            )
+                            if (hasLocation) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Icon(
+                                    imageVector = Icons.Default.LocationOn,
+                                    contentDescription = "Locatie beschikbaar",
+                                    tint = AccentBlue.copy(alpha = 0.8f),
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = highlightFluo(entry.text, searchQuery),
+                            fontSize = 14.sp,
+                            color = InkLight
+                        )
+                    }
+
+                    if (hasAudio) {
+                        IconButton(onClick = onPlayEntry) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                contentDescription = if (isPlaying) "Stop" else "Luister fragment",
+                                tint = if (isPlaying) AccentBlue else InkLight
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // Achterkant: locatiegegevens & kaartweergave met pin
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer { rotationY = 180f }
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LocationOn,
+                            contentDescription = null,
+                            tint = AccentBlue,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (entry.locationLabel.isNotBlank()) {
+                                highlightFluo(entry.locationLabel, searchQuery)
+                            } else {
+                                AnnotatedString("Opnamelocatie")
+                            },
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = InkLight
+                        )
+                    }
+                    Surface(
+                        onClick = { isFlipped = false },
+                        shape = RoundedCornerShape(10.dp),
+                        color = SurfaceInset,
+                        border = GlassStroke
+                    ) {
+                        Text(
+                            text = "Terug",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = InkLight,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+
+                if (hasCoords) {
+                    val lat = entry.latitude!!
+                    val lon = entry.longitude!!
+                    val coordText = String.format(java.util.Locale.US, "%.4f, %.4f", lat, lon)
+                    val bmp = mapBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "Kaart van opnamelocatie",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(150.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .border(1.dp, GlassBorder, RoundedCornerShape(14.dp))
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(84.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(SurfaceInset)
+                                .border(1.dp, GlassBorder, RoundedCornerShape(14.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (mapLoadFailed) "Kaartvoorbeeld offline niet beschikbaar" else "Kaart laden...",
+                                fontSize = 12.sp,
+                                color = MutedZinc
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (isCall && endClock.isNotBlank()) "$coordText · $clockTime–$endClock" else "$coordText · $clockTime",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = MutedZinc
+                        )
+                        TextButton(onClick = {
+                            val labelEnc = Uri.encode(entry.locationLabel.ifBlank { "Daglog opname" })
+                            val geoUri = Uri.parse("geo:$lat,$lon?q=$lat,$lon($labelEnc)")
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, geoUri))
+                            }
+                        }) {
+                            Text("Open in kaart", fontSize = 12.sp, color = AccentBlue)
+                        }
+                    }
+                } else if (hasLocation) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (isCall && endClock.isNotBlank()) {
+                                "Gesprek: $clockTime–$endClock"
+                            } else {
+                                "Opgenomen om $clockTime"
+                            },
+                            fontSize = 12.sp,
+                            color = MutedZinc
+                        )
+                        TextButton(onClick = {
+                            val query = Uri.encode(entry.locationLabel)
+                            val geoUri = Uri.parse("geo:0,0?q=$query")
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, geoUri))
+                            }
+                        }) {
+                            Text("Open in kaart", fontSize = 12.sp, color = AccentBlue)
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Geen locatie opgeslagen voor dit fragment. Tik om terug te draaien.",
+                        fontSize = 12.sp,
+                        color = MutedZinc
+                    )
                 }
             }
         }
@@ -1246,7 +2144,9 @@ private fun SpeakersTab(
     onMerge: (String, String) -> Unit
 ) {
     val totalDurationSec = remember(segments) {
-        segments.sumOf { (it.offsetEndSec - it.offsetStartSec).coerceAtLeast(1.0) }.coerceAtLeast(1.0)
+        segments.filter { it.entryType != "call" }
+            .sumOf { (it.offsetEndSec - it.offsetStartSec).coerceAtLeast(1.0) }
+            .coerceAtLeast(1.0)
     }
 
     if (speakers.isEmpty()) {
@@ -1991,6 +2891,7 @@ private fun FilesAndSettingsTab(
             var checkingUpdate by remember { mutableStateOf(false) }
             var foundUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
             var downloading by remember { mutableStateOf(false) }
+            var downloadPct by remember { mutableIntStateOf(0) }
             val uiHandler = remember { Handler(Looper.getMainLooper()) }
 
             Card(
@@ -2004,7 +2905,11 @@ private fun FilesAndSettingsTab(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = AccentBlue)
+                        Icon(
+                            Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = if (foundUpdate != null) Color(0xFF30D158) else AccentBlue
+                        )
                         Column {
                             Text(
                                 text = "Daglog versie ${BuildConfig.VERSION_NAME}",
@@ -2044,12 +2949,39 @@ private fun FilesAndSettingsTab(
                         placeholder = { Text("https://github.com/naam/repo/releases/download/latest/latest.json", fontSize = 11.sp, color = MutedZinc) },
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            enabled = !checkingUpdate && !downloading,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
-                            onClick = {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    val activeUpdate = foundUpdate
+                    Button(
+                        enabled = !checkingUpdate && !downloading,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (activeUpdate != null) Color(0xFF30D158) else AccentBlue,
+                            contentColor = Color.White
+                        ),
+                        onClick = {
+                            if (activeUpdate != null) {
+                                downloading = true
+                                downloadPct = 0
+                                updateStatus = "Update downloaden..."
+                                scope.launch {
+                                    try {
+                                        val file = withContext(Dispatchers.IO) {
+                                            AppUpdater.downloadApk(context, activeUpdate.apkUrl) { pct ->
+                                                uiHandler.post {
+                                                    downloadPct = pct
+                                                    updateStatus = "Downloaden... $pct%"
+                                                }
+                                            }
+                                        }
+                                        downloading = false
+                                        val err = AppUpdater.installApk(context, file)
+                                        updateStatus = err ?: "Installatie gestart."
+                                    } catch (e: Exception) {
+                                        downloading = false
+                                        updateStatus = e.message ?: "Download mislukt."
+                                    }
+                                }
+                            } else {
                                 archive.updateFeedUrl = updateFeed
                                 checkingUpdate = true
                                 updateStatus = "Controleren op nieuwe versie..."
@@ -2060,42 +2992,36 @@ private fun FilesAndSettingsTab(
                                     checkingUpdate = false
                                     foundUpdate = info
                                     updateStatus = if (info != null) {
-                                        "Update gevonden: ${info.versionName} (build #${info.versionCode})."
+                                        "Update klaar: ${info.versionName} (build #${info.versionCode})."
                                     } else {
                                         "Je hebt de nieuwste versie (${BuildConfig.VERSION_NAME} #${BuildConfig.VERSION_CODE})."
                                     }
                                 }
                             }
-                        ) {
-                            Text(if (checkingUpdate) "Controleren..." else "Controleer updates", fontSize = 12.sp)
                         }
-                        if (foundUpdate != null) {
-                            OutlinedButton(
-                                enabled = !downloading,
-                                onClick = {
-                                    val target = foundUpdate ?: return@OutlinedButton
-                                    downloading = true
-                                    updateStatus = "Update downloaden..."
-                                    scope.launch {
-                                        try {
-                                            val file = withContext(Dispatchers.IO) {
-                                                AppUpdater.downloadApk(context, target.apkUrl) { pct ->
-                                                    uiHandler.post { updateStatus = "Downloaden... $pct%" }
-                                                }
-                                            }
-                                            downloading = false
-                                            val err = AppUpdater.installApk(context, file)
-                                            updateStatus = err ?: "Installatie gestart."
-                                        } catch (e: Exception) {
-                                            downloading = false
-                                            updateStatus = e.message ?: "Download mislukt."
-                                        }
-                                    }
-                                }
-                            ) {
-                                Text("Installeer nu", fontSize = 12.sp)
-                            }
-                        }
+                    ) {
+                        Text(
+                            text = when {
+                                downloading -> "Downloaden... $downloadPct%"
+                                checkingUpdate -> "Controleren..."
+                                activeUpdate != null -> "Installeer update (${activeUpdate.versionName})"
+                                else -> "Controleer op updates"
+                            },
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (downloading) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { downloadPct / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = Color(0xFF30D158),
+                            trackColor = TrackColor
+                        )
                     }
                     updateStatus?.let { msg ->
                         Spacer(modifier = Modifier.height(6.dp))

@@ -74,7 +74,13 @@ export function buildExportContent(
       if (!hourKeyFilter) {
         lines.push(`=== ${formatHourRange(group.hourKey)} ===`);
       }
+      let lastLocation = '';
       for (const seg of group.items) {
+        const loc = (seg.locationLabel || '').trim();
+        if (loc && loc !== lastLocation) {
+          lines.push(`Locatie: ${loc}`);
+          lastLocation = loc;
+        }
         const name = map.get(seg.speakerId)?.name || seg.speakerId;
         lines.push(`[${formatClockTime(seg.startTimeIso)}] ${name}: ${seg.text}`);
       }
@@ -119,7 +125,13 @@ export function buildExportContent(
       if (!hourKeyFilter) {
         lines.push(`### ${formatHourRange(group.hourKey)}`, '');
       }
+      let lastLocation = '';
       for (const seg of group.items) {
+        const loc = (seg.locationLabel || '').trim();
+        if (loc && loc !== lastLocation) {
+          lines.push(`**Locatie:** ${loc}`, '');
+          lastLocation = loc;
+        }
         const name = map.get(seg.speakerId)?.name || seg.speakerId;
         lines.push(`**${name}** · \`${formatClockTime(seg.startTimeIso)}\`  \n${seg.text}`, '');
       }
@@ -204,7 +216,8 @@ export async function shareExportFile(content: string, mimeType: string, filenam
 
 export function formatSingleLineForAutoSave(seg: TranscriptSegment, speakers: SpeakerProfile[]): string {
   const name = speakers.find((s) => s.id === seg.speakerId)?.name || seg.speakerId;
-  return `[${formatClockTime(seg.startTimeIso)}] ${name}: ${seg.text}\n`;
+  const loc = seg.locationLabel?.trim() ? ` (${seg.locationLabel.trim()})` : '';
+  return `[${formatClockTime(seg.startTimeIso)}]${loc} ${name}: ${seg.text}\n`;
 }
 
 export interface FileWritableLike {

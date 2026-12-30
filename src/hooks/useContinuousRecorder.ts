@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RecorderSettings, SpeakerProfile } from '../types';
 import { getLocalHourKey } from '../lib/storage';
 import { identifyLiveSpeaker } from '../lib/api';
+import { captureLocationInfo, type CapturedLocation } from '../lib/location';
 
 export interface ReadyChunkPayload {
   blob: Blob;
@@ -11,6 +12,9 @@ export interface ReadyChunkPayload {
   durationSec: number;
   skippedAsSilence: boolean;
   endedByHourSplit: boolean;
+  locationLabel?: string;
+  latitude?: number;
+  longitude?: number;
 }
 
 export interface LiveSpeakerState {
@@ -122,6 +126,7 @@ export function useContinuousRecorder({
   const [availableMics, setAvailableMics] = useState<AudioInputOption[]>([]);
   const [activeMicLabel, setActiveMicLabel] = useState<string>('Standaard microfoon');
   const [activeMicIsHeadset, setActiveMicIsHeadset] = useState(false);
+  const [activeLocationLabel, setActiveLocationLabel] = useState<string>('');
 
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -144,6 +149,8 @@ export function useContinuousRecorder({
   const chunkPeakRmsRef = useRef(0);
   const chunkSpeechFramesRef = useRef(0);
   const chunkMimeRef = useRef('audio/webm');
+  const locationInfoRef = useRef<CapturedLocation>({ label: '' });
+  const chunkLocationInfoRef = useRef<CapturedLocation>({ label: '' });
   const settingsRef = useRef(settings);
   const knownSpeakersRef = useRef(knownSpeakers);
   const isOnlineRef = useRef(isOnline);
@@ -258,6 +265,19 @@ export function useContinuousRecorder({
     }
   }, []);
 
+  const refreshLocationAsync = useCallback(() => {
+    void captureLocationInfo().then((info) => {
+      if (!info.label) return;
+      locationInfoRef.current = info;
+      if (!chunkLocationInfoRef.current.label) {
+        chunkLocationInfoRef.current = info;
+      }
+      if (statusRef.current !== 'idle') {
+        setActiveLocationLabel(info.label);
+      }
+    });
+  }, []);
+
   const startChunkRecorder = useCallback(() => {
     const stream = streamRef.current;
     if (!stream || stopRequestedRef.current) return;
@@ -281,6 +301,7 @@ export function useContinuousRecorder({
     chunkHourKeyRef.current = startedHourKey;
     chunkPeakRmsRef.current = 0;
     chunkSpeechFramesRef.current = 0;
+    chunkLocationInfoRef.current = locationInfoRef.current;
     hourSplitReasonRef.current = false;
     setChunkSeconds(0);
 
@@ -300,6 +321,9 @@ export function useContinuousRecorder({
         chunkSpeechFramesRef.current >= 4;
       const shouldSkip =
         settingsRef.current.skipSilence && !hadEnoughEnergy && durationSec >= 2;
+      const resolvedLocation = chunkLocationInfoRef.current.label
+        ? chunkLocationInfoRef.current
+        : locationInfoRef.current;
 
       if (blob.size > 400 && durationSec >= 1.2) {
         if (shouldSkip) {
@@ -313,6 +337,9 @@ export function useContinuousRecorder({
           durationSec,
           skippedAsSilence: shouldSkip,
           endedByHourSplit,
+          locationLabel: resolvedLocation.label || undefined,
+          latitude: resolvedLocation.latitude,
+          longitude: resolvedLocation.longitude,
         });
       }
 
@@ -322,8 +349,12 @@ export function useContinuousRecorder({
 
       rotatingRef.current = false;
       hourSplitReasonRef.current = false;
-      if (!stopRequestedRef.current && statusRef.current === 'recording') {
+      if (stopRequestedRef.current) {
+        locationInfoRef.current = { label: '' };
+        chunkLocationInfoRef.current = { label: '' };
+      } else if (statusRef.current === 'recording') {
         startChunkRecorder();
+        refreshLocationAsync();
       }
     };
 
@@ -547,6 +578,7 @@ export function useContinuousRecorder({
       recorder.stop();
     }
     recorderRef.current = null;
+    setActiveLocationLabel('');
     setStatus('idle');
     setSessionSeconds(0);
     setChunkSeconds(0);
@@ -628,11 +660,15 @@ export function useContinuousRecorder({
       setEstimatedDb(0);
       setPeakDb(0);
       setLiveSpeaker(null);
+      locationInfoRef.current = { label: '' };
+      chunkLocationInfoRef.current = { label: '' };
+      setActiveLocationLabel('');
       setStatus('recording');
       statusRef.current = 'recording';
 
       startVisualizer(stream);
       startChunkRecorder();
+      refreshLocationAsync();
       acquireWakeLock();
 
       // Live speaker probing every 7s disabled to avoid draining Gemini API quota (HTTP 429).
@@ -658,9 +694,14 @@ export function useContinuousRecorder({
       }
 
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
+      let elapsedTicks = 0;
       timerRef.current = window.setInterval(() => {
         if (statusRef.current !== 'recording') return;
 
+        elapsedTicks += 1;
+        if (elapsedTicks % 60 === 0) {
+          refreshLocationAsync();
+        }
         setSessionSeconds((s) => s + 1);
         setSecondsToNextHour(computeSecondsToNextHour());
 
@@ -694,7 +735,7 @@ export function useContinuousRecorder({
       }
       cleanupHardware();
     }
-  }, [acquireWakeLock, cleanupHardware, pause, refreshMics, resume, rotateChunk, runLiveSpeakerProbe, startChunkRecorder, startVisualizer, stop]);
+  }, [acquireWakeLock, cleanupHardware, pause, refreshLocationAsync, refreshMics, resume, rotateChunk, runLiveSpeakerProbe, startChunkRecorder, startVisualizer, stop]);
 
   const flushChunkNow = useCallback(() => {
     if (statusRef.current === 'recording') {
@@ -741,6 +782,7 @@ export function useContinuousRecorder({
     availableMics,
     activeMicLabel,
     activeMicIsHeadset,
+    activeLocationLabel,
     refreshMics,
     start,
     pause,

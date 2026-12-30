@@ -45,6 +45,7 @@ interface RecordViewProps {
   availableMics: AudioInputOption[];
   activeMicLabel: string;
   activeMicIsHeadset: boolean;
+  activeLocationLabel?: string;
   onRefreshMics: () => void;
   lastNotice: string | null;
   errorMessage: string | null;
@@ -88,6 +89,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
   availableMics,
   activeMicLabel,
   activeMicIsHeadset,
+  activeLocationLabel,
   onRefreshMics,
   lastNotice,
   errorMessage,

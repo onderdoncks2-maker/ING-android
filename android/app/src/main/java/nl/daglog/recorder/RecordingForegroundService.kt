@@ -48,7 +48,8 @@ data class ServiceSnapshot(
     val nextChunkRemainingSec: Long = 900L,
     val lastExportedAudioPath: String = "",
     val activeMicLabel: String = "Telefoonmicrofoon",
-    val activeMicIsHeadset: Boolean = false
+    val activeMicIsHeadset: Boolean = false,
+    val activeLocationLabel: String = ""
 )
 
 class RecordingForegroundService : Service() {
@@ -56,11 +57,13 @@ class RecordingForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var archive: LocalArchive
     private lateinit var audioDevices: AudioDeviceHelper
+    private lateinit var callMonitor: PhoneCallMonitor
     private var recorder: MediaRecorder? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var timerJob: Job? = null
     private var meterJob: Job? = null
     private var queueJob: Job? = null
+    private var locationJob: Job? = null
 
     private var activeFile: File? = null
     private var activeStartMs: Long = 0L
@@ -68,6 +71,10 @@ class RecordingForegroundService : Service() {
     private var activeChunkSeconds: Long = 0L
     private var totalElapsedSeconds: Long = 0L
     private var lastRequestFinishedMs: Long = 0L
+    private var activeLocation: CapturedLocation = CapturedLocation()
+    private var activeChunkLocation: CapturedLocation = CapturedLocation()
+    private var pausedByCall: Boolean = false
+    private var callResumeJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -78,6 +85,11 @@ class RecordingForegroundService : Service() {
                 activeMicIsHeadset = info.isHeadset
             )
         }
+        callMonitor = PhoneCallMonitor(
+            context = this,
+            onCallStarted = { direction -> handlePhoneCallStarted(direction) },
+            onCallEnded = { event -> handlePhoneCallEnded(event) }
+        )
         createNotificationChannel()
     }
 
@@ -164,9 +176,92 @@ class RecordingForegroundService : Service() {
             activeMicIsHeadset = selectedMic.isHeadset
         )
         updateSnapshot(RecorderRunState.RECORDING, "Opname actief — veilig in broekzak")
+        runCatching { callMonitor.start() }
+        refreshLocationAsync()
+        startLocationLoop()
         startTimerLoop()
         startMeterLoop()
         triggerQueueWorker()
+    }
+
+    private fun handlePhoneCallStarted(direction: String) {
+        if (_snapshot.value.runState != RecorderRunState.RECORDING) return
+        callResumeJob?.cancel()
+        pausedByCall = true
+        runCatching { recorder?.pause() }
+        resetMeter()
+        val label = when (direction) {
+            "incoming" -> "Gepauzeerd tijdens inkomend telefoongesprek"
+            "outgoing" -> "Gepauzeerd tijdens uitgaand telefoongesprek"
+            else -> "Gepauzeerd tijdens telefoongesprek"
+        }
+        updateSnapshot(RecorderRunState.PAUSED, label)
+        refreshNotification(label)
+    }
+
+    private fun handlePhoneCallEnded(event: CallEndedEvent) {
+        val shouldResume = pausedByCall
+        val callLocation = activeLocation
+        scope.launch {
+            // Geef Android kort de tijd om het gesprek in het bellogboek weg te schrijven
+            delay(1_200L)
+            val details = PhoneCallMonitor.lookupLatestCallLog(
+                context = this@RecordingForegroundService,
+                approxStartMs = event.startMs,
+                fallbackDirection = event.direction
+            )
+            val finalDirection = details?.direction?.ifBlank { event.direction } ?: event.direction
+            val finalNumber = details?.phoneNumber.orEmpty()
+            val finalStartMs = if (details != null && details.startMs > 0L) details.startMs else event.startMs
+            val finalEndMs = if (details != null && details.endMs >= finalStartMs) details.endMs else event.endMs
+
+            runCatching {
+                archive.appendPhoneCallEntry(
+                    direction = finalDirection,
+                    phoneNumber = finalNumber,
+                    startMs = finalStartMs,
+                    endMs = finalEndMs,
+                    location = callLocation
+                )
+            }
+            _events.value = System.currentTimeMillis()
+
+            if (shouldResume && pausedByCall && _snapshot.value.runState == RecorderRunState.PAUSED) {
+                pausedByCall = false
+                callResumeJob?.cancel()
+                callResumeJob = scope.launch {
+                    delay(400L)
+                    resumeRecording(statusMessage = "Opname hervat na telefoongesprek")
+                }
+            }
+        }
+    }
+
+    private fun startLocationLoop() {
+        locationJob?.cancel()
+        locationJob = scope.launch {
+            while (true) {
+                delay(LOCATION_REFRESH_INTERVAL_MS)
+                if (_snapshot.value.runState == RecorderRunState.RECORDING) {
+                    refreshLocationAsync()
+                }
+            }
+        }
+    }
+
+    private fun refreshLocationAsync() {
+        scope.launch {
+            val resolved = runCatching {
+                LocationHelper.resolveCurrentLocation(this@RecordingForegroundService)
+            }.getOrDefault(CapturedLocation())
+            if (resolved.label.isNotBlank()) {
+                activeLocation = resolved
+                if (activeChunkLocation.label.isBlank()) {
+                    activeChunkLocation = resolved
+                }
+                _snapshot.value = _snapshot.value.copy(activeLocationLabel = resolved.label)
+            }
+        }
     }
 
     private data class RecorderProfile(
@@ -220,6 +315,7 @@ class RecordingForegroundService : Service() {
                 activeStartMs = nowMs
                 activeHourKey = hourKey
                 activeChunkSeconds = 0L
+                activeChunkLocation = activeLocation
                 return true
             } catch (e: Throwable) {
                 lastError = e
@@ -237,12 +333,19 @@ class RecordingForegroundService : Service() {
     private fun stopRecordingWithError(message: String) {
         timerJob?.cancel()
         meterJob?.cancel()
+        locationJob?.cancel()
+        callResumeJob?.cancel()
+        pausedByCall = false
+        runCatching { callMonitor.stop() }
         runCatching { recorder?.release() }
         recorder = null
         activeFile = null
+        activeLocation = CapturedLocation()
+        activeChunkLocation = CapturedLocation()
         runCatching { audioDevices.stopMonitoring() }
         releaseWakeLock()
         resetMeter()
+        _snapshot.value = _snapshot.value.copy(activeLocationLabel = "")
         updateSnapshot(RecorderRunState.IDLE, message)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
@@ -252,6 +355,7 @@ class RecordingForegroundService : Service() {
         val file = activeFile
         val startMs = activeStartMs
         val hourKey = activeHourKey
+        val chunkLoc = if (activeChunkLocation.label.isNotBlank()) activeChunkLocation else activeLocation
         activeFile = null
 
         runCatching {
@@ -271,7 +375,10 @@ class RecordingForegroundService : Service() {
                 hourKey = hourKey,
                 clipFileName = file.name,
                 startTimeIso = iso,
-                durationSec = durationSec
+                durationSec = durationSec,
+                locationLabel = chunkLoc.label,
+                latitude = chunkLoc.latitude,
+                longitude = chunkLoc.longitude
             )
             archive.enqueueJob(job)
             triggerQueueWorker()
@@ -293,6 +400,7 @@ class RecordingForegroundService : Service() {
         finishCurrentChunkAndQueue()
         if (_snapshot.value.runState == RecorderRunState.RECORDING) {
             if (startNewChunk()) {
+                refreshLocationAsync()
                 updateSnapshot(RecorderRunState.RECORDING, reason)
             }
         }
@@ -300,24 +408,27 @@ class RecordingForegroundService : Service() {
 
     private fun pauseRecording() {
         if (_snapshot.value.runState != RecorderRunState.RECORDING) return
+        pausedByCall = false
+        callResumeJob?.cancel()
         runCatching { recorder?.pause() }
         resetMeter()
         updateSnapshot(RecorderRunState.PAUSED, "Opname gepauzeerd")
         refreshNotification("Opname gepauzeerd")
     }
 
-    private fun resumeRecording() {
+    private fun resumeRecording(statusMessage: String = "Opname hervat") {
         if (_snapshot.value.runState != RecorderRunState.PAUSED) return
+        pausedByCall = false
         val resumed = runCatching { recorder?.resume() }.isSuccess
         if (!resumed) {
             if (startNewChunk()) {
-                updateSnapshot(RecorderRunState.RECORDING, "Opname hervat")
+                updateSnapshot(RecorderRunState.RECORDING, statusMessage)
                 startMeterLoop()
                 refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
             }
             return
         }
-        updateSnapshot(RecorderRunState.RECORDING, "Opname hervat")
+        updateSnapshot(RecorderRunState.RECORDING, statusMessage)
         startMeterLoop()
         refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
     }
@@ -325,10 +436,17 @@ class RecordingForegroundService : Service() {
     private fun stopRecordingSession() {
         timerJob?.cancel()
         meterJob?.cancel()
+        locationJob?.cancel()
+        callResumeJob?.cancel()
+        pausedByCall = false
+        runCatching { callMonitor.stop() }
         finishCurrentChunkAndQueue()
+        activeLocation = CapturedLocation()
+        activeChunkLocation = CapturedLocation()
         runCatching { audioDevices.stopMonitoring() }
         releaseWakeLock()
         resetMeter()
+        _snapshot.value = _snapshot.value.copy(activeLocationLabel = "")
         updateSnapshot(RecorderRunState.IDLE, "Opname opgeslagen")
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
@@ -627,6 +745,9 @@ class RecordingForegroundService : Service() {
     override fun onDestroy() {
         timerJob?.cancel()
         meterJob?.cancel()
+        locationJob?.cancel()
+        callResumeJob?.cancel()
+        runCatching { callMonitor.stop() }
         audioDevices.stopMonitoring()
         releaseWakeLock()
         scope.cancel()
@@ -679,6 +800,7 @@ class RecordingForegroundService : Service() {
         const val NOTIFICATION_ID = 1001
         const val WAVEFORM_BAR_COUNT = 28
         private const val QUEUE_GAP_MS = 25_000L
+        private const val LOCATION_REFRESH_INTERVAL_MS = 60_000L
         private const val RATE_LIMIT_RETRY_SEC = 60
         private const val MAX_RATE_LIMIT_ATTEMPTS = 12
         const val ACTION_START = "nl.daglog.recorder.START"

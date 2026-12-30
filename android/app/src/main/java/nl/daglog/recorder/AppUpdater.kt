@@ -38,6 +38,7 @@ object AppUpdater {
             requestMethod = "GET"
             connectTimeout = 8_000
             readTimeout = 8_000
+            instanceFollowRedirects = true
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Cache-Control", "no-cache")
         }

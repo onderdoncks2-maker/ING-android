@@ -64,6 +64,18 @@ class LocalArchive(context: Context) {
             prefs.edit().putString("update_feed_url", value.trim()).apply()
         }
 
+    var askedLocationOnce: Boolean
+        get() = prefs.getBoolean("asked_location_once", false)
+        set(value) {
+            prefs.edit().putBoolean("asked_location_once", value).apply()
+        }
+
+    var askedPhoneOnce: Boolean
+        get() = prefs.getBoolean("asked_phone_once", false)
+        set(value) {
+            prefs.edit().putBoolean("asked_phone_once", value).apply()
+        }
+
     fun getAudioFile(fileName: String): File = File(audioDir, fileName)
 
     fun getHourlyTranscriptFile(hourKey: String): File {
@@ -142,7 +154,14 @@ class LocalArchive(context: Context) {
                     offsetStartSec = obj.optDouble("offsetStartSec", 0.0),
                     offsetEndSec = obj.optDouble("offsetEndSec", 0.0),
                     text = obj.getString("text"),
-                    topic = obj.optString("topic", "")
+                    topic = obj.optString("topic", ""),
+                    locationLabel = obj.optString("locationLabel", ""),
+                    latitude = if (obj.has("latitude") && !obj.isNull("latitude")) obj.optDouble("latitude") else null,
+                    longitude = if (obj.has("longitude") && !obj.isNull("longitude")) obj.optDouble("longitude") else null,
+                    entryType = obj.optString("entryType", "transcript"),
+                    callDirection = obj.optString("callDirection", ""),
+                    phoneNumber = obj.optString("phoneNumber", ""),
+                    endTimeIso = obj.optString("endTimeIso", "")
                 )
             }.sortedBy { it.startTimeIso }
         }.getOrDefault(emptyList())
@@ -164,6 +183,13 @@ class LocalArchive(context: Context) {
                     put("offsetEndSec", e.offsetEndSec)
                     put("text", e.text)
                     put("topic", e.topic)
+                    put("locationLabel", e.locationLabel)
+                    if (e.latitude != null) put("latitude", e.latitude)
+                    if (e.longitude != null) put("longitude", e.longitude)
+                    if (e.entryType != "transcript") put("entryType", e.entryType)
+                    if (e.callDirection.isNotBlank()) put("callDirection", e.callDirection)
+                    if (e.phoneNumber.isNotBlank()) put("phoneNumber", e.phoneNumber)
+                    if (e.endTimeIso.isNotBlank()) put("endTimeIso", e.endTimeIso)
                 }
             )
         }
@@ -185,8 +211,17 @@ class LocalArchive(context: Context) {
 
         val added = mutableListOf<TranscriptEntry>()
         val txtFile = getHourlyTranscriptFile(job.hourKey)
-        if (!txtFile.exists()) {
+        val fileIsNew = !txtFile.exists()
+        if (fileIsNew) {
             txtFile.appendText("Daglog Transcript — ${formatHourRange(job.hourKey)} (${job.dateKey})\n\n")
+        }
+
+        val lastLocInHour = existingSegments
+            .filter { it.hourKey == job.hourKey && it.locationLabel.isNotBlank() }
+            .maxByOrNull { it.startTimeIso }
+            ?.locationLabel ?: ""
+        if (job.locationLabel.isNotBlank() && (fileIsNew || job.locationLabel != lastLocInHour)) {
+            txtFile.appendText("Locatie: ${job.locationLabel}\n")
         }
 
         result.segments.forEachIndexed { idx, seg ->
@@ -223,7 +258,10 @@ class LocalArchive(context: Context) {
                 offsetStartSec = startOffset,
                 offsetEndSec = endOffset,
                 text = seg.text.trim(),
-                topic = if (idx == 0) result.topic else ""
+                topic = if (idx == 0) result.topic else "",
+                locationLabel = job.locationLabel,
+                latitude = job.latitude,
+                longitude = job.longitude
             )
             added.add(entry)
             txtFile.appendText("[${clockFmt.format(Date(absStartMs))}] ${sp.name}: ${entry.text}\n")
@@ -233,6 +271,65 @@ class LocalArchive(context: Context) {
         existingSegments.addAll(added)
         saveSegments(existingSegments.sortedBy { it.startTimeIso })
         return added
+    }
+
+    @Synchronized
+    fun appendPhoneCallEntry(
+        direction: String,
+        phoneNumber: String,
+        startMs: Long,
+        endMs: Long,
+        location: CapturedLocation
+    ): TranscriptEntry {
+        val safeStartMs = startMs.coerceAtMost(endMs)
+        val safeEndMs = endMs.coerceAtLeast(safeStartMs)
+        val dateKey = dateKeyFor(safeStartMs)
+        val hourKey = hourKeyFor(safeStartMs)
+        val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+        val clockFmt = SimpleDateFormat("HH:mm", Locale("nl", "NL"))
+        val startClock = clockFmt.format(Date(safeStartMs))
+        val endClock = clockFmt.format(Date(safeEndMs))
+        val numberDisplay = phoneNumber.trim().ifBlank { "onbekend nummer" }
+        val durationSec = ((safeEndMs - safeStartMs) / 1000.0).coerceAtLeast(0.0)
+
+        val summaryText = when (direction) {
+            "incoming" -> "Inkomend telefoongesprek van $numberDisplay (start $startClock · stop $endClock)"
+            "outgoing" -> "Uitgaand telefoongesprek naar $numberDisplay (start $startClock · stop $endClock)"
+            "missed" -> "Gemist inkomend telefoongesprek van $numberDisplay ($startClock)"
+            else -> "Telefoongesprek ($numberDisplay · start $startClock · stop $endClock)"
+        }
+
+        val entry = TranscriptEntry(
+            id = "call-$safeStartMs-${System.nanoTime()}",
+            dateKey = dateKey,
+            hourKey = hourKey,
+            clipFileName = "",
+            speakerId = "system-call",
+            startTimeIso = isoFmt.format(Date(safeStartMs)),
+            endTimeIso = isoFmt.format(Date(safeEndMs)),
+            offsetStartSec = 0.0,
+            offsetEndSec = durationSec,
+            text = summaryText,
+            topic = "Telefoongesprek",
+            locationLabel = location.label,
+            latitude = location.latitude,
+            longitude = location.longitude,
+            entryType = "call",
+            callDirection = direction,
+            phoneNumber = numberDisplay
+        )
+
+        val existing = loadSegments().toMutableList()
+        existing.add(entry)
+        saveSegments(existing.sortedBy { it.startTimeIso })
+
+        val txtFile = getHourlyTranscriptFile(hourKey)
+        if (!txtFile.exists()) {
+            txtFile.appendText("Daglog Transcript — ${formatHourRange(hourKey)} ($dateKey)\n\n")
+        }
+        val locSuffix = if (location.label.isNotBlank()) " · Locatie: ${location.label}" else ""
+        txtFile.appendText("[$startClock–$endClock] $summaryText$locSuffix\n")
+        return entry
     }
 
     @Synchronized
@@ -250,7 +347,10 @@ class LocalArchive(context: Context) {
                     startTimeIso = obj.getString("startTimeIso"),
                     durationSec = obj.optDouble("durationSec", 60.0),
                     attempts = obj.optInt("attempts", 0),
-                    lastError = obj.optString("lastError", "")
+                    lastError = obj.optString("lastError", ""),
+                    locationLabel = obj.optString("locationLabel", ""),
+                    latitude = if (obj.has("latitude") && !obj.isNull("latitude")) obj.optDouble("latitude") else null,
+                    longitude = if (obj.has("longitude") && !obj.isNull("longitude")) obj.optDouble("longitude") else null
                 )
             }
         }.getOrDefault(emptyList())
@@ -270,6 +370,9 @@ class LocalArchive(context: Context) {
                     put("durationSec", j.durationSec)
                     put("attempts", j.attempts)
                     put("lastError", j.lastError)
+                    put("locationLabel", j.locationLabel)
+                    if (j.latitude != null) put("latitude", j.latitude)
+                    if (j.longitude != null) put("longitude", j.longitude)
                 }
             )
         }

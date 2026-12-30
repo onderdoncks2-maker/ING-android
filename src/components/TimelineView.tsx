@@ -10,6 +10,9 @@ import {
   Download,
   ChevronDown,
   ChevronUp,
+  MapPin,
+  RotateCcw,
+  ExternalLink,
 } from 'lucide-react';
 import type { DaySummary, SpeakerProfile, TranscriptSegment } from '../types';
 import {
@@ -19,6 +22,11 @@ import {
   formatHourRange,
   getSegmentHourKey,
 } from '../lib/storage';
+import {
+  buildOpenStreetMapEmbedUrl,
+  buildOpenStreetMapUrl,
+  formatCoords,
+} from '../lib/location';
 import { InlineAudioButton, type ActivePlaybackTarget } from './AudioFragmentPlayer';
 
 interface TimelineViewProps {
@@ -43,25 +51,157 @@ interface TimelineViewProps {
   compactTitle?: boolean;
 }
 
+const SEARCH_CONNECTORS = new Set(['en', 'of', '&']);
+const OPTIONAL_COMPANY_SUFFIXES = new Set(['bv', 'nv', 'bvba', 'vof', 'cv', 'cvba', 'vzw']);
+
+function getSearchTerms(query: string): string[] {
+  const raw = query
+    .split(/[\s,;]+/)
+    .map((t) => t.replace(/^[.!?]+|[.!?]+$/g, '').trim())
+    .filter(Boolean);
+  if (raw.length <= 1) return raw;
+  const withoutConnectors = raw.filter((t) => !SEARCH_CONNECTORS.has(normalizeSearch(t)));
+  return withoutConnectors.length > 0 ? withoutConnectors : raw;
+}
+
+function normalizeSearch(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function compactSearch(value: string): string {
+  return normalizeSearch(value).replace(/[\s\-_.'’]+/g, '');
+}
+
+function damerauLevenshteinWithin(a: string, b: string, maxDist: number): boolean {
+  if (Math.abs(a.length - b.length) > maxDist) return false;
+  const lenA = a.length;
+  const lenB = b.length;
+  const dp: number[][] = Array.from({ length: lenA + 1 }, () => Array(lenB + 1).fill(0));
+  for (let i = 0; i <= lenA; i++) dp[i][0] = i;
+  for (let j = 0; j <= lenB; j++) dp[0][j] = j;
+  for (let i = 1; i <= lenA; i++) {
+    let rowMin = maxDist + 1;
+    for (let j = 1; j <= lenB; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let val = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        val = Math.min(val, dp[i - 2][j - 2] + 1);
+      }
+      dp[i][j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return false;
+  }
+  return dp[lenA][lenB] <= maxDist;
+}
+
+function termMatchesText(term: string, normHaystack: string, compactHaystack: string, words: string[]): boolean {
+  const normTerm = normalizeSearch(term);
+  if (!normTerm) return true;
+  if (normHaystack.includes(normTerm)) return true;
+
+  const compTerm = compactSearch(term);
+  if (compTerm.length >= 4 && compactHaystack.includes(compTerm)) return true;
+
+  if (normTerm.length >= 5) {
+    const maxDist = normTerm.length >= 8 ? 2 : 1;
+    for (const w of words) {
+      if (w.length >= 4 && damerauLevenshteinWithin(normTerm, w, maxDist)) return true;
+      if (w.length >= normTerm.length && w.startsWith(normTerm.slice(0, Math.max(4, normTerm.length - 2)))) {
+        if (damerauLevenshteinWithin(normTerm, w.slice(0, normTerm.length), maxDist)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function buildFlexiblePattern(term: string): string {
+  const chars = term.replace(/[\s\-_.'’]/g, '').split('');
+  if (chars.length === 0) return '';
+  return chars
+    .map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('[\\s\\-]*');
+}
+
 function renderHighlightedText(text: string, query: string): React.ReactNode {
-  const trimmed = query.trim();
-  if (!trimmed) return text;
-  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`(${escaped})`, 'gi');
-  const parts = text.split(regex);
-  if (parts.length <= 1) return text;
-  return parts.map((part, idx) =>
-    part.toLowerCase() === trimmed.toLowerCase() ? (
+  const terms = getSearchTerms(query);
+  if (terms.length === 0 || !text) return text;
+
+  const ranges: Array<[number, number]> = [];
+  const normText = normalizeSearch(text);
+
+  for (const rawTerm of terms) {
+    const normTerm = normalizeSearch(rawTerm);
+    if (!normTerm) continue;
+
+    // Direct or hyphen/space-insensitive match (e.g. sintpietersnieuwstraat -> Sint-Pietersnieuwstraat)
+    const flexPattern = normTerm.length >= 4 ? buildFlexiblePattern(normTerm) : normTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    try {
+      const rx = new RegExp(flexPattern, 'gi');
+      let m: RegExpExecArray | null;
+      while ((m = rx.exec(normText)) !== null) {
+        if (m[0].length === 0) {
+          rx.lastIndex++;
+          continue;
+        }
+        ranges.push([m.index, m.index + m[0].length]);
+      }
+    } catch {
+      // ignore invalid regex
+    }
+
+    // Typo-tolerant highlight for single words (e.g. evergme -> Evergem)
+    if (normTerm.length >= 5) {
+      const maxDist = normTerm.length >= 8 ? 2 : 1;
+      const wordRx = /[\p{L}\p{N}]+/gu;
+      let wm: RegExpExecArray | null;
+      while ((wm = wordRx.exec(normText)) !== null) {
+        const word = wm[0];
+        if (word.length >= 4 && damerauLevenshteinWithin(normTerm, word, maxDist)) {
+          ranges.push([wm.index, wm.index + word.length]);
+        }
+      }
+    }
+  }
+
+  if (ranges.length === 0) return text;
+
+  // Merge overlapping ranges
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const merged: Array<[number, number]> = [ranges[0]];
+  for (let i = 1; i < ranges.length; i++) {
+    const prev = merged[merged.length - 1];
+    const curr = ranges[i];
+    if (curr[0] <= prev[1]) {
+      prev[1] = Math.max(prev[1], curr[1]);
+    } else {
+      merged.push(curr);
+    }
+  }
+
+  const out: React.ReactNode[] = [];
+  let cursor = 0;
+  merged.forEach(([start, end], idx) => {
+    if (start > cursor) {
+      out.push(<React.Fragment key={`t-${idx}`}>{text.slice(cursor, start)}</React.Fragment>);
+    }
+    out.push(
       <mark
-        key={idx}
-        className="bg-[#007AFF]/20 dark:bg-[#0A84FF]/35 text-[#1D1D1F] dark:text-white rounded px-0.5"
+        key={`m-${idx}`}
+        className="bg-[#E6FF00] text-zinc-950 font-medium rounded-sm px-0.5"
       >
-        {part}
+        {text.slice(start, end)}
       </mark>
-    ) : (
-      <React.Fragment key={idx}>{part}</React.Fragment>
-    )
-  );
+    );
+    cursor = end;
+  });
+  if (cursor < text.length) {
+    out.push(<React.Fragment key="t-end">{text.slice(cursor)}</React.Fragment>);
+  }
+  return out;
 }
 
 export const TimelineView: React.FC<TimelineViewProps> = ({
@@ -93,6 +233,16 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   const [draftText, setDraftText] = useState('');
   const [renamingSpeakerId, setRenamingSpeakerId] = useState<string | null>(null);
   const [draftSpeakerName, setDraftSpeakerName] = useState('');
+  const [flippedIds, setFlippedIds] = useState<Set<string>>(() => new Set());
+
+  const toggleFlip = (id: string) => {
+    setFlippedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const speakerById = useMemo(
     () => new Map(speakers.map((s) => [s.id, s])),
@@ -114,18 +264,56 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   }, [baseSegments, speakers]);
 
   const filtered = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const terms = getSearchTerms(searchQuery);
+    if (terms.length === 0) {
+      return baseSegments.filter((seg) => speakerFilter === 'all' || seg.speakerId === speakerFilter);
+    }
+
+    const knownSpeakerNames = new Set(
+      speakers.map((s) => normalizeSearch(s.name).trim()).filter(Boolean)
+    );
+    // Also recognize common speaker self/pronoun reference "ik" if used alongside another speaker
+    const speakerTerms: string[] = [];
+    const nonSpeakerTerms: string[] = [];
+
+    for (const term of terms) {
+      const norm = normalizeSearch(term);
+      if (knownSpeakerNames.has(norm) || norm === 'ik') {
+        speakerTerms.push(term);
+      } else {
+        nonSpeakerTerms.push(term);
+      }
+    }
+
+    const useSpeakerOr = speakerTerms.length >= 2;
+    const requiredOtherTerms = nonSpeakerTerms.filter((t) => {
+      const norm = normalizeSearch(t);
+      return !(nonSpeakerTerms.length > 1 && OPTIONAL_COMPANY_SUFFIXES.has(norm));
+    });
+    const finalOtherTerms = requiredOtherTerms.length > 0 ? requiredOtherTerms : nonSpeakerTerms;
+
     return baseSegments.filter((seg) => {
       if (speakerFilter !== 'all' && seg.speakerId !== speakerFilter) return false;
-      if (!q) return true;
       const speakerName = speakerById.get(seg.speakerId)?.name || seg.speakerId;
-      return (
-        seg.text.toLowerCase().includes(q) ||
-        speakerName.toLowerCase().includes(q) ||
-        (seg.topic || '').toLowerCase().includes(q)
-      );
+      const rawHaystack = `${seg.text} ${speakerName} ${seg.topic || ''} ${seg.locationLabel || ''}`;
+      const normHaystack = normalizeSearch(rawHaystack);
+      const compactHaystack = compactSearch(rawHaystack);
+      const words = normHaystack.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+
+      if (useSpeakerOr) {
+        const normSp = normalizeSearch(speakerName);
+        const matchesSpeakerOr = speakerTerms.some((st) => {
+          const nst = normalizeSearch(st);
+          return normSp.includes(nst) || termMatchesText(st, normHaystack, compactHaystack, words);
+        });
+        if (!matchesSpeakerOr) return false;
+        return finalOtherTerms.every((term) => termMatchesText(term, normHaystack, compactHaystack, words));
+      }
+
+      const combinedRequired = [...speakerTerms, ...finalOtherTerms];
+      return combinedRequired.every((term) => termMatchesText(term, normHaystack, compactHaystack, words));
     });
-  }, [baseSegments, searchQuery, speakerFilter, speakerById]);
+  }, [baseSegments, searchQuery, speakerFilter, speakerById, speakers]);
 
   const hourGroups = useMemo(() => {
     const groups: Array<{
@@ -275,7 +463,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Zoek in alle gesprekken, onderwerpen of sprekers..."
+                placeholder="Zoek op tekst, spreker of locatie (bv. Marc, Dorpsplein)..."
                 className="liquid-glass w-full min-h-[44px] pl-10 pr-4 rounded-2xl text-sm text-[#1D1D1F] dark:text-[#F5F5F7] placeholder:text-black/40 dark:placeholder:text-white/40 focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50"
               />
             </div>
@@ -460,148 +648,268 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                       const hasAudio = availableClipIds.has(seg.chunkId);
                       const offsetStart = seg.offsetStartSec ?? 0;
                       const offsetEnd = seg.offsetEndSec ?? Math.max(offsetStart + 1, seg.durationSec);
+                      const isFlipped = flippedIds.has(seg.id) && !isEditing && !isRenaming;
+                      const hasCoords =
+                        typeof seg.latitude === 'number' &&
+                        typeof seg.longitude === 'number' &&
+                        Number.isFinite(seg.latitude) &&
+                        Number.isFinite(seg.longitude);
+                      const hasLocation = Boolean(seg.locationLabel?.trim()) || hasCoords;
+                      const mapUrl = hasLocation
+                        ? buildOpenStreetMapUrl(seg.latitude, seg.longitude, seg.locationLabel)
+                        : '';
 
                       return (
-                        <article
-                          key={seg.id}
-                          className="px-5 py-4 hover:bg-zinc-50/70 dark:hover:bg-zinc-800/30 transition-colors"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                              <span
-                                className="w-2.5 h-2.5 rounded-full shrink-0"
-                                style={{ backgroundColor: speaker.color }}
-                              />
-                              {isRenaming ? (
-                                <div className="flex items-center gap-1">
-                                  <input
-                                    type="text"
-                                    value={draftSpeakerName}
-                                    onChange={(e) => setDraftSpeakerName(e.target.value)}
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter') commitRename();
-                                      if (e.key === 'Escape') setRenamingSpeakerId(null);
-                                    }}
-                                    autoFocus
-                                    className="h-7 w-32 px-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs font-medium text-zinc-900 dark:text-zinc-100"
+                        <div key={seg.id} className="flip-scene">
+                          <div className={`flip-card ${isFlipped ? 'flip-card-flipped' : ''}`}>
+                            {/* Front Face: Clean Script */}
+                            <article
+                              onClick={() => {
+                                if (!isEditing && !isRenaming) toggleFlip(seg.id);
+                              }}
+                              title="Tik om te draaien en de locatie te zien"
+                              className={`flip-face px-5 py-4 transition-colors cursor-pointer hover:bg-zinc-50/70 dark:hover:bg-zinc-800/30 ${
+                                isFlipped ? 'pointer-events-none' : ''
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: speaker.color }}
+                                  />
+                                  {isRenaming ? (
+                                    <div
+                                      className="flex items-center gap-1"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <input
+                                        type="text"
+                                        value={draftSpeakerName}
+                                        onChange={(e) => setDraftSpeakerName(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') commitRename();
+                                          if (e.key === 'Escape') setRenamingSpeakerId(null);
+                                        }}
+                                        autoFocus
+                                        className="h-7 w-32 px-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs font-medium text-zinc-900 dark:text-zinc-100"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={commitRename}
+                                        className="p-1 text-zinc-700 dark:text-zinc-200 cursor-pointer"
+                                        aria-label="Naam opslaan"
+                                      >
+                                        <Check className="w-3.5 h-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setRenamingSpeakerId(null)}
+                                        className="p-1 text-zinc-400 cursor-pointer"
+                                        aria-label="Annuleren"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        startRename(speaker);
+                                      }}
+                                      title="Tik om spreker te hernoemen"
+                                      className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:underline cursor-pointer truncate"
+                                    >
+                                      {renderHighlightedText(speaker.name, searchQuery)}
+                                    </button>
+                                  )}
+
+                                  <span className="text-xs text-zinc-400 font-mono tabular-nums">
+                                    {formatClockTime(seg.startTimeIso)}
+                                  </span>
+                                  {hasLocation && (
+                                    <MapPin
+                                      className="w-3 h-3 text-[#007AFF]/70 dark:text-[#0A84FF]/80 shrink-0"
+                                      aria-label="Locatie beschikbaar"
+                                    />
+                                  )}
+                                  {seg.topic && (
+                                    <span className="text-xs text-zinc-500 dark:text-zinc-400 truncate max-w-[160px]">
+                                      <span aria-hidden="true">· </span>
+                                      {renderHighlightedText(seg.topic, searchQuery)}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div
+                                  className="flex items-center gap-1 shrink-0"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <InlineAudioButton
+                                    segmentId={seg.id}
+                                    chunkId={seg.chunkId}
+                                    offsetStartSec={offsetStart}
+                                    offsetEndSec={offsetEnd}
+                                    hasAudio={hasAudio}
+                                    activeTarget={activePlayback}
+                                    onPlay={onPlayFragment}
+                                    onStop={onStopFragment}
                                   />
                                   <button
                                     type="button"
-                                    onClick={commitRename}
-                                    className="p-1 text-zinc-700 dark:text-zinc-200 cursor-pointer"
-                                    aria-label="Naam opslaan"
+                                    onClick={() => startEdit(seg)}
+                                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                    aria-label="Bewerk regel"
                                   >
-                                    <Check className="w-3.5 h-3.5" />
+                                    <Pencil className="w-3.5 h-3.5" />
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => setRenamingSpeakerId(null)}
-                                    className="p-1 text-zinc-400 cursor-pointer"
-                                    aria-label="Annuleren"
+                                    onClick={() => onDeleteSegment(seg.id)}
+                                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                    aria-label="Verwijder regel"
                                   >
-                                    <X className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => startRename(speaker)}
-                                  title="Tik om spreker te hernoemen"
-                                  className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:underline cursor-pointer truncate"
-                                >
-                                  {renderHighlightedText(speaker.name, searchQuery)}
-                                </button>
-                              )}
-
-                              <span className="text-xs text-zinc-400 font-mono tabular-nums">
-                                {formatClockTime(seg.startTimeIso)}
-                              </span>
-                              {seg.topic && (
-                                <span className="text-xs text-zinc-500 dark:text-zinc-400 truncate max-w-[160px]">
-                                  <span aria-hidden="true">· </span>
-                                  {renderHighlightedText(seg.topic, searchQuery)}
-                                </span>
-                              )}
-                            </div>
-
-                            <div className="flex items-center gap-1 shrink-0">
-                              <InlineAudioButton
-                                segmentId={seg.id}
-                                chunkId={seg.chunkId}
-                                offsetStartSec={offsetStart}
-                                offsetEndSec={offsetEnd}
-                                hasAudio={hasAudio}
-                                activeTarget={activePlayback}
-                                onPlay={onPlayFragment}
-                                onStop={onStopFragment}
-                              />
-                              <button
-                                type="button"
-                                onClick={() => startEdit(seg)}
-                                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                                aria-label="Bewerk regel"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onDeleteSegment(seg.id)}
-                                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                                aria-label="Verwijder regel"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </div>
-
-                          {isEditing ? (
-                            <div className="mt-2.5 space-y-2.5">
-                              <textarea
-                                value={draftText}
-                                onChange={(e) => setDraftText(e.target.value)}
-                                rows={3}
-                                className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.14] bg-black/[0.03] dark:bg-white/[0.05] p-3 text-sm text-[#1D1D1F] dark:text-[#F5F5F7] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50"
-                              />
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                {speakers.length > 1 ? (
-                                  <select
-                                    value={seg.speakerId}
-                                    onChange={(e) => onChangeSegmentSpeaker(seg.id, e.target.value)}
-                                    className="h-9 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs text-zinc-700 dark:text-zinc-200"
-                                  >
-                                    {speakers.map((s) => (
-                                      <option key={s.id} value={s.id}>
-                                        {s.name}
-                                      </option>
-                                    ))}
-                                  </select>
-                                ) : (
-                                  <span />
-                                )}
-                                <div className="flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditingId(null)}
-                                    className="min-h-[36px] px-3 rounded-lg text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                                  >
-                                    Annuleer
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={commitEdit}
-                                    className="min-h-[36px] px-3.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium cursor-pointer"
-                                  >
-                                    Opslaan
+                                    <Trash2 className="w-3.5 h-3.5" />
                                   </button>
                                 </div>
                               </div>
+
+                              {isEditing ? (
+                                <div
+                                  className="mt-2.5 space-y-2.5"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <textarea
+                                    value={draftText}
+                                    onChange={(e) => setDraftText(e.target.value)}
+                                    rows={3}
+                                    className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.14] bg-black/[0.03] dark:bg-white/[0.05] p-3 text-sm text-[#1D1D1F] dark:text-[#F5F5F7] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50"
+                                  />
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    {speakers.length > 1 ? (
+                                      <select
+                                        value={seg.speakerId}
+                                        onChange={(e) => onChangeSegmentSpeaker(seg.id, e.target.value)}
+                                        className="h-9 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs text-zinc-700 dark:text-zinc-200"
+                                      >
+                                        {speakers.map((s) => (
+                                          <option key={s.id} value={s.id}>
+                                            {s.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    ) : (
+                                      <span />
+                                    )}
+                                    <div className="flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingId(null)}
+                                        className="min-h-[36px] px-3 rounded-lg text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                      >
+                                        Annuleer
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={commitEdit}
+                                        className="min-h-[36px] px-3.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium cursor-pointer"
+                                      >
+                                        Opslaan
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              ) : (
+                                <p className="mt-1.5 text-[15px] leading-relaxed text-zinc-800 dark:text-zinc-200 pl-4.5">
+                                  {renderHighlightedText(seg.text, searchQuery)}
+                                </p>
+                              )}
+                            </article>
+
+                            {/* Back Face: Location & Map Preview */}
+                            <div
+                              onClick={() => toggleFlip(seg.id)}
+                              className={`flip-face flip-face-back px-5 py-4 bg-black/[0.02] dark:bg-white/[0.03] cursor-pointer flex flex-col justify-between gap-3 ${
+                                !isFlipped ? 'pointer-events-none' : ''
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <MapPin className="w-4 h-4 text-[#007AFF] dark:text-[#0A84FF] shrink-0" />
+                                  <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                                    {seg.locationLabel?.trim()
+                                      ? renderHighlightedText(seg.locationLabel.trim(), searchQuery)
+                                      : 'Opnamelocatie'}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleFlip(seg.id);
+                                  }}
+                                  className="min-h-[32px] inline-flex items-center gap-1 px-2.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-black/[0.1] dark:hover:bg-white/[0.14] cursor-pointer shrink-0"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  <span>Terug</span>
+                                </button>
+                              </div>
+
+                              {hasCoords && isFlipped ? (
+                                <div
+                                  className="space-y-2.5"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div className="relative h-40 w-full overflow-hidden rounded-2xl border border-black/[0.08] dark:border-white/[0.12] bg-zinc-200 dark:bg-zinc-900">
+                                    <iframe
+                                      title={`Kaart van ${seg.locationLabel || 'opnamelocatie'}`}
+                                      src={buildOpenStreetMapEmbedUrl(seg.latitude!, seg.longitude!)}
+                                      loading="lazy"
+                                      className="h-full w-full border-0"
+                                    />
+                                  </div>
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
+                                      {formatCoords(seg.latitude!, seg.longitude!)} · {formatClockTime(seg.startTimeIso)}
+                                    </span>
+                                    <a
+                                      href={mapUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-xs font-medium text-[#007AFF] dark:text-[#0A84FF] hover:underline"
+                                    >
+                                      <span>Open op kaart</span>
+                                      <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  </div>
+                                </div>
+                              ) : hasLocation ? (
+                                <div
+                                  className="flex items-center justify-between gap-2 flex-wrap"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                                    Opgenomen om {formatClockTime(seg.startTimeIso)} ({speaker.name})
+                                  </span>
+                                  <a
+                                    href={mapUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-xs font-medium text-[#007AFF] dark:text-[#0A84FF] hover:underline"
+                                  >
+                                    <span>Zoek op kaart</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                </div>
+                              ) : (
+                                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                                  Geen locatie opgeslagen voor dit fragment. Tik om terug te draaien.
+                                </p>
+                              )}
                             </div>
-                          ) : (
-                            <p className="mt-1.5 text-[15px] leading-relaxed text-zinc-800 dark:text-zinc-200 pl-4.5">
-                              {renderHighlightedText(seg.text, searchQuery)}
-                            </p>
-                          )}
-                        </article>
+                          </div>
+                        </div>
                       );
                     })}
                   </div>

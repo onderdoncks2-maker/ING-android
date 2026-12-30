@@ -17,7 +17,14 @@ data class TranscriptEntry(
     val offsetStartSec: Double,
     val offsetEndSec: Double,
     val text: String,
-    val topic: String = ""
+    val topic: String = "",
+    val locationLabel: String = "",
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val entryType: String = "transcript", // "transcript" of "call"
+    val callDirection: String = "",       // "incoming", "outgoing", "missed", ""
+    val phoneNumber: String = "",
+    val endTimeIso: String = ""
 )
 
 data class PendingAudioJob(
@@ -28,7 +35,10 @@ data class PendingAudioJob(
     val startTimeIso: String,
     val durationSec: Double,
     val attempts: Int = 0,
-    val lastError: String = ""
+    val lastError: String = "",
+    val locationLabel: String = "",
+    val latitude: Double? = null,
+    val longitude: Double? = null
 )
 
 data class TranscribedSegmentResult(
