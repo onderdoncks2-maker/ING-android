@@ -105,6 +105,7 @@ export default function App() {
   const [audioArchiveDir, setAudioArchiveDir] = useState<DirectoryHandleLike | null>(null);
   const [queueTrigger, setQueueTrigger] = useState(0);
   const [activePlayback, setActivePlayback] = useState<ActivePlaybackTarget | null>(null);
+  const [loadingHourAudioKey, setLoadingHourAudioKey] = useState<string | null>(null);
   const [pendingHourExports, setPendingHourExports] = useState<string[]>([]);
   const [queueWaitNotice, setQueueWaitNotice] = useState<string | null>(null);
   const [pinEnabled, setPinEnabled] = useState<boolean>(() => hasPinConfigured());
@@ -726,7 +727,7 @@ export default function App() {
       for (const file of files) {
         try {
           if (file.size > 8 * 1024 * 1024) {
-            showNotice(`"${file.name}" wordt opgedeeld voor nauwkeurige transcriptie...`);
+            showNotice(`"${file.name}" wordt automatisch opgedeeld in blokken (geen groottelimiet)...`);
           }
           const parts = await prepareImportedAudioFile(file);
           const baseMs = file.lastModified > 0 ? file.lastModified : Date.now();
@@ -1410,6 +1411,96 @@ export default function App() {
     [audioClipMeta]
   );
 
+  const audioClipsByHour = useMemo(() => {
+    const grouped = new Map<string, AudioClipMeta[]>();
+    for (const c of audioClipMeta) {
+      const list = grouped.get(c.hourKey) || [];
+      list.push(c);
+      grouped.set(c.hourKey, list);
+    }
+    const deduped = new Map<string, AudioClipMeta[]>();
+    for (const [hk, list] of grouped.entries()) {
+      const nonBundled = list.filter((c) => !c.id.startsWith('bundle-'));
+      const chosen = (nonBundled.length > 0 ? nonBundled : list).sort((a, b) =>
+        a.startTimeIso.localeCompare(b.startTimeIso)
+      );
+      deduped.set(hk, chosen);
+    }
+    return deduped;
+  }, [audioClipMeta]);
+
+  const audioHourKeys = useMemo(
+    () => new Set(audioClipsByHour.keys()),
+    [audioClipsByHour]
+  );
+
+  const handlePlayHourAudio = useCallback(
+    async (hourKey: string) => {
+      const metas = audioClipsByHour.get(hourKey);
+      if (!metas || metas.length === 0) {
+        setErrorMessage('Geen ongeknipte audio beschikbaar voor dit uur.');
+        return;
+      }
+
+      setLoadingHourAudioKey(hourKey);
+      try {
+        const clips = (await Promise.all(metas.map((m) => getAudioClip(m.id)))).filter(
+          (c): c is NonNullable<typeof c> => Boolean(c && c.blob.size > 0)
+        );
+        if (clips.length === 0) {
+          setErrorMessage('Opgeslagen audioblokken konden niet worden geladen.');
+          return;
+        }
+
+        const dateKey = hourKey.split('T')[0] || '';
+        const title = `Volledig uur · ${formatDutchDate(dateKey)} (${formatHourRange(hourKey)})`;
+
+        if (clips.length === 1) {
+          const only = clips[0];
+          setActivePlayback({
+            segmentId: `hour-${hourKey}`,
+            chunkId: only.id,
+            offsetStartSec: 0,
+            offsetEndSec: only.durationSec,
+            playFullClip: true,
+            customBlob: only.blob,
+            customTitle: title,
+          });
+          return;
+        }
+
+        const merged = await mergeAudioBlobsToWav(clips.map((c) => c.blob));
+        if (merged) {
+          setActivePlayback({
+            segmentId: `hour-${hourKey}`,
+            chunkId: clips[0].id,
+            offsetStartSec: 0,
+            offsetEndSec: merged.durationSec,
+            playFullClip: true,
+            customBlob: merged.blob,
+            customTitle: title,
+          });
+        } else {
+          const first = clips[0];
+          setActivePlayback({
+            segmentId: `hour-${hourKey}`,
+            chunkId: first.id,
+            offsetStartSec: 0,
+            offsetEndSec: first.durationSec,
+            playFullClip: true,
+            customBlob: first.blob,
+            customTitle: `${title} (deel 1/${clips.length})`,
+          });
+        }
+      } catch {
+        setErrorMessage('Kon 1-uur audioblok niet samenvoegen om af te spelen.');
+      } finally {
+        setLoadingHourAudioKey(null);
+      }
+    },
+    [audioClipsByHour]
+  );
+
   const activePlaybackSegment = useMemo(
     () => (activePlayback ? segments.find((s) => s.id === activePlayback.segmentId) : undefined),
     [activePlayback, segments]
@@ -1417,11 +1508,12 @@ export default function App() {
 
   const activePlaybackSpeaker = useMemo(
     () =>
-      activePlaybackSegment
+      activePlayback?.customTitle ||
+      (activePlaybackSegment
         ? speakers.find((sp) => sp.id === activePlaybackSegment.speakerId)?.name ||
           activePlaybackSegment.speakerId
-        : undefined,
-    [activePlaybackSegment, speakers]
+        : undefined),
+    [activePlayback?.customTitle, activePlaybackSegment, speakers]
   );
 
   const processingCount = queue.filter((q) => q.status === 'processing').length;
@@ -1606,6 +1698,9 @@ export default function App() {
                 onRediarizeClip={handleRediarizeClip}
                 onQuickExportTxt={handleQuickExportTxt}
                 onExportHourTxt={handleExportHourTxt}
+                audioHourKeys={audioHourKeys}
+                loadingHourAudioKey={loadingHourAudioKey}
+                onPlayHourAudio={(hk) => void handlePlayHourAudio(hk)}
                 compactTitle
               />
             </div>
@@ -1636,6 +1731,9 @@ export default function App() {
               onRediarizeClip={handleRediarizeClip}
               onQuickExportTxt={handleQuickExportTxt}
               onExportHourTxt={handleExportHourTxt}
+              audioHourKeys={audioHourKeys}
+              loadingHourAudioKey={loadingHourAudioKey}
+              onPlayHourAudio={(hk) => void handlePlayHourAudio(hk)}
             />
           </div>
         )}
@@ -1728,9 +1826,7 @@ export default function App() {
                 setAudioArchiveDir(null);
               }}
               onDownloadHourAudio={(hourKey) => {
-                const matching = audioClipMeta
-                  .filter((c) => c.hourKey === hourKey)
-                  .sort((a, b) => a.startTimeIso.localeCompare(b.startTimeIso));
+                const matching = audioClipsByHour.get(hourKey) || [];
                 if (matching.length === 0) return;
                 void (async () => {
                   for (const meta of matching) {
@@ -1744,6 +1840,8 @@ export default function App() {
                   );
                 })();
               }}
+              onPlayHourAudio={(hk) => void handlePlayHourAudio(hk)}
+              loadingHourAudioKey={loadingHourAudioKey}
               onRetryQueue={handleRetryQueue}
               onRemoveQueueItem={handleRemoveQueueItem}
               onClearQueue={handleClearQueue}

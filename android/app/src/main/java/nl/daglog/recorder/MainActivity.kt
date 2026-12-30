@@ -70,6 +70,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Smartphone
@@ -252,6 +253,9 @@ private fun DaglogScreen(archive: LocalArchive) {
     var isScrubbingAudio by remember { mutableStateOf(false) }
     var scrubTargetPosMs by remember { mutableIntStateOf(0) }
     var playbackToken by remember { mutableIntStateOf(0) }
+    var playbackFileQueue by remember { mutableStateOf<List<File>>(emptyList()) }
+    var playbackQueueIndex by remember { mutableIntStateOf(0) }
+    var loadingHourKey by remember { mutableStateOf<String?>(null) }
     var pinEnabled by remember { mutableStateOf(PinStore.hasPin(context)) }
     var isLocked by remember { mutableStateOf(PinStore.hasPin(context)) }
     var isDecoyMode by remember { mutableStateOf(false) }
@@ -408,6 +412,8 @@ private fun DaglogScreen(archive: LocalArchive) {
     fun stopPlayback() {
         playbackToken++
         isScrubbingAudio = false
+        playbackFileQueue = emptyList()
+        playbackQueueIndex = 0
         runCatching {
             mediaPlayer?.setOnPreparedListener(null)
             mediaPlayer?.setOnSeekCompleteListener(null)
@@ -499,29 +505,25 @@ private fun DaglogScreen(archive: LocalArchive) {
         }
     }
 
-    fun playEntry(entry: TranscriptEntry) {
-        val existing = activePlayback
-        if (existing != null && existing.entry.id == entry.id && mediaPlayer != null && existing.error == null) {
-            togglePlaybackPause()
-            return
-        }
-
+    fun startPlaybackFile(
+        file: File,
+        entry: TranscriptEntry,
+        speakerLabel: String,
+        requestedStartMs: Int,
+        requestedEndMs: Int,
+        fullFile: Boolean,
+        queueFiles: List<File> = emptyList(),
+        queueIndex: Int = 0
+    ) {
         stopPlayback()
-        if (!archive.hasPlayableAudio(entry.clipFileName)) {
-            Toast.makeText(
-                context,
-                "Geen audiobestand beschikbaar voor dit fragment.",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-        val file = archive.getAudioFile(entry.clipFileName)
-        val speakerLabel = speakers.find { it.id == entry.speakerId }?.name ?: entry.speakerId
-        val initialStartMs = (entry.offsetStartSec * 1000).toInt().coerceAtLeast(0)
-        val initialEndMs = if (entry.offsetEndSec > entry.offsetStartSec + 0.5) {
-            (entry.offsetEndSec * 1000).toInt()
+        playbackFileQueue = queueFiles
+        playbackQueueIndex = queueIndex
+
+        val initialStartMs = if (fullFile) 0 else requestedStartMs.coerceAtLeast(0)
+        val initialEndMs = if (!fullFile && requestedEndMs > initialStartMs + 500) {
+            requestedEndMs
         } else {
-            initialStartMs + 5_000
+            requestedEndMs.coerceAtLeast(initialStartMs + 5_000)
         }
 
         val token = ++playbackToken
@@ -565,13 +567,31 @@ private fun DaglogScreen(archive: LocalArchive) {
             }
             mp.setOnCompletionListener {
                 if (playbackToken == token) {
-                    val cur = activePlayback
-                    if (cur != null) {
-                        activePlayback = cur.copy(
-                            isPlaying = false,
-                            isLoading = false,
-                            currentPosMs = cur.rangeStartMs
+                    val nextIdx = queueIndex + 1
+                    if (queueFiles.isNotEmpty() && nextIdx < queueFiles.size) {
+                        val nextFile = queueFiles[nextIdx]
+                        val updatedEntry = entry.copy(
+                            text = "Deel ${nextIdx + 1}/${queueFiles.size} · onbewerkte opname"
                         )
+                        startPlaybackFile(
+                            file = nextFile,
+                            entry = updatedEntry,
+                            speakerLabel = speakerLabel,
+                            requestedStartMs = 0,
+                            requestedEndMs = 0,
+                            fullFile = true,
+                            queueFiles = queueFiles,
+                            queueIndex = nextIdx
+                        )
+                    } else {
+                        val cur = activePlayback
+                        if (cur != null) {
+                            activePlayback = cur.copy(
+                                isPlaying = false,
+                                isLoading = false,
+                                currentPosMs = cur.rangeStartMs
+                            )
+                        }
                     }
                 }
             }
@@ -595,11 +615,15 @@ private fun DaglogScreen(archive: LocalArchive) {
                     }?.takeIf { it > 0 } ?: initialEndMs.coerceAtLeast(5_000)
                 }
                 val safeClipDur = clipDurMs.coerceAtLeast(1_000)
-                val safeStart = (entry.offsetStartSec * 1000).toInt()
-                    .coerceIn(0, (safeClipDur - 400).coerceAtLeast(0))
-                val safeEnd = if (entry.offsetEndSec > entry.offsetStartSec + 0.5) {
-                    (entry.offsetEndSec * 1000).toInt()
-                        .coerceIn((safeStart + 1_000).coerceAtMost(safeClipDur), safeClipDur)
+                val safeStart = if (fullFile) {
+                    0
+                } else {
+                    requestedStartMs.coerceIn(0, (safeClipDur - 400).coerceAtLeast(0))
+                }
+                val safeEnd = if (fullFile) {
+                    safeClipDur
+                } else if (requestedEndMs > requestedStartMs + 500) {
+                    requestedEndMs.coerceIn((safeStart + 1_000).coerceAtMost(safeClipDur), safeClipDur)
                 } else {
                     safeClipDur
                 }
@@ -644,6 +668,104 @@ private fun DaglogScreen(archive: LocalArchive) {
                 "Kon audiofragment niet afspelen: ${err.message ?: "onbekend"}",
                 Toast.LENGTH_SHORT
             ).show()
+        }
+    }
+
+    fun playEntry(entry: TranscriptEntry) {
+        val existing = activePlayback
+        if (existing != null && existing.entry.id == entry.id && mediaPlayer != null && existing.error == null) {
+            togglePlaybackPause()
+            return
+        }
+
+        if (!archive.hasPlayableAudio(entry.clipFileName)) {
+            Toast.makeText(
+                context,
+                "Geen audiobestand beschikbaar voor dit fragment.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val file = archive.getAudioFile(entry.clipFileName)
+        val speakerLabel = speakers.find { it.id == entry.speakerId }?.name ?: entry.speakerId
+        val startMs = (entry.offsetStartSec * 1000).toInt().coerceAtLeast(0)
+        val endMs = if (entry.offsetEndSec > entry.offsetStartSec + 0.5) {
+            (entry.offsetEndSec * 1000).toInt()
+        } else {
+            startMs + 5_000
+        }
+        startPlaybackFile(
+            file = file,
+            entry = entry,
+            speakerLabel = speakerLabel,
+            requestedStartMs = startMs,
+            requestedEndMs = endMs,
+            fullFile = false
+        )
+    }
+
+    fun playHourGroup(group: RawAudioHourGroup) {
+        val syntheticId = "hour-${group.hourKey}"
+        val existing = activePlayback
+        if (existing != null && existing.entry.id == syntheticId && mediaPlayer != null && existing.error == null) {
+            togglePlaybackPause()
+            return
+        }
+        val validFiles = group.files.filter { it.exists() && it.length() > 1_000L }
+        if (validFiles.isEmpty()) {
+            Toast.makeText(context, "Geen onbewerkte opname gevonden voor dit uur.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        loadingHourKey = group.hourKey
+        val title = "Volledig uur · ${group.dateKey} (${LocalArchive.formatHourRange(group.hourKey)})"
+        appScope.launch {
+            val resolved: Pair<File, List<File>> = withContext(Dispatchers.IO) {
+                if (validFiles.size == 1) {
+                    validFiles.first() to emptyList()
+                } else {
+                    val cacheDir = File(context.cacheDir, "hour_blocks").apply { mkdirs() }
+                    val cached = File(cacheDir, "uur-${group.hourKey.replace(":", "-")}.m4a")
+                    val newestSrc = validFiles.maxOf { it.lastModified() }
+                    val ready = if (cached.exists() && cached.length() > 1_000L && cached.lastModified() >= newestSrc) {
+                        true
+                    } else {
+                        AudioMerger.mergeFilesToM4a(validFiles, cached)
+                    }
+                    if (ready && cached.exists() && cached.length() > 1_000L) {
+                        cached to emptyList()
+                    } else {
+                        validFiles.first() to validFiles
+                    }
+                }
+            }
+            loadingHourKey = null
+            val (firstFile, fallbackQueue) = resolved
+            val subtitle = if (fallbackQueue.isNotEmpty()) {
+                "Deel 1/${fallbackQueue.size} · onbewerkte opname"
+            } else {
+                "${validFiles.size} ${if (validFiles.size == 1) "opname" else "opnames"} · onbewerkte audio"
+            }
+            val syntheticEntry = TranscriptEntry(
+                id = syntheticId,
+                dateKey = group.dateKey,
+                hourKey = group.hourKey,
+                clipFileName = firstFile.name,
+                speakerId = "hour-block",
+                startTimeIso = "${group.hourKey}:00:00",
+                offsetStartSec = 0.0,
+                offsetEndSec = group.totalDurationSec,
+                text = subtitle
+            )
+            startPlaybackFile(
+                file = firstFile,
+                entry = syntheticEntry,
+                speakerLabel = title,
+                requestedStartMs = 0,
+                requestedEndMs = (group.totalDurationSec * 1000.0).toInt().coerceAtLeast(5_000),
+                fullFile = true,
+                queueFiles = fallbackQueue,
+                queueIndex = 0
+            )
         }
     }
 
@@ -996,6 +1118,8 @@ private fun DaglogScreen(archive: LocalArchive) {
                     linkedBackupFolder = linkedBackupFolder,
                     onLinkBackupFolder = { openBackupFolderPicker() },
                     onPlayEntry = { playEntry(it) },
+                    loadingHourKey = loadingHourKey,
+                    onPlayHourGroup = { playHourGroup(it) },
                     onRenameOrMergeSpeaker = { speakerId, newName ->
                         val msg = archive.renameOrMergeSpeaker(speakerId, newName)
                         speakers = archive.loadSpeakers()
@@ -1117,6 +1241,8 @@ private fun DaglogScreen(archive: LocalArchive) {
                             availableUpdate = null
                         }
                     },
+                    loadingHourKey = loadingHourKey,
+                    onPlayHourGroup = { playHourGroup(it) },
                     onBackToRecord = { selectedTab = 0 }
                 )
             }
@@ -2138,6 +2264,8 @@ private fun TimelineTab(
     linkedBackupFolder: String,
     onLinkBackupFolder: () -> Unit,
     onPlayEntry: (TranscriptEntry) -> Unit,
+    loadingHourKey: String?,
+    onPlayHourGroup: (RawAudioHourGroup) -> Unit,
     onRenameOrMergeSpeaker: (speakerId: String, newName: String) -> Unit,
     onReassignSegmentSpeaker: (segmentId: String, targetName: String, explicitTargetId: String?) -> Unit,
     onArchiveUpdated: () -> Unit
@@ -2212,10 +2340,22 @@ private fun TimelineTab(
         }
     }
 
+    var rawHourGroups by remember { mutableStateOf<List<RawAudioHourGroup>>(emptyList()) }
+    LaunchedEffect(segments) {
+        rawHourGroups = withContext(Dispatchers.IO) { archive.listRawAudioHours() }
+    }
+    val rawHourByKey = remember(rawHourGroups) { rawHourGroups.associateBy { it.hourKey } }
+
     val groupedByHour = remember(filtered) {
+        val hourChronoComparator = Comparator<String> { a, b ->
+            val dateA = a.substringBefore("T")
+            val dateB = b.substringBefore("T")
+            val dateCmp = dateB.compareTo(dateA) // nieuwste dag bovenaan
+            if (dateCmp != 0) dateCmp else a.compareTo(b) // binnen elke dag oplopend op uur
+        }
         filtered
             .groupBy { LocalArchive.canonicalHourKey(it) }
-            .toSortedMap(compareByDescending { it })
+            .toSortedMap(hourChronoComparator)
             .mapValues { (_, items) ->
                 items.sortedWith(LocalArchive.segmentChronologicalComparator)
             }
@@ -2371,14 +2511,52 @@ private fun TimelineTab(
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         groupedByHour.forEach { (hourKey, entries) ->
             item(key = "hdr-$hourKey") {
-                Text(
-                    text = "${hourKey.substringBefore("T")} · ${LocalArchive.formatHourRange(hourKey)} (${entries.size})",
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 12.sp,
-                    color = MutedZinc,
-                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
-                )
+                val rawHour = rawHourByKey[hourKey]
+                val isHourBusy = loadingHourKey == hourKey
+                val isHourPlaying = activePlaybackEntryId == "hour-$hourKey" && isPlaybackPlaying
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "${hourKey.substringBefore("T")} · ${LocalArchive.formatHourRange(hourKey)} (${entries.size})",
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = MutedZinc,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (rawHour != null) {
+                        Surface(
+                            onClick = { if (!isHourBusy) onPlayHourGroup(rawHour) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isHourPlaying) AccentBlue else AccentBlue.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.35f))
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isHourPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = "Beluister volledig uur",
+                                    tint = if (isHourPlaying) Color.White else AccentBlue,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = if (isHourBusy) "Laden..." else "Heel uur",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isHourPlaying) Color.White else InkLight
+                                )
+                            }
+                        }
+                    }
+                }
             }
             itemsIndexed(entries, key = { idx, item -> "${hourKey}_${idx}_${item.id}" }) { _, entry ->
                 val sp = speakerMap[entry.speakerId]
@@ -3324,8 +3502,8 @@ private fun TimelineFlipCard(
     )
     val hasCoords = entry.latitude != null && entry.longitude != null
     val hasLocation = entry.locationLabel.isNotBlank() || hasCoords
-    val clockTime = entry.startTimeIso.substringAfter("T").take(5)
-    val endClock = entry.endTimeIso.substringAfter("T").take(5)
+    val clockTime = LocalArchive.formatClockHm(entry.startTimeIso)
+    val endClock = if (entry.endTimeIso.isNotBlank()) LocalArchive.formatClockHm(entry.endTimeIso) else ""
     val isCall = entry.entryType == "call"
 
     var mapBitmap by remember(entry.id, entry.latitude, entry.longitude) {
@@ -4267,6 +4445,8 @@ private fun FilesAndSettingsTab(
     onSyncBackupNow: () -> Unit,
     latestUpdate: AppUpdateInfo?,
     onUpdateChanged: (AppUpdateInfo?) -> Unit,
+    loadingHourKey: String?,
+    onPlayHourGroup: (RawAudioHourGroup) -> Unit,
     onBackToRecord: () -> Unit
 ) {
     val context = LocalContext.current
@@ -4274,18 +4454,39 @@ private fun FilesAndSettingsTab(
     val scope = rememberCoroutineScope()
     var serverConnected by remember { mutableStateOf<Boolean?>(null) }
     var serverStatus by remember { mutableStateOf("Verbinding controleren...") }
+    var serverHealth by remember { mutableStateOf<ServerHealthInfo?>(null) }
+    var refreshingHealth by remember { mutableStateOf(false) }
+
+    fun refreshHealthNow() {
+        refreshingHealth = true
+        scope.launch {
+            val info = withContext(Dispatchers.IO) {
+                DaglogApiClient.fetchServerHealth(archive.serverUrl, refresh = true)
+            }
+            serverHealth = info
+            serverConnected = info.connected
+            serverStatus = if (info.connected) "Verbonden met server" else info.message
+            refreshingHealth = false
+        }
+    }
+
     LaunchedEffect(Unit) {
         while (true) {
-            val result = withContext(Dispatchers.IO) {
-                DaglogApiClient.checkHealth(archive.serverUrl)
+            val info = withContext(Dispatchers.IO) {
+                DaglogApiClient.fetchServerHealth(archive.serverUrl)
             }
-            val ok = result.startsWith("Verbonden met server", ignoreCase = true)
-            serverConnected = ok
-            serverStatus = if (ok) "Verbonden met server" else result
+            serverHealth = info
+            serverConnected = info.connected
+            serverStatus = if (info.connected) "Verbonden met server" else info.message
             kotlinx.coroutines.delay(15_000L)
         }
     }
     var audioMb by remember { mutableStateOf(archive.getTotalAudioBytes() / (1024f * 1024f)) }
+    var rawHourGroups by remember { mutableStateOf<List<RawAudioHourGroup>>(emptyList()) }
+    var exportingHourKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(audioMb) {
+        rawHourGroups = withContext(Dispatchers.IO) { archive.listRawAudioHours() }
+    }
     var hasStoragePermission by remember { mutableStateOf(SharedAudioStore.hasWritePermission(context)) }
     var exportedCount by remember(lastExportedAudioPath) {
         mutableIntStateOf(SharedAudioStore.getExportedCount(context))
@@ -4733,6 +4934,109 @@ private fun FilesAndSettingsTab(
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(msg, fontSize = 12.sp, color = MutedZinc)
                     }
+
+                    if (rawHourGroups.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text(
+                            text = "Onbewerkte opnames in blokken van 1 uur",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = InkLight
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            rawHourGroups.forEach { grp ->
+                                val durText = formatPlaybackClock((grp.totalDurationSec * 1000.0).toInt())
+                                val mbText = "%.1f MB".format(grp.totalBytes / (1024f * 1024f))
+                                val isBusyPlay = loadingHourKey == grp.hourKey
+                                val isBusyExport = exportingHourKey == grp.hourKey
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = SurfaceInset,
+                                    border = GlassStroke,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${grp.dateKey} · ${LocalArchive.formatHourRange(grp.hourKey)}",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = InkLight
+                                            )
+                                            Text(
+                                                text = "$durText · $mbText (${grp.files.size} ${if (grp.files.size == 1) "bestand" else "bestanden"})",
+                                                fontSize = 11.sp,
+                                                color = MutedZinc
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Surface(
+                                                onClick = { if (!isBusyPlay) onPlayHourGroup(grp) },
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = AccentBlue
+                                            ) {
+                                                Text(
+                                                    text = if (isBusyPlay) "Laden..." else "Beluister 1u",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                            Surface(
+                                                onClick = {
+                                                    if (isBusyExport) return@Surface
+                                                    exportingHourKey = grp.hourKey
+                                                    storageFeedback = "1-uur blok samenvoegen voor Muziek/Daglog..."
+                                                    scope.launch {
+                                                        val savedName = withContext(Dispatchers.IO) {
+                                                            val valid = grp.files.filter { it.exists() && it.length() > 1_000L }
+                                                            if (valid.isEmpty()) null
+                                                            else {
+                                                                val srcFile = if (valid.size == 1) {
+                                                                    valid.first()
+                                                                } else {
+                                                                    val tmp = File(context.cacheDir, "export-${grp.hourKey.replace(":", "-")}.m4a")
+                                                                    if (AudioMerger.mergeFilesToM4a(valid, tmp)) tmp else valid.first()
+                                                                }
+                                                                SharedAudioStore.exportHourBlock(context, grp.hourKey, srcFile)
+                                                            }
+                                                        }
+                                                        exportingHourKey = null
+                                                        if (savedName != null) {
+                                                            exportedCount = SharedAudioStore.getExportedCount(context)
+                                                            storageFeedback = "1-uur blok opgeslagen in Muziek/Daglog: $savedName"
+                                                        } else {
+                                                            storageFeedback = "Kon 1-uur blok niet exporteren naar Muziek/Daglog."
+                                                        }
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = SurfaceCard,
+                                                border = GlassStroke
+                                            ) {
+                                                Text(
+                                                    text = if (isBusyExport) "..." else "Bewaar 1u",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = InkLight,
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4752,7 +5056,7 @@ private fun FilesAndSettingsTab(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Kies één of meerdere .m4a, .mp3, .wav, .ogg of .aac opnames uit een andere recorder-app om er scripts met sprekerherkenning van te maken.",
+                        text = "Kies één of meerdere .m4a, .mp3, .wav, .ogg, .aac of .flac opnames zonder bestandsgrootte-limiet. Grote bestanden worden automatisch opgesplitst en uitgeschreven.",
                         fontSize = 12.sp,
                         color = MutedZinc
                     )
@@ -4845,8 +5149,25 @@ private fun FilesAndSettingsTab(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Server-URL voor transcriptie", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Server & API-tegoed (gratis API's)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        IconButton(
+                            onClick = { if (!refreshingHealth) refreshHealthNow() },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Vernieuw API-tegoed",
+                                tint = AccentBlue,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -4873,6 +5194,89 @@ private fun FilesAndSettingsTab(
                                 null -> MutedZinc
                             }
                         )
+                    }
+
+                    val quotaRows = listOf(
+                        "Gemini" to serverHealth?.gemini,
+                        "Deepgram" to serverHealth?.deepgram,
+                        "Groq" to serverHealth?.groq
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        quotaRows.forEach { (name, q) ->
+                            val lim = q?.limit
+                            val rem = q?.remaining
+                            val hasExactFraction = lim != null && lim > 0.0 && rem != null
+                            val fraction = when {
+                                q == null || !q.configured -> 0f
+                                hasExactFraction -> ((rem!! / lim!!).toFloat()).coerceIn(0f, 1f)
+                                q.exhausted -> 0f
+                                else -> 1f
+                            }
+                            val barCol = when {
+                                q == null -> MutedZinc
+                                !q.configured -> MutedZinc
+                                q.exhausted || (rem != null && rem <= 0.0) -> RecordRed
+                                hasExactFraction && rem!! < lim!! * 0.2 -> Color(0xFFFF9F0A)
+                                else -> Color(0xFF30D158)
+                            }
+                            val valueText = when {
+                                q == null -> "—"
+                                q.displayValue.isNotBlank() -> q.displayValue
+                                !q.configured -> "Niet ingesteld"
+                                else -> "${q.used} gebruikt"
+                            }
+                            val noteText = when {
+                                q == null -> "Live gegevens ophalen..."
+                                q.statusNote.isNotBlank() -> q.statusNote
+                                !q.configured -> "Sleutel niet ingesteld"
+                                else -> "Actief"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = SurfaceInset,
+                                border = GlassStroke,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = name,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = InkLight
+                                        )
+                                        Text(
+                                            text = valueText,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (q == null) MutedZinc else InkLight
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(5.dp))
+                                    LinearProgressIndicator(
+                                        progress = { fraction },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(5.dp)
+                                            .clip(RoundedCornerShape(3.dp)),
+                                        color = barCol,
+                                        trackColor = TrackColor
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = noteText,
+                                        fontSize = 10.sp,
+                                        color = MutedZinc
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

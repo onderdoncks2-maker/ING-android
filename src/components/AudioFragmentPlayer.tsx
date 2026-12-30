@@ -9,6 +9,8 @@ export interface ActivePlaybackTarget {
   offsetStartSec: number;
   offsetEndSec: number;
   playFullClip?: boolean;
+  customBlob?: Blob;
+  customTitle?: string;
 }
 
 interface InlineAudioButtonProps {
@@ -112,13 +114,17 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
             URL.revokeObjectURL(urlRef.current);
             urlRef.current = null;
           }
-          const clip = await getAudioClip(target.chunkId);
-          if (cancelled) return;
-          if (!clip) {
+          let blob: Blob | undefined = target.customBlob;
+          if (!blob) {
+            const clip = await getAudioClip(target.chunkId);
+            if (cancelled) return;
+            blob = clip?.blob;
+          }
+          if (!blob) {
             setError('Audiofragment niet gevonden op dit apparaat.');
             return;
           }
-          srcUrl = URL.createObjectURL(clip.blob);
+          srcUrl = URL.createObjectURL(blob);
           urlRef.current = srcUrl;
           loadedChunkIdRef.current = target.chunkId;
           if (audio) {
@@ -233,7 +239,7 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
         <div className="flex items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-1.5 min-w-0">
             <Volume2 className="w-3.5 h-3.5 shrink-0 opacity-75" />
-            <span className="font-semibold truncate">{speakerLabel || 'Audiofragment'}</span>
+            <span className="font-semibold truncate">{target.customTitle || speakerLabel || 'Audiofragment'}</span>
             {excerpt && (
               <span className="hidden sm:inline opacity-70 truncate">— {excerpt}</span>
             )}

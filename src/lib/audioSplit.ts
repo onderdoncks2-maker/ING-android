@@ -77,7 +77,139 @@ function readDurationFallback(file: File): Promise<number> {
   });
 }
 
+function readAscii(view: DataView, offset: number, length: number): string {
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += String.fromCharCode(view.getUint8(offset + i));
+  }
+  return out;
+}
+
+function buildWavHeaderBytes(dataByteLength: number, sampleRate: number, numChannels: number, bitsPerSample: number, audioFormat: number): Uint8Array {
+  const buffer = new ArrayBuffer(44);
+  const view = new DataView(buffer);
+  const blockAlign = (numChannels * bitsPerSample) >> 3;
+  const byteRate = sampleRate * blockAlign;
+  writeString(view, 0, 'RIFF');
+  view.setUint32(4, 36 + dataByteLength, true);
+  writeString(view, 8, 'WAVE');
+  writeString(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, audioFormat, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeString(view, 36, 'data');
+  view.setUint32(40, dataByteLength, true);
+  return new Uint8Array(buffer);
+}
+
+async function trySliceLargeWavFile(file: File): Promise<PreparedAudioPart[] | null> {
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  if (ext !== 'wav' && file.type !== 'audio/wav' && file.type !== 'audio/x-wav') {
+    return null;
+  }
+  const headerSlice = await file.slice(0, Math.min(file.size, 65536)).arrayBuffer();
+  if (headerSlice.byteLength < 44) return null;
+  const view = new DataView(headerSlice);
+  if (readAscii(view, 0, 4) !== 'RIFF' || readAscii(view, 8, 4) !== 'WAVE') return null;
+
+  let offset = 12;
+  let audioFormat = 1;
+  let numChannels = 1;
+  let sampleRate = 16000;
+  let bitsPerSample = 16;
+  let foundFmt = false;
+  let dataStart = -1;
+  let dataSize = 0;
+
+  while (offset + 8 <= headerSlice.byteLength) {
+    const chunkId = readAscii(view, offset, 4);
+    const chunkSize = view.getUint32(offset + 4, true);
+    if (chunkId === 'fmt ' && offset + 24 <= headerSlice.byteLength) {
+      audioFormat = view.getUint16(offset + 8, true);
+      numChannels = view.getUint16(offset + 10, true);
+      sampleRate = view.getUint32(offset + 12, true);
+      bitsPerSample = view.getUint16(offset + 22, true);
+      foundFmt = true;
+    } else if (chunkId === 'data') {
+      dataStart = offset + 8;
+      dataSize = Math.min(chunkSize || (file.size - dataStart), file.size - dataStart);
+      break;
+    }
+    offset += 8 + chunkSize + (chunkSize % 2);
+  }
+
+  if (!foundFmt || dataStart < 0 || dataSize <= 0 || (audioFormat !== 1 && audioFormat !== 3)) {
+    return null;
+  }
+
+  const blockAlign = Math.max(1, (numChannels * bitsPerSample) >> 3);
+  const byteRate = Math.max(1, sampleRate * blockAlign);
+  const maxChunkBytes = Math.max(blockAlign, Math.floor((8 * 1024 * 1024) / blockAlign) * blockAlign);
+  const targetSecBytes = Math.floor((CHUNK_SECONDS * byteRate) / blockAlign) * blockAlign;
+  const chunkByteSize = Math.max(blockAlign, Math.min(maxChunkBytes, targetSecBytes));
+  const totalParts = Math.max(1, Math.ceil(dataSize / chunkByteSize));
+  const parts: PreparedAudioPart[] = [];
+
+  for (let i = 0; i < totalParts; i++) {
+    const relStart = i * chunkByteSize;
+    const relEnd = Math.min(dataSize, relStart + chunkByteSize);
+    const sliceLen = relEnd - relStart;
+    if (sliceLen <= 0) break;
+    const header = buildWavHeaderBytes(sliceLen, sampleRate, numChannels, bitsPerSample, audioFormat);
+    const pcmSlice = file.slice(dataStart + relStart, dataStart + relEnd);
+    const chunkBlob = new Blob([header.buffer as ArrayBuffer, pcmSlice], { type: 'audio/wav' });
+    parts.push({
+      blob: chunkBlob,
+      mimeType: 'audio/wav',
+      durationSec: Math.max(1, sliceLen / byteRate),
+      offsetFromStartSec: relStart / byteRate,
+      label: totalParts > 1 ? `${file.name} (deel ${i + 1}/${totalParts})` : file.name,
+    });
+  }
+  return parts;
+}
+
+function downsampleChannelWindow(
+  decoded: AudioBuffer,
+  startSec: number,
+  endSec: number,
+  targetRate: number
+): Float32Array {
+  const srcRate = decoded.sampleRate;
+  const numCh = Math.max(1, decoded.numberOfChannels);
+  const srcStart = Math.max(0, Math.floor(startSec * srcRate));
+  const srcEnd = Math.min(decoded.length, Math.ceil(endSec * srcRate));
+  const ratio = srcRate / targetRate;
+  const outLen = Math.max(1, Math.floor((srcEnd - srcStart) / ratio));
+  const out = new Float32Array(outLen);
+  const channels = Array.from({ length: numCh }, (_, c) => decoded.getChannelData(c));
+
+  for (let i = 0; i < outLen; i++) {
+    const winStart = srcStart + Math.floor(i * ratio);
+    const winEnd = Math.min(srcEnd, Math.max(winStart + 1, srcStart + Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    let count = 0;
+    for (let s = winStart; s < winEnd; s++) {
+      let mono = 0;
+      for (let c = 0; c < numCh; c++) mono += channels[c][s];
+      sum += mono / numCh;
+      count++;
+    }
+    out[i] = count > 0 ? sum / count : 0;
+  }
+  return out;
+}
+
 async function decodeAndSplitToWavChunks(file: File): Promise<PreparedAudioPart[]> {
+  const wavSliced = await trySliceLargeWavFile(file);
+  if (wavSliced && wavSliced.length > 0) {
+    return wavSliced;
+  }
+
   const arrayBuffer = await file.arrayBuffer();
   const AudioCtx =
     window.AudioContext ||
@@ -88,6 +220,26 @@ async function decodeAndSplitToWavChunks(file: File): Promise<PreparedAudioPart[
     decoded = await decodeCtx.decodeAudioData(arrayBuffer.slice(0));
   } finally {
     await decodeCtx.close().catch(() => {});
+  }
+
+  // For long recordings (> 45 min), resample chunk-by-chunk directly in JS to avoid OfflineAudioContext memory spikes
+  if (decoded.duration > 2700) {
+    const totalParts = Math.max(1, Math.ceil(decoded.duration / CHUNK_SECONDS));
+    const parts: PreparedAudioPart[] = [];
+    for (let i = 0; i < totalParts; i++) {
+      const startSec = i * CHUNK_SECONDS;
+      const endSec = Math.min(decoded.duration, startSec + CHUNK_SECONDS);
+      const samples = downsampleChannelWindow(decoded, startSec, endSec, TARGET_SAMPLE_RATE);
+      const durSec = Math.max(1, samples.length / TARGET_SAMPLE_RATE);
+      parts.push({
+        blob: encodeMonoWav(samples, TARGET_SAMPLE_RATE),
+        mimeType: 'audio/wav',
+        durationSec: durSec,
+        offsetFromStartSec: startSec,
+        label: totalParts > 1 ? `${file.name} (deel ${i + 1}/${totalParts})` : file.name,
+      });
+    }
+    return parts;
   }
 
   // Mix down to mono and resample cleanly to 16 kHz via OfflineAudioContext
@@ -132,10 +284,6 @@ export async function prepareImportedAudioFile(file: File): Promise<PreparedAudi
         label: file.name,
       },
     ];
-  }
-
-  if (file.size > 150 * 1024 * 1024) {
-    throw new Error('Bestand is groter dan 150 MB. Knip de opname eerst in kleinere delen.');
   }
 
   return await decodeAndSplitToWavChunks(file);

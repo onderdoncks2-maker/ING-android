@@ -169,7 +169,7 @@ export async function loadAllAudioClipMeta(): Promise<AudioClipMeta[]> {
 }
 
 export async function loadAllData() {
-  const [segments, speakers, summaries, queue, audioClipMeta] = await Promise.all([
+  const [rawSegments, speakers, summaries, queue, audioClipMeta] = await Promise.all([
     getAll<TranscriptSegment>(STORES.segments),
     getAll<SpeakerProfile>(STORES.speakers),
     getAll<DaySummary>(STORES.summaries),
@@ -177,8 +177,28 @@ export async function loadAllData() {
     loadAllAudioClipMeta(),
   ]);
 
+  let normalizedAny = false;
+  const segments = rawSegments.map((seg) => {
+    const ms = Date.parse(seg.startTimeIso);
+    if (!Number.isFinite(ms)) return seg;
+    const fixedDate = getLocalDateKey(seg.startTimeIso);
+    const fixedHour = getLocalHourKey(seg.startTimeIso);
+    if (fixedDate !== seg.dateKey || fixedHour !== seg.hourKey) {
+      normalizedAny = true;
+      return { ...seg, dateKey: fixedDate, hourKey: fixedHour };
+    }
+    return seg;
+  });
+
+  const beforeOrderIds = segments.map((s) => s.id);
   segments.sort(compareSegmentsChronologically);
+  const orderChanged = segments.some((s, i) => s.id !== beforeOrderIds[i]);
+  if ((normalizedAny || orderChanged) && segments.length > 0) {
+    void saveSegments(segments).catch(() => {});
+  }
+
   queue.sort((a, b) => Date.parse(a.startTimeIso) - Date.parse(b.startTimeIso) || a.startTimeIso.localeCompare(b.startTimeIso));
+  audioClipMeta.sort((a, b) => Date.parse(a.startTimeIso) - Date.parse(b.startTimeIso) || a.startTimeIso.localeCompare(b.startTimeIso));
 
   return { segments, speakers, summaries, queue, audioClipMeta };
 }

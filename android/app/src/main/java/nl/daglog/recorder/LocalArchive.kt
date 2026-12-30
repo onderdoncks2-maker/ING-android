@@ -13,6 +13,15 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+
+data class RawAudioHourGroup(
+    val hourKey: String,
+    val dateKey: String,
+    val files: List<File>,
+    val totalDurationSec: Double,
+    val totalBytes: Long
+)
 
 class LocalArchive(context: Context) {
     private val appContext: Context = context.applicationContext
@@ -362,7 +371,6 @@ class LocalArchive(context: Context) {
         val latitude = oldForClip.firstOrNull { it.latitude != null }?.latitude
         val longitude = oldForClip.firstOrNull { it.longitude != null }?.longitude
 
-        val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
         val batchPrefix = "recheck-${clipFileName.substringBeforeLast('.')}-${System.currentTimeMillis()}"
 
         fun isGenericSpeakerName(label: String, id: String): Boolean {
@@ -423,7 +431,7 @@ class LocalArchive(context: Context) {
                     hourKey = entryHourKey,
                     clipFileName = clipFileName,
                     speakerId = sp.id,
-                    startTimeIso = isoFmt.format(Date(absStartMs)),
+                    startTimeIso = formatUtcIso(absStartMs),
                     offsetStartSec = startOffset,
                     offsetEndSec = endOffset,
                     text = seg.text.trim(),
@@ -665,9 +673,11 @@ class LocalArchive(context: Context) {
     @Synchronized
     fun loadSegments(): List<TranscriptEntry> {
         if (!segmentsFile.exists()) return emptyList()
+        val needsUtcMigration = !prefs.getBoolean("migrated_utc_timestamps_v1", false)
         return runCatching {
             val arr = JSONArray(segmentsFile.readText())
-            (0 until arr.length()).map { i ->
+            var migratedAny = false
+            val list = (0 until arr.length()).map { i ->
                 val obj = arr.getJSONObject(i)
                 val rawEntry = TranscriptEntry(
                     id = obj.getString("id"),
@@ -688,14 +698,70 @@ class LocalArchive(context: Context) {
                     phoneNumber = obj.optString("phoneNumber", ""),
                     endTimeIso = obj.optString("endTimeIso", "")
                 )
-                val fixedHour = canonicalHourKey(rawEntry)
-                val fixedDate = canonicalDateKey(rawEntry)
-                if (fixedHour != rawEntry.hourKey || fixedDate != rawEntry.dateKey) {
-                    rawEntry.copy(dateKey = fixedDate, hourKey = fixedHour)
+
+                val normalized = if (needsUtcMigration) {
+                    val clipMs = Regex("""^clip-(\d+)\.""").find(rawEntry.clipFileName)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                    val callMs = if (rawEntry.entryType == "call") {
+                        Regex("""^call-(\d+)-""").find(rawEntry.id)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                    } else null
+
+                    val fixedStartMs = when {
+                        clipMs != null && clipMs > 1_000_000_000_000L ->
+                            clipMs + (rawEntry.offsetStartSec.coerceAtLeast(0.0) * 1000.0).toLong()
+                        callMs != null && callMs > 1_000_000_000_000L -> callMs
+                        else -> parseLegacyLocalIsoMsOrZero(rawEntry.startTimeIso)
+                    }
+
+                    if (fixedStartMs > 0L) {
+                        val fixedIso = formatUtcIso(fixedStartMs)
+                        val fixedEndIso = if (rawEntry.endTimeIso.isNotBlank()) {
+                            val endMs = if (callMs != null && callMs > 1_000_000_000_000L) {
+                                callMs + (rawEntry.offsetEndSec.coerceAtLeast(0.0) * 1000.0).toLong()
+                            } else {
+                                parseLegacyLocalIsoMsOrZero(rawEntry.endTimeIso)
+                            }
+                            if (endMs > 0L) formatUtcIso(endMs) else rawEntry.endTimeIso
+                        } else {
+                            ""
+                        }
+                        val fixedDate = dateKeyFor(fixedStartMs)
+                        val fixedHour = hourKeyFor(fixedStartMs)
+                        if (fixedIso != rawEntry.startTimeIso || fixedDate != rawEntry.dateKey || fixedHour != rawEntry.hourKey || fixedEndIso != rawEntry.endTimeIso) {
+                            migratedAny = true
+                        }
+                        rawEntry.copy(
+                            dateKey = fixedDate,
+                            hourKey = fixedHour,
+                            startTimeIso = fixedIso,
+                            endTimeIso = fixedEndIso
+                        )
+                    } else {
+                        rawEntry
+                    }
                 } else {
-                    rawEntry
+                    val fixedHour = canonicalHourKey(rawEntry)
+                    val fixedDate = canonicalDateKey(rawEntry)
+                    if (fixedHour != rawEntry.hourKey || fixedDate != rawEntry.dateKey) {
+                        rawEntry.copy(dateKey = fixedDate, hourKey = fixedHour)
+                    } else {
+                        rawEntry
+                    }
                 }
+                normalized
             }.sortedWith(segmentChronologicalComparator)
+
+            if (needsUtcMigration) {
+                prefs.edit().putBoolean("migrated_utc_timestamps_v1", true).apply()
+                if (migratedAny) {
+                    saveSegmentsWithoutBackup(list)
+                    rebuildHourlyTranscripts(
+                        list.map { canonicalHourKey(it) }.toSet(),
+                        list,
+                        loadSpeakers()
+                    )
+                }
+            }
+            list
         }.getOrDefault(emptyList())
     }
 
@@ -745,7 +811,6 @@ class LocalArchive(context: Context) {
         val existingSegments = loadSegments().toMutableList()
         val baseTimeMs = parseIsoMs(job.startTimeIso)
         val clockFmt = SimpleDateFormat("HH:mm:ss", Locale("nl", "NL"))
-        val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
 
         val added = mutableListOf<TranscriptEntry>()
         val pendingTxtLines = mutableListOf<Triple<String, String, String>>() // hourKey, dateKey, line
@@ -802,7 +867,7 @@ class LocalArchive(context: Context) {
                 hourKey = entryHourKey,
                 clipFileName = job.clipFileName,
                 speakerId = sp.id,
-                startTimeIso = isoFmt.format(Date(absStartMs)),
+                startTimeIso = formatUtcIso(absStartMs),
                 offsetStartSec = startOffset,
                 offsetEndSec = endOffset,
                 text = seg.text.trim(),
@@ -927,6 +992,9 @@ class LocalArchive(context: Context) {
                     speakersChanged = true
                 }
 
+                val localStartMs = parseLegacyLocalIsoMsOrZero("${dateKey}T$hh:$mm:$ss.000")
+                val utcStartIso = if (localStartMs > 0L) formatUtcIso(localStartMs) else "${dateKey}T$hh:$mm:$ss.000Z"
+
                 existingSegments.add(
                     TranscriptEntry(
                         id = "recovered-$hourKey-$hh$mm$ss-%04d".format(Locale.US, lineIdx),
@@ -934,7 +1002,7 @@ class LocalArchive(context: Context) {
                         hourKey = hourKey,
                         clipFileName = "",
                         speakerId = sp.id,
-                        startTimeIso = "${dateKey}T$hh:$mm:$ss.000Z",
+                        startTimeIso = utcStartIso,
                         offsetStartSec = 0.0,
                         offsetEndSec = 5.0,
                         text = text,
@@ -968,7 +1036,6 @@ class LocalArchive(context: Context) {
         val safeEndMs = endMs.coerceAtLeast(safeStartMs)
         val dateKey = dateKeyFor(safeStartMs)
         val hourKey = hourKeyFor(safeStartMs)
-        val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
         val clockFmt = SimpleDateFormat("HH:mm", Locale("nl", "NL"))
         val startClock = clockFmt.format(Date(safeStartMs))
         val endClock = clockFmt.format(Date(safeEndMs))
@@ -988,8 +1055,8 @@ class LocalArchive(context: Context) {
             hourKey = hourKey,
             clipFileName = "",
             speakerId = "system-call",
-            startTimeIso = isoFmt.format(Date(safeStartMs)),
-            endTimeIso = isoFmt.format(Date(safeEndMs)),
+            startTimeIso = formatUtcIso(safeStartMs),
+            endTimeIso = formatUtcIso(safeEndMs),
             offsetStartSec = 0.0,
             offsetEndSec = durationSec,
             text = summaryText,
@@ -1083,9 +1150,76 @@ class LocalArchive(context: Context) {
         audioDir.listFiles()?.forEach { it.delete() }
     }
 
+    fun listRawAudioHours(): List<RawAudioHourGroup> {
+        val allFiles = audioDir.listFiles { f ->
+            f.isFile &&
+                f.length() > 1_000L &&
+                !f.name.startsWith("hour-play-") &&
+                !f.name.startsWith("merged-") &&
+                f.name.substringAfterLast('.', "").lowercase(Locale.ROOT) in setOf("m4a", "mp4", "mp3", "wav", "ogg", "aac", "flac", "webm")
+        }?.toList() ?: return emptyList()
+
+        val clipRegex = Regex("""^(?:clip|import)-(\d+)(?:\.|-)""")
+        val segsByClip = loadSegments()
+            .filter { it.clipFileName.isNotBlank() }
+            .groupBy { it.clipFileName }
+
+        data class RawClipItem(val file: File, val startMs: Long, val durationSec: Double)
+
+        val items = allFiles.map { file ->
+            val nameTs = clipRegex.find(file.name)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                ?.takeIf { it > 1_000_000_000_000L }
+            val segAnchorMs = segsByClip[file.name]?.minByOrNull { parseIsoMsOrZero(it.startTimeIso) }?.let { seg ->
+                val ms = parseIsoMsOrZero(seg.startTimeIso)
+                if (ms > 0L) ms - (seg.offsetStartSec.coerceAtLeast(0.0) * 1000.0).toLong() else null
+            }
+            val startMs = nameTs ?: segAnchorMs ?: file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+            val retriever = android.media.MediaMetadataRetriever()
+            val durSec = try {
+                retriever.setDataSource(file.absolutePath)
+                val ms = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                (ms / 1000.0).coerceAtLeast(1.0)
+            } catch (_: Exception) {
+                (file.length() / 8_000.0).coerceAtLeast(1.0)
+            } finally {
+                runCatching { retriever.release() }
+            }
+            RawClipItem(file, startMs, durSec)
+        }.sortedBy { it.startMs }
+
+        return items
+            .groupBy { hourKeyFor(it.startMs) }
+            .entries
+            .sortedByDescending { it.key }
+            .map { (hk, group) ->
+                RawAudioHourGroup(
+                    hourKey = hk,
+                    dateKey = hk.substringBefore("T"),
+                    files = group.map { it.file },
+                    totalDurationSec = group.sumOf { it.durationSec },
+                    totalBytes = group.sumOf { it.file.length() }
+                )
+            }
+    }
+
     companion object {
         private val isoPrefixRegex = Regex("""^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?""")
+        private val tzSuffixRegex = Regex("""(Z|[+-]\d{2}:?\d{2})$""", RegexOption.IGNORE_CASE)
         private val trailingSegIndexRegex = Regex("""(?:-seg-|-)(\d+)$""")
+
+        fun formatUtcIso(ms: Long): String {
+            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+            fmt.timeZone = TimeZone.getTimeZone("UTC")
+            return fmt.format(Date(ms))
+        }
+
+        fun formatClockHm(iso: String): String {
+            val ms = parseIsoMsOrZero(iso)
+            if (ms > 0L) {
+                return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
+            }
+            return iso.substringAfter("T", "").take(5)
+        }
 
         fun extractTrailingSequenceIndex(id: String): Int {
             val m = trailingSegIndexRegex.find(id.trim()) ?: return Int.MAX_VALUE
@@ -1113,19 +1247,40 @@ class LocalArchive(context: Context) {
         }
 
         fun canonicalHourKey(entry: TranscriptEntry): String {
-            val m = isoPrefixRegex.find(entry.startTimeIso.trim())
-            if (m != null) {
-                return "${m.groupValues[1]}-${m.groupValues[2]}-${m.groupValues[3]}T${m.groupValues[4]}"
-            }
+            val ms = parseIsoMsOrZero(entry.startTimeIso)
+            if (ms > 0L) return hourKeyFor(ms)
             if (entry.hourKey.isNotBlank()) return entry.hourKey
             if (entry.dateKey.isNotBlank()) return "${entry.dateKey}T00"
             return "0000-00-00T00"
         }
 
         fun canonicalDateKey(entry: TranscriptEntry): String {
-            val m = isoPrefixRegex.find(entry.startTimeIso.trim())
-            if (m != null) return "${m.groupValues[1]}-${m.groupValues[2]}-${m.groupValues[3]}"
+            val ms = parseIsoMsOrZero(entry.startTimeIso)
+            if (ms > 0L) return dateKeyFor(ms)
             return entry.dateKey
+        }
+
+        fun parseLegacyLocalIsoMsOrZero(iso: String): Long {
+            val trimmed = iso.trim()
+            if (trimmed.isEmpty()) return 0L
+            val m = isoPrefixRegex.find(trimmed) ?: return parseIsoMsOrZero(trimmed)
+            val year = m.groupValues[1].toIntOrNull() ?: return 0L
+            val month = m.groupValues[2].toIntOrNull() ?: return 0L
+            val day = m.groupValues[3].toIntOrNull() ?: return 0L
+            val hour = m.groupValues[4].toIntOrNull() ?: return 0L
+            val minute = m.groupValues[5].toIntOrNull() ?: return 0L
+            val second = m.groupValues[6].toIntOrNull() ?: return 0L
+            val fracRaw = m.groupValues[7]
+            val millis = if (fracRaw.isNotEmpty()) fracRaw.padEnd(3, '0').take(3).toIntOrNull() ?: 0 else 0
+            val cal = java.util.Calendar.getInstance()
+            cal.set(java.util.Calendar.YEAR, year)
+            cal.set(java.util.Calendar.MONTH, (month - 1).coerceIn(0, 11))
+            cal.set(java.util.Calendar.DAY_OF_MONTH, day.coerceIn(1, 31))
+            cal.set(java.util.Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
+            cal.set(java.util.Calendar.MINUTE, minute.coerceIn(0, 59))
+            cal.set(java.util.Calendar.SECOND, second.coerceIn(0, 59))
+            cal.set(java.util.Calendar.MILLISECOND, millis.coerceIn(0, 999))
+            return cal.timeInMillis
         }
 
         fun parseIsoMsOrZero(iso: String): Long {
@@ -1146,7 +1301,13 @@ class LocalArchive(context: Context) {
                     0
                 }
                 if (year != null && month != null && day != null && hour != null && minute != null && second != null) {
-                    val cal = java.util.Calendar.getInstance()
+                    val tzMatch = tzSuffixRegex.find(trimmed)
+                    val tz = when {
+                        tzMatch == null -> TimeZone.getDefault()
+                        tzMatch.value.equals("Z", ignoreCase = true) -> TimeZone.getTimeZone("UTC")
+                        else -> TimeZone.getTimeZone("GMT${tzMatch.value}")
+                    }
+                    val cal = java.util.Calendar.getInstance(tz)
                     cal.set(java.util.Calendar.YEAR, year)
                     cal.set(java.util.Calendar.MONTH, (month - 1).coerceIn(0, 11))
                     cal.set(java.util.Calendar.DAY_OF_MONTH, day.coerceIn(1, 31))
@@ -1167,7 +1328,9 @@ class LocalArchive(context: Context) {
             )
             for (pattern in patterns) {
                 val parsed = runCatching {
-                    SimpleDateFormat(pattern, Locale.US).parse(trimmed)?.time
+                    SimpleDateFormat(pattern, Locale.US).apply {
+                        if (pattern.endsWith("'Z'")) timeZone = TimeZone.getTimeZone("UTC")
+                    }.parse(trimmed)?.time
                 }.getOrNull()
                 if (parsed != null) return parsed
             }

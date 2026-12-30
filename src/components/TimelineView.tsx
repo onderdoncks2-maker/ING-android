@@ -16,6 +16,7 @@ import {
   UserCheck,
   Mic,
   ArrowRight,
+  Play,
 } from 'lucide-react';
 import type { DaySummary, SpeakerProfile, TranscriptSegment } from '../types';
 import {
@@ -57,6 +58,9 @@ interface TimelineViewProps {
   onRediarizeClip: (chunkId: string) => Promise<number>;
   onQuickExportTxt: () => void;
   onExportHourTxt: (dateKey: string, hourKey: string) => void;
+  audioHourKeys?: Set<string>;
+  loadingHourAudioKey?: string | null;
+  onPlayHourAudio?: (hourKey: string) => void;
   compactTitle?: boolean;
 }
 
@@ -235,6 +239,9 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   onRediarizeClip,
   onQuickExportTxt,
   onExportHourTxt,
+  audioHourKeys,
+  loadingHourAudioKey,
+  onPlayHourAudio,
   compactTitle = false,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -373,7 +380,12 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
     for (const grp of groups) {
       grp.items.sort(compareSegmentsChronologically);
     }
-    groups.sort((a, b) => b.hourKey.localeCompare(a.hourKey));
+    groups.sort((a, b) => {
+      if (a.dateKey !== b.dateKey) {
+        return b.dateKey.localeCompare(a.dateKey);
+      }
+      return a.hourKey.localeCompare(b.hourKey);
+    });
     return groups;
   }, [filtered]);
 
@@ -794,6 +806,22 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                   </button>
 
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {onPlayHourAudio && audioHourKeys?.has(group.hourKey) && (
+                      <button
+                        type="button"
+                        disabled={loadingHourAudioKey === group.hourKey}
+                        onClick={() => onPlayHourAudio(group.hourKey)}
+                        title={`Beluister onbewerkte opname van ${formatHourRange(group.hourKey)} (heel uur)`}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 rounded-lg border border-[#007AFF]/35 dark:border-[#0A84FF]/40 bg-[#007AFF]/10 dark:bg-[#0A84FF]/15 text-xs font-medium text-[#007AFF] dark:text-[#0A84FF] hover:bg-[#007AFF]/20 dark:hover:bg-[#0A84FF]/25 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        {loadingHourAudioKey === group.hourKey ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Play className="w-3 h-3 fill-current" />
+                        )}
+                        <span>Heel uur</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onExportHourTxt(group.dateKey, group.hourKey)}

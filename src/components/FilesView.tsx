@@ -14,6 +14,9 @@ import {
   Fingerprint,
   ShieldCheck,
   Upload,
+  Play,
+  Loader2,
+  Gauge,
 } from 'lucide-react';
 import type { AudioClipMeta, DaySummary, PendingChunk, SpeakerProfile, TranscriptSegment } from '../types';
 import {
@@ -23,6 +26,7 @@ import {
   formatHourRange,
   getSegmentHourKey,
 } from '../lib/storage';
+import { fetchApiHealth, type ApiHealthResponseDTO, type ApiProviderQuotaDTO } from '../lib/api';
 import {
   buildExportContent,
   downloadExportFile,
@@ -57,6 +61,8 @@ interface FilesViewProps {
   onPickAudioArchiveDir: () => void;
   onClearAudioArchiveDir: () => void;
   onDownloadHourAudio: (hourKey: string) => void;
+  onPlayHourAudio?: (hourKey: string) => void;
+  loadingHourAudioKey?: string | null;
   onRetryQueue: () => void;
   onRemoveQueueItem: (id: string) => void;
   onClearQueue: () => void;
@@ -89,6 +95,8 @@ export const FilesView: React.FC<FilesViewProps> = ({
   onPickAudioArchiveDir,
   onClearAudioArchiveDir,
   onDownloadHourAudio,
+  onPlayHourAudio,
+  loadingHourAudioKey,
   onRetryQueue,
   onRemoveQueueItem,
   onClearQueue,
@@ -105,6 +113,8 @@ export const FilesView: React.FC<FilesViewProps> = ({
   const [updateCheckStatus, setUpdateCheckStatus] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [webUpdateAvailable, setWebUpdateAvailable] = useState(false);
+  const [apiHealth, setApiHealth] = useState<ApiHealthResponseDTO | null>(null);
+  const [loadingHealth, setLoadingHealth] = useState(false);
   const canAutoSave = supportsFileSystemAccess();
   const canPickAudioDir = supportsDirectoryArchive();
   const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
@@ -174,23 +184,72 @@ export const FilesView: React.FC<FilesViewProps> = ({
     }
   };
 
+  const refreshApiHealth = React.useCallback(async (forceRefresh = false) => {
+    setLoadingHealth(true);
+    try {
+      const data = await fetchApiHealth(forceRefresh);
+      if (data) setApiHealth(data);
+    } finally {
+      setLoadingHealth(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void refreshApiHealth(false);
+    const timer = window.setInterval(() => {
+      void refreshApiHealth(false);
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [refreshApiHealth]);
+
   const summaryMap = useMemo(
     () => new Map(summaries.map((s) => [s.dateKey, s])),
     [summaries]
   );
 
+  // Dedupe bundled clips when original raw clips exist in the same hour
+  const rawAudioByHour = useMemo(() => {
+    const byHour = new Map<string, AudioClipMeta[]>();
+    for (const c of audioClipMeta) {
+      const list = byHour.get(c.hourKey) || [];
+      list.push(c);
+      byHour.set(c.hourKey, list);
+    }
+    const result = new Map<string, AudioClipMeta[]>();
+    for (const [hk, list] of byHour.entries()) {
+      const nonBundled = list.filter((c) => !c.id.startsWith('bundle-'));
+      const chosen = (nonBundled.length > 0 ? nonBundled : list).sort((a, b) =>
+        a.startTimeIso.localeCompare(b.startTimeIso)
+      );
+      result.set(hk, chosen);
+    }
+    return result;
+  }, [audioClipMeta]);
+
+  const audioHours = useMemo(() => {
+    return Array.from(rawAudioByHour.entries())
+      .sort(([a], [b]) => b.localeCompare(a))
+      .map(([hourKey, clips]) => ({
+        hourKey,
+        dateKey: hourKey.split('T')[0] || '',
+        clipCount: clips.length,
+        totalDurationSec: clips.reduce((acc, c) => acc + c.durationSec, 0),
+        totalBytes: clips.reduce((acc, c) => acc + c.sizeBytes, 0),
+      }));
+  }, [rawAudioByHour]);
+
   const totalAudioBytes = useMemo(
-    () => audioClipMeta.reduce((acc, c) => acc + c.sizeBytes, 0),
-    [audioClipMeta]
+    () => audioHours.reduce((acc, h) => acc + h.totalBytes, 0),
+    [audioHours]
   );
 
   const audioBytesByHour = useMemo(() => {
     const map = new Map<string, number>();
-    for (const c of audioClipMeta) {
-      map.set(c.hourKey, (map.get(c.hourKey) || 0) + c.sizeBytes);
+    for (const h of audioHours) {
+      map.set(h.hourKey, h.totalBytes);
     }
     return map;
-  }, [audioClipMeta]);
+  }, [audioHours]);
 
   const dayRows = useMemo(() => {
     return dateKeys.map((dk) => {
@@ -202,7 +261,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
         0
       );
 
-      // Build hourly sub-rows
+      // Build hourly sub-rows in strictly chronological ascending order per day
       const hourMap = new Map<string, TranscriptSegment[]>();
       for (const s of segs) {
         const hk = getSegmentHourKey(s);
@@ -211,7 +270,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
         hourMap.set(hk, list);
       }
       const hours = Array.from(hourMap.entries())
-        .sort(([a], [b]) => b.localeCompare(a))
+        .sort(([a], [b]) => a.localeCompare(b))
         .map(([hourKey, items]) => ({
           hourKey,
           items,
@@ -304,7 +363,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
               Importeer audio van andere recorders
             </h3>
             <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-              Voeg één of meerdere opnames toe (.m4a, .mp3, .wav, .ogg, .aac, .flac) uit bijvoorbeeld Dictafoon, Samsung Recorder of Zoom. Grote bestanden worden automatisch opgedeeld in blokken van 4 minuten zodat sprekers scherp gescheiden blijven.
+              Voeg één of meerdere opnames toe (.m4a, .mp3, .wav, .ogg, .aac, .flac) zonder limiet op bestandsgrootte. Grote of lange audiobestanden worden automatisch opgedeeld in blokken van 4 minuten zodat sprekers scherp gescheiden blijven.
             </p>
           </div>
         </div>
@@ -332,19 +391,98 @@ export const FilesView: React.FC<FilesViewProps> = ({
         </div>
       </section>
 
-      {/* Stored Audio Summary & Dutch Folder Structure */}
+      {/* Free API Quotas & Remaining Requests */}
+      <section className="liquid-glass rounded-[28px] p-5 space-y-3.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <Gauge className="w-5 h-5 text-[#007AFF] dark:text-[#0A84FF] shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                API-tegoed &amp; gratis limieten
+              </h3>
+              <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+                Live opgehaald bij elke API (saldo, headers of huidig dagverbruik).
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshApiHealth(true)}
+            disabled={loadingHealth}
+            className="min-h-[34px] inline-flex items-center gap-1.5 px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingHealth ? 'animate-spin' : ''}`} />
+            <span>Vernieuw</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {([
+            { key: 'gemini', label: 'Gemini', quota: apiHealth?.quotas?.gemini },
+            { key: 'deepgram', label: 'Deepgram', quota: apiHealth?.quotas?.deepgram },
+            { key: 'groq', label: 'Groq', quota: apiHealth?.quotas?.groq },
+          ] as Array<{
+            key: string;
+            label: string;
+            quota?: ApiProviderQuotaDTO;
+          }>).map(({ key, label, quota }) => {
+            const limit = quota?.limit ?? null;
+            const remaining = quota?.remaining ?? null;
+            const configured = quota?.configured ?? false;
+            const hasExactFraction = limit !== null && limit > 0 && remaining !== null;
+            const pct = !configured
+              ? 0
+              : hasExactFraction
+              ? Math.max(0, Math.min(100, Math.round((remaining / limit) * 100)))
+              : quota?.exhausted
+              ? 0
+              : 100;
+            const barColor = !configured
+              ? 'bg-zinc-400/50'
+              : quota?.exhausted || (remaining !== null && remaining <= 0)
+              ? 'bg-red-500'
+              : hasExactFraction && remaining < limit * 0.2
+              ? 'bg-amber-500'
+              : 'bg-emerald-500';
+            const valueText = !apiHealth?.quotas
+              ? '—'
+              : quota?.displayValue || (!configured ? 'Niet ingesteld' : `${quota?.used ?? 0} gebruikt`);
+            const noteText = !apiHealth?.quotas
+              ? 'Live gegevens ophalen...'
+              : quota?.statusNote || (!configured ? 'Sleutel niet ingesteld' : 'Actief');
+            return (
+              <div key={key} className="rounded-2xl liquid-glass-inset p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{label}</span>
+                  <span className="font-mono text-xs font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                    {valueText}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                  <div className={`h-full rounded-full transition-all ${barColor}`} style={{ width: `${pct}%` }} />
+                </div>
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-snug">
+                  {noteText}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Stored Audio Summary & 1-Hour Raw Playback */}
       <section className="liquid-glass rounded-[28px] p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
             <Volume2 className="w-5 h-5 text-[#007AFF] dark:text-[#0A84FF] shrink-0 mt-0.5" />
             <div>
               <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                Bewaard audio-archief
+                Volledige onbewerkte opnames (audio-archief)
               </h3>
               <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
-                {audioClipMeta.length > 0
-                  ? `${audioClipMeta.length} ${audioClipMeta.length === 1 ? 'fragment' : 'fragmenten'} · ${formatBytes(totalAudioBytes)} lokaal opgeslagen`
-                  : 'Opgenomen audioblokken worden overzichtelijk per maand, dag en uur benoemd.'}
+                {audioHours.length > 0
+                  ? `${audioHours.length} ${audioHours.length === 1 ? 'uurblok' : 'uurblokken'} · ${formatBytes(totalAudioBytes)} ongeknipte audio lokaal bewaard`
+                  : 'Alle ongeknipte opnames worden hier in blokken van 1 uur verzameld en in je gekozen opslagmap (of op Android in Muziek/Daglog) bewaard.'}
               </p>
             </div>
           </div>
@@ -406,12 +544,68 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
         <div className="rounded-2xl liquid-glass-inset px-4 py-3 text-xs space-y-1">
           <div className="font-mono font-medium text-[#007AFF] dark:text-[#0A84FF] break-all">
-            {todayArchiveInfo.relativeDir}
+            {audioArchiveDirName ? `${audioArchiveDirName}/${todayArchiveInfo.relativeDir}` : todayArchiveInfo.relativeDir}
           </div>
           <div className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-            Bestandsnaam bv. {todayArchiveInfo.fileName} (Android: Muziek/{todayArchiveInfo.relativeDir})
+            Bestandsnaam bv. {todayArchiveInfo.fileName} (Android-telefoon: Muziek/{todayArchiveInfo.relativeDir})
           </div>
         </div>
+
+        {audioHours.length > 0 && (
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+              Onbewerkte opnames per blok van 1 uur
+            </div>
+            <div className="divide-y divide-black/[0.06] dark:divide-white/[0.08] rounded-2xl liquid-glass-inset px-4 max-h-72 overflow-y-auto">
+              {audioHours.map((hr) => {
+                const isBusy = loadingHourAudioKey === hr.hourKey;
+                return (
+                  <div
+                    key={hr.hourKey}
+                    className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="text-xs">
+                      <span className="font-medium text-zinc-800 dark:text-zinc-200 mr-2">
+                        {formatDutchDate(hr.dateKey)}
+                      </span>
+                      <span className="font-mono tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                        {formatHourRange(hr.hourKey)}
+                      </span>
+                      <span className="text-zinc-500 dark:text-zinc-400 tabular-nums ml-2">
+                        {formatDuration(hr.totalDurationSec)} · {formatBytes(hr.totalBytes)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {onPlayHourAudio && (
+                        <button
+                          type="button"
+                          onClick={() => onPlayHourAudio(hr.hourKey)}
+                          disabled={isBusy}
+                          className="min-h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg bg-[#007AFF] dark:bg-[#0A84FF] text-white text-xs font-medium hover:brightness-105 cursor-pointer disabled:opacity-60"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                          )}
+                          <span>{isBusy ? 'Samenvoegen...' : 'Beluister 1u-blok'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onDownloadHourAudio(hr.hourKey)}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>Download</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Live auto-append file option */}
@@ -629,6 +823,21 @@ export const FilesView: React.FC<FilesViewProps> = ({
                               </span>
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5">
+                              {hr.audioBytes > 0 && onPlayHourAudio && (
+                                <button
+                                  type="button"
+                                  onClick={() => onPlayHourAudio(hr.hourKey)}
+                                  disabled={loadingHourAudioKey === hr.hourKey}
+                                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 rounded-lg bg-[#007AFF] dark:bg-[#0A84FF] text-white text-xs font-medium hover:brightness-105 cursor-pointer disabled:opacity-60"
+                                >
+                                  {loadingHourAudioKey === hr.hourKey ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <Play className="w-3 h-3 fill-current" />
+                                  )}
+                                  <span>{loadingHourAudioKey === hr.hourKey ? 'Laden...' : 'Heel uur'}</span>
+                                </button>
+                              )}
                               {hr.audioBytes > 0 && (
                                 <button
                                   type="button"

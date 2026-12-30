@@ -247,28 +247,82 @@ object DaglogApiClient {
         }
     }
 
-    fun checkHealth(serverUrl: String): String {
+    private fun JSONObject.optNullableDouble(key: String): Double? {
+        if (!has(key) || isNull(key)) return null
+        val v = optDouble(key, Double.NaN)
+        return if (v.isNaN()) null else v
+    }
+
+    private fun parseProviderQuota(obj: JSONObject?, defaultPeriod: String): ApiProviderQuota? {
+        if (obj == null) return null
+        return ApiProviderQuota(
+            configured = obj.optBoolean("configured", false),
+            liveVerified = obj.optBoolean("liveVerified", false),
+            used = if (obj.has("used") && !obj.isNull("used")) obj.optInt("used", 0) else 0,
+            remaining = obj.optNullableDouble("remaining"),
+            limit = obj.optNullableDouble("limit"),
+            unit = obj.optString("unit", ""),
+            displayValue = obj.optString("displayValue", ""),
+            statusNote = obj.optString("statusNote", ""),
+            exhausted = obj.optBoolean("exhausted", false),
+            period = obj.optString("period", defaultPeriod)
+        )
+    }
+
+    fun fetchServerHealth(serverUrl: String, refresh: Boolean = false): ServerHealthInfo {
         val clean = serverUrl.trim().trimEnd('/')
-        if (clean.isEmpty()) return "Vul eerst een Server-URL in."
+        if (clean.isEmpty()) {
+            return ServerHealthInfo(connected = false, message = "Vul eerst een Server-URL in.")
+        }
         return runCatching {
-            val conn = (URL("$clean/api/health").openConnection() as HttpURLConnection).apply {
+            val endpoint = if (refresh) "$clean/api/health?refresh=1" else "$clean/api/health"
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10_000
-                readTimeout = 10_000
+                readTimeout = 12_000
                 instanceFollowRedirects = false
             }
             try {
                 when (val code = conn.responseCode) {
-                    in 200..299 -> "Verbonden met server."
-                    in 300..399 -> "Deze URL vraagt om login (HTTP $code). Gebruik de gepubliceerde app-URL."
-                    404 -> "Server nog niet live (HTTP 404). Publiceer eerst je app en vul die URL in."
-                    else -> "Server reageert met fout $code."
+                    in 200..299 -> {
+                        val raw = runCatching {
+                            conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        }.getOrNull().orEmpty()
+                        val json = runCatching { JSONObject(raw) }.getOrNull()
+                        val quotas = json?.optJSONObject("quotas")
+                        ServerHealthInfo(
+                            connected = true,
+                            message = "Verbonden met server.",
+                            gemini = parseProviderQuota(quotas?.optJSONObject("gemini"), "dag"),
+                            deepgram = parseProviderQuota(quotas?.optJSONObject("deepgram"), "tegoed"),
+                            groq = parseProviderQuota(quotas?.optJSONObject("groq"), "dag")
+                        )
+                    }
+                    in 300..399 -> ServerHealthInfo(
+                        connected = false,
+                        message = "Deze URL vraagt om login (HTTP $code). Gebruik de gepubliceerde app-URL."
+                    )
+                    404 -> ServerHealthInfo(
+                        connected = false,
+                        message = "Server nog niet live (HTTP 404). Publiceer eerst je app en vul die URL in."
+                    )
+                    else -> ServerHealthInfo(
+                        connected = false,
+                        message = "Server reageert met fout $code."
+                    )
                 }
             } finally {
                 conn.disconnect()
             }
         }.getOrElse { err ->
-            "Kan server niet bereiken: ${err.message ?: "geen verbinding"}"
+            ServerHealthInfo(
+                connected = false,
+                message = "Kan server niet bereiken: ${err.message ?: "geen verbinding"}"
+            )
         }
+    }
+
+    fun checkHealth(serverUrl: String): String {
+        return fetchServerHealth(serverUrl).message
     }
 }

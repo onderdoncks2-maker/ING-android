@@ -92,3 +92,24 @@ data class SpeakerAuditResult(
     val summary: String,
     val suggestions: List<SpeakerAuditSuggestion>
 )
+
+data class ApiProviderQuota(
+    val configured: Boolean = false,
+    val liveVerified: Boolean = false,
+    val used: Int = 0,
+    val remaining: Double? = null,
+    val limit: Double? = null,
+    val unit: String = "",
+    val displayValue: String = "",
+    val statusNote: String = "",
+    val exhausted: Boolean = false,
+    val period: String = "dag"
+)
+
+data class ServerHealthInfo(
+    val connected: Boolean,
+    val message: String,
+    val gemini: ApiProviderQuota? = null,
+    val deepgram: ApiProviderQuota? = null,
+    val groq: ApiProviderQuota? = null
+)

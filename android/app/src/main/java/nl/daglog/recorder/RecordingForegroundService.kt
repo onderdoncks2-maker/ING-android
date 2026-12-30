@@ -524,7 +524,7 @@ class RecordingForegroundService : Service() {
 
         if (file != null && file.exists() && file.length() > 1_000) {
             val durationSec = ((System.currentTimeMillis() - startMs) / 1000.0).coerceAtLeast(1.0)
-            val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).format(Date(startMs))
+            val iso = LocalArchive.formatUtcIso(startMs)
             val job = PendingAudioJob(
                 id = UUID.randomUUID().toString(),
                 dateKey = LocalArchive.dateKeyFor(startMs),

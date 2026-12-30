@@ -282,7 +282,7 @@ object SharedArchiveBackup {
                     }
                 }
                 if (addedSegments > 0) {
-                    archive.saveSegmentsWithoutBackup(localSegments.sortedBy { it.startTimeIso })
+                    archive.saveSegmentsWithoutBackup(localSegments.sortedWith(LocalArchive.segmentChronologicalComparator))
                 }
             }
         }
@@ -321,11 +321,10 @@ object SharedArchiveBackup {
     private fun buildBackupJson(archive: LocalArchive): String {
         val speakers = archive.loadSpeakers()
         val segments = archive.loadSegments()
-        val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
 
         val root = JSONObject().apply {
             put("version", 1)
-            put("updatedAt", isoFmt.format(Date()))
+            put("updatedAt", LocalArchive.formatUtcIso(System.currentTimeMillis()))
             put("speakers", JSONArray().apply {
                 for (s in speakers) {
                     put(

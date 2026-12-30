@@ -222,3 +222,38 @@ export async function auditTimelineSpeakers(params: {
   return (await response.json()) as SpeakerAuditResponseDTO;
 }
 
+export interface ApiProviderQuotaDTO {
+  configured: boolean;
+  liveVerified?: boolean;
+  used: number;
+  remaining: number | null;
+  limit: number | null;
+  unit?: string;
+  displayValue: string;
+  statusNote: string;
+  exhausted: boolean;
+  period: 'dag' | 'tegoed';
+}
+
+export interface ApiHealthResponseDTO {
+  ok: boolean;
+  providers: {
+    gemini: boolean;
+    deepgram: boolean;
+    groq: boolean;
+  };
+  quotas?: {
+    gemini: ApiProviderQuotaDTO;
+    deepgram: ApiProviderQuotaDTO;
+    groq: ApiProviderQuotaDTO;
+  };
+}
+
+export async function fetchApiHealth(forceRefresh = false): Promise<ApiHealthResponseDTO> {
+  const url = forceRefresh ? '/api/health?refresh=1' : '/api/health';
+  const response = await fetch(url, { cache: 'no-store' });
+  if (!response.ok) {
+    throw new Error(`Statusfout (${response.status})`);
+  }
+  return (await response.json()) as ApiHealthResponseDTO;
+}

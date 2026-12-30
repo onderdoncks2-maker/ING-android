@@ -179,6 +179,25 @@ object SharedAudioStore {
         return exported
     }
 
+    fun exportHourBlock(
+        context: Context,
+        hourKey: String,
+        sourceFile: File
+    ): ExportedAudioResult? {
+        if (!sourceFile.exists() || sourceFile.length() <= 1_000L) return null
+        if (!hasWritePermission(context)) return null
+        val ms = LocalArchive.parseLegacyLocalIsoMsOrZero("${hourKey}:00:00.000")
+            .takeIf { it > 0L } ?: System.currentTimeMillis()
+        val baseInfo = buildPathInfo(ms)
+        val hourFileName = "${baseInfo.hourPrefix}_volledig.m4a"
+        val info = baseInfo.copy(fileName = hourFileName)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            exportViaMediaStore(context.contentResolver, sourceFile, ms, info)
+        } else {
+            exportLegacy(context, sourceFile, info)
+        }
+    }
+
     private fun exportViaMediaStore(
         resolver: ContentResolver,
         sourceFile: File,

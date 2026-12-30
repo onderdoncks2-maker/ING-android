@@ -2,6 +2,7 @@ import express from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import { GoogleGenAI } from '@google/genai';
 
 dotenv.config();
@@ -87,6 +88,570 @@ function hasDeepgramKey(): boolean {
 
 function hasGroqKey(): boolean {
   return Boolean((process.env.GROQ_API_KEY || '').trim());
+}
+
+type ProviderKey = 'gemini' | 'deepgram' | 'groq';
+
+interface ProviderQuotaEntry {
+  used: number;
+  limit: number | null;
+  remaining: number | null;
+  unit?: string;
+  exhausted: boolean;
+  dateKey: string;
+  resetLabel?: string;
+  statusNote?: string;
+  liveVerified?: boolean;
+  checkedAtMs?: number;
+}
+
+interface QuotaStoreState {
+  gemini: ProviderQuotaEntry;
+  deepgram: ProviderQuotaEntry;
+  groq: ProviderQuotaEntry;
+}
+
+const QUOTA_FILE_PATH = path.join(os.tmpdir(), 'mikedrop-api-quotas.json');
+
+function getOptionalConfiguredLimit(envName: string): number | null {
+  const raw = process.env[envName];
+  if (!raw) return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+}
+
+function getTodayDateKeyUtc(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function defaultQuotaState(): QuotaStoreState {
+  const today = getTodayDateKeyUtc();
+  return {
+    gemini: {
+      used: 0,
+      limit: getOptionalConfiguredLimit('GEMINI_DAILY_LIMIT'),
+      remaining: null,
+      unit: 'aanvragen',
+      exhausted: false,
+      dateKey: today,
+    },
+    deepgram: {
+      used: 0,
+      limit: getOptionalConfiguredLimit('DEEPGRAM_QUOTA_LIMIT'),
+      remaining: null,
+      unit: 'USD',
+      exhausted: false,
+      dateKey: today,
+    },
+    groq: {
+      used: 0,
+      limit: getOptionalConfiguredLimit('GROQ_DAILY_LIMIT'),
+      remaining: null,
+      unit: 'aanvragen',
+      exhausted: false,
+      dateKey: today,
+    },
+  };
+}
+
+function loadQuotaState(): QuotaStoreState {
+  const defaults = defaultQuotaState();
+  try {
+    if (!fs.existsSync(QUOTA_FILE_PATH)) return defaults;
+    const raw = fs.readFileSync(QUOTA_FILE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<QuotaStoreState>;
+    const today = getTodayDateKeyUtc();
+
+    const normEntry = (saved: Partial<ProviderQuotaEntry> | undefined, def: ProviderQuotaEntry): ProviderQuotaEntry => {
+      if (!saved || saved.dateKey !== today) return def;
+      return {
+        used: Math.max(0, Number(saved.used) || 0),
+        limit: typeof saved.limit === 'number' && Number.isFinite(saved.limit) && saved.limit > 0 ? saved.limit : def.limit,
+        remaining: typeof saved.remaining === 'number' && Number.isFinite(saved.remaining) ? saved.remaining : def.remaining,
+        unit: typeof saved.unit === 'string' && saved.unit ? saved.unit : def.unit,
+        exhausted: Boolean(saved.exhausted),
+        dateKey: today,
+        resetLabel: typeof saved.resetLabel === 'string' ? saved.resetLabel : undefined,
+        statusNote: typeof saved.statusNote === 'string' ? saved.statusNote : undefined,
+        liveVerified: Boolean(saved.liveVerified),
+        checkedAtMs: typeof saved.checkedAtMs === 'number' ? saved.checkedAtMs : undefined,
+      };
+    };
+
+    return {
+      gemini: normEntry(parsed.gemini, defaults.gemini),
+      deepgram: normEntry(parsed.deepgram, defaults.deepgram),
+      groq: normEntry(parsed.groq, defaults.groq),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+let quotaState: QuotaStoreState = loadQuotaState();
+
+function persistQuotaState(): void {
+  try {
+    fs.writeFileSync(QUOTA_FILE_PATH, JSON.stringify(quotaState), 'utf8');
+  } catch {
+    // Non-fatal if tmpdir is read-only
+  }
+}
+
+function ensureQuotaDatesFresh(): void {
+  const today = getTodayDateKeyUtc();
+  let changed = false;
+  if (quotaState.gemini.dateKey !== today) {
+    quotaState.gemini = { ...defaultQuotaState().gemini, dateKey: today };
+    changed = true;
+  }
+  if (quotaState.deepgram.dateKey !== today) {
+    quotaState.deepgram = {
+      ...quotaState.deepgram,
+      used: 0,
+      exhausted: false,
+      dateKey: today,
+    };
+    changed = true;
+  }
+  if (quotaState.groq.dateKey !== today) {
+    quotaState.groq = { ...defaultQuotaState().groq, dateKey: today };
+    changed = true;
+  }
+  if (changed) persistQuotaState();
+}
+
+function recordProviderUsage(
+  provider: ProviderKey,
+  opts?: { exhausted?: boolean }
+): void {
+  ensureQuotaDatesFresh();
+  const entry = quotaState[provider];
+  entry.used = entry.used + 1;
+  if (entry.limit !== null && entry.remaining !== null && entry.remaining > 0 && provider === 'gemini') {
+    entry.remaining = Math.max(0, entry.remaining - 1);
+  }
+  if (opts?.exhausted) {
+    entry.exhausted = true;
+  }
+  persistQuotaState();
+}
+
+function markProviderExhausted(provider: ProviderKey): void {
+  ensureQuotaDatesFresh();
+  quotaState[provider].exhausted = true;
+  if (provider === 'groq' || provider === 'gemini') {
+    quotaState[provider].remaining = 0;
+  }
+  persistQuotaState();
+}
+
+function parseHeaderNumber(headers: Headers, name: string): number | null {
+  const raw = headers.get(name);
+  if (raw === null || raw.trim() === '') return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function captureGroqRateHeaders(headers: Headers): boolean {
+  ensureQuotaDatesFresh();
+  const limitReq = parseHeaderNumber(headers, 'x-ratelimit-limit-requests');
+  const remReq = parseHeaderNumber(headers, 'x-ratelimit-remaining-requests');
+  const resetReq = (headers.get('x-ratelimit-reset-requests') || '').trim();
+  const limitAudio = parseHeaderNumber(headers, 'x-ratelimit-limit-audio-seconds');
+  const remAudio = parseHeaderNumber(headers, 'x-ratelimit-remaining-audio-seconds');
+
+  let updated = false;
+  if (limitReq !== null && limitReq > 0) {
+    quotaState.groq.limit = Math.round(limitReq);
+    updated = true;
+  }
+  if (remReq !== null && remReq >= 0) {
+    quotaState.groq.remaining = Math.round(remReq);
+    quotaState.groq.exhausted = remReq <= 0;
+    updated = true;
+  }
+  if (resetReq) {
+    quotaState.groq.resetLabel = resetReq;
+  }
+  if (remAudio !== null && limitAudio !== null && limitAudio > 0) {
+    quotaState.groq.statusNote = `Audio over: ${Math.round(remAudio)}/${Math.round(limitAudio)}s · Live via Groq`;
+    updated = true;
+  } else if (updated) {
+    quotaState.groq.statusNote = resetReq
+      ? `Live via Groq (reset over ${resetReq})`
+      : 'Live opgehaald uit Groq-headers';
+  }
+  if (updated) {
+    quotaState.groq.liveVerified = true;
+    quotaState.groq.checkedAtMs = Date.now();
+    persistQuotaState();
+  }
+  return updated;
+}
+
+function maybeExtractGeminiQuotaFromError(raw: string): void {
+  const m =
+    raw.match(/quota_limit_value["']?\s*[:=]\s*["']?(\d+)/i) ||
+    raw.match(/quotaValue["']?\s*[:=]\s*["']?(\d+)/i);
+  const val = m ? Number(m[1]) : NaN;
+  if (Number.isFinite(val) && val > 0 && val <= 1_000_000) {
+    ensureQuotaDatesFresh();
+    quotaState.gemini.limit = Math.round(val);
+    quotaState.gemini.remaining = 0;
+    quotaState.gemini.exhausted = true;
+    persistQuotaState();
+  }
+}
+
+let lastLiveRefreshAtMs = 0;
+let inFlightLiveRefresh: Promise<void> | null = null;
+
+async function refreshLiveProviderQuotas(force = false): Promise<void> {
+  ensureQuotaDatesFresh();
+  const now = Date.now();
+  if (!force && now - lastLiveRefreshAtMs < 45_000) {
+    return;
+  }
+  if (inFlightLiveRefresh) {
+    return inFlightLiveRefresh;
+  }
+
+  inFlightLiveRefresh = (async () => {
+    const tasks: Array<Promise<void>> = [];
+
+    // 1. Deepgram: live balances & original grant via Management API
+    if (hasDeepgramKey()) {
+      tasks.push(
+        (async () => {
+          const dgKey = (process.env.DEEPGRAM_API_KEY || '').trim();
+          try {
+            const pRes = await fetch('https://api.deepgram.com/v1/projects', {
+              headers: { Authorization: `Token ${dgKey}` },
+              signal: AbortSignal.timeout(6_000),
+            });
+            if (!pRes.ok) {
+              quotaState.deepgram.liveVerified = false;
+              quotaState.deepgram.statusNote = `Deepgram API HTTP ${pRes.status}`;
+              return;
+            }
+            const pJson = (await pRes.json()) as { projects?: Array<{ project_id?: string }> };
+            const projectId = pJson.projects?.[0]?.project_id;
+            if (!projectId) {
+              quotaState.deepgram.liveVerified = true;
+              quotaState.deepgram.statusNote = 'Geen project gevonden op sleutel';
+              return;
+            }
+
+            const [balRes, purRes] = await Promise.all([
+              fetch(`https://api.deepgram.com/v1/projects/${encodeURIComponent(projectId)}/balances`, {
+                headers: { Authorization: `Token ${dgKey}` },
+                signal: AbortSignal.timeout(6_000),
+              }),
+              fetch(`https://api.deepgram.com/v1/projects/${encodeURIComponent(projectId)}/purchases?limit=50`, {
+                headers: { Authorization: `Token ${dgKey}` },
+                signal: AbortSignal.timeout(6_000),
+              }).catch(() => null),
+            ]);
+
+            if (balRes.ok) {
+              const balJson = (await balRes.json()) as {
+                balances?: Array<{ amount?: number; units?: string }>;
+              };
+              const list = Array.isArray(balJson.balances) ? balJson.balances : [];
+              const totalRemaining = list.reduce((sum, b) => sum + (Number(b.amount) || 0), 0);
+              const unit = (list[0]?.units || 'USD').toUpperCase();
+
+              let totalGranted: number | null = getOptionalConfiguredLimit('DEEPGRAM_QUOTA_LIMIT');
+              if (purRes && purRes.ok) {
+                const purJson = (await purRes.json()) as {
+                  orders?: Array<{ amount?: number }>;
+                  purchases?: Array<{ amount?: number }>;
+                };
+                const orders = Array.isArray(purJson.orders)
+                  ? purJson.orders
+                  : Array.isArray(purJson.purchases)
+                    ? purJson.purchases
+                    : [];
+                const orderSum = orders.reduce((sum, o) => sum + (Number(o.amount) || 0), 0);
+                if (orderSum > 0) totalGranted = orderSum;
+              }
+
+              quotaState.deepgram.remaining = Math.round(totalRemaining * 100) / 100;
+              quotaState.deepgram.limit = totalGranted !== null ? Math.round(totalGranted * 100) / 100 : null;
+              quotaState.deepgram.unit = unit;
+              quotaState.deepgram.exhausted = totalRemaining <= 0;
+              quotaState.deepgram.liveVerified = true;
+              quotaState.deepgram.checkedAtMs = Date.now();
+              quotaState.deepgram.statusNote = 'Live saldo via Deepgram API';
+            } else {
+              quotaState.deepgram.liveVerified = true;
+              quotaState.deepgram.statusNote =
+                balRes.status === 403
+                  ? 'Sleutel actief (geen billing:read saldo-rechten)'
+                  : `Saldo niet beschikbaar (HTTP ${balRes.status})`;
+            }
+          } catch {
+            quotaState.deepgram.statusNote = 'Kon Deepgram-saldo niet ophalen';
+          }
+        })()
+      );
+    }
+
+    // 2. Groq: read rate-limit headers via lightweight probe if unknown or forced refresh
+    if (hasGroqKey()) {
+      const staleOrUnknown =
+        quotaState.groq.limit === null ||
+        quotaState.groq.remaining === null ||
+        (force && Date.now() - (quotaState.groq.checkedAtMs || 0) > 20_000);
+
+      if (staleOrUnknown) {
+        tasks.push(
+          (async () => {
+            const groqKey = (process.env.GROQ_API_KEY || '').trim();
+            try {
+              const mRes = await fetch('https://api.groq.com/openai/v1/models', {
+                headers: { Authorization: `Bearer ${groqKey}` },
+                signal: AbortSignal.timeout(6_000),
+              });
+              if (mRes.status === 401 || mRes.status === 403) {
+                quotaState.groq.liveVerified = false;
+                quotaState.groq.exhausted = false;
+                quotaState.groq.remaining = null;
+                quotaState.groq.limit = null;
+                quotaState.groq.checkedAtMs = Date.now();
+                quotaState.groq.statusNote = 'API-sleutel ongeldig of geweigerd';
+                return;
+              }
+              captureGroqRateHeaders(mRes.headers);
+              if (!mRes.ok) {
+                quotaState.groq.checkedAtMs = Date.now();
+                quotaState.groq.statusNote =
+                  mRes.status === 429
+                    ? quotaState.groq.statusNote || 'Groq rate-limit (429)'
+                    : `Groq status HTTP ${mRes.status}`;
+                return;
+              }
+
+              quotaState.groq.liveVerified = true;
+              quotaState.groq.checkedAtMs = Date.now();
+              const modelsJson = (await mRes.json().catch(() => null)) as {
+                data?: Array<{ id?: string }>;
+              } | null;
+              const modelIds = (modelsJson?.data ?? [])
+                .map((m) => (m.id || '').trim())
+                .filter((id) => Boolean(id) && !/whisper|tts|guard|playai|orpheus/i.test(id));
+              const probeModel =
+                modelIds.find((id) => id === 'llama-3.1-8b-instant') ||
+                modelIds.find((id) => id === 'llama-3.3-70b-versatile') ||
+                modelIds[0] ||
+                'llama-3.3-70b-versatile';
+
+              if (quotaState.groq.limit === null || quotaState.groq.remaining === null) {
+                const probeRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${groqKey}`,
+                    'Content-Type': 'application/json',
+                  },
+                  body: JSON.stringify({
+                    model: probeModel,
+                    max_tokens: 1,
+                    temperature: 0,
+                    messages: [{ role: 'user', content: 'ok' }],
+                  }),
+                  signal: AbortSignal.timeout(8_000),
+                });
+                const gotHeaders = captureGroqRateHeaders(probeRes.headers);
+                if (probeRes.ok && !gotHeaders) {
+                  quotaState.groq.liveVerified = true;
+                  quotaState.groq.exhausted = false;
+                  quotaState.groq.checkedAtMs = Date.now();
+                  quotaState.groq.statusNote = 'Sleutel actief (geen limiet-headers ontvangen)';
+                } else if (probeRes.status === 429) {
+                  quotaState.groq.checkedAtMs = Date.now();
+                  const errTxt = await probeRes.text().catch(() => '');
+                  if (/day|daily|rpd|tpd/i.test(errTxt)) {
+                    markProviderExhausted('groq');
+                  } else if (!gotHeaders) {
+                    quotaState.groq.statusNote = 'Groq tijdelijke limiet (429)';
+                  }
+                } else if (probeRes.status === 401 || probeRes.status === 403) {
+                  quotaState.groq.liveVerified = false;
+                  quotaState.groq.exhausted = false;
+                  quotaState.groq.remaining = null;
+                  quotaState.groq.checkedAtMs = Date.now();
+                  quotaState.groq.statusNote = 'API-sleutel ongeldig of geweigerd';
+                } else if (!probeRes.ok && !gotHeaders) {
+                  quotaState.groq.checkedAtMs = Date.now();
+                  quotaState.groq.statusNote = `Sleutel actief (${probeModel} HTTP ${probeRes.status})`;
+                }
+              }
+            } catch {
+              quotaState.groq.checkedAtMs = Date.now();
+              quotaState.groq.statusNote = 'Kon Groq-limiet niet ophalen';
+            }
+          })()
+        );
+      }
+    }
+
+    // 3. Gemini: free metadata check (0 quota cost) to verify key is valid
+    if (hasGeminiKey()) {
+      const staleCheck = Date.now() - (quotaState.gemini.checkedAtMs || 0) > 60_000 || force;
+      if (staleCheck) {
+        tasks.push(
+          (async () => {
+            const gemKey = (process.env.GEMINI_API_KEY || '').trim();
+            try {
+              const res = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models?pageSize=1&key=${encodeURIComponent(gemKey)}`,
+                { signal: AbortSignal.timeout(6_000) }
+              );
+              quotaState.gemini.liveVerified = res.ok;
+              quotaState.gemini.checkedAtMs = Date.now();
+              if (!res.ok) {
+                quotaState.gemini.statusNote =
+                  res.status === 400 || res.status === 403
+                    ? 'API-sleutel ongeldig of geweigerd'
+                    : `Gemini status HTTP ${res.status}`;
+              }
+            } catch {
+              quotaState.gemini.statusNote = 'Kon Gemini-sleutel niet controleren';
+            }
+          })()
+        );
+      }
+    }
+
+    await Promise.allSettled(tasks);
+    lastLiveRefreshAtMs = Date.now();
+    persistQuotaState();
+  })();
+
+  try {
+    await inFlightLiveRefresh;
+  } finally {
+    inFlightLiveRefresh = null;
+  }
+}
+
+function getQuotaSnapshot() {
+  ensureQuotaDatesFresh();
+  const availableGeminiModels =
+    FREE_FALLBACK_MODELS.filter((m) => !isModelInCooldown(m)).length +
+    (isModelInCooldown(TRANSCRIBE_AUDIO_MODEL) ? 0 : 1);
+  const totalGeminiModels = FREE_FALLBACK_MODELS.length + 1;
+  const allGeminiModelsInCooldown = availableGeminiModels === 0;
+
+  // Build honest Gemini snapshot
+  const gemEntry = quotaState.gemini;
+  const gemConfigured = hasGeminiKey();
+  const gemExhausted = !gemConfigured || gemEntry.exhausted || allGeminiModelsInCooldown;
+  const gemLimit = gemEntry.limit;
+  const gemRemaining =
+    !gemConfigured
+      ? 0
+      : gemExhausted
+        ? 0
+        : gemLimit !== null
+          ? Math.max(0, gemLimit - gemEntry.used)
+          : null;
+  const gemDisplay = !gemConfigured
+    ? 'Niet ingesteld'
+    : gemLimit !== null && gemRemaining !== null
+      ? `${gemRemaining}/${gemLimit}`
+      : gemExhausted
+        ? `Opgebruikt (${gemEntry.used} vandaag)`
+        : `${gemEntry.used} gebruikt vandaag`;
+  const gemNote = !gemConfigured
+    ? 'Sleutel niet ingesteld'
+    : gemExhausted
+      ? 'Daglimiet bereikt (429)'
+      : gemLimit !== null
+        ? `${gemEntry.used} gebruikt · ${availableGeminiModels}/${totalGeminiModels} modellen vrij`
+        : `${availableGeminiModels}/${totalGeminiModels} modellen vrij · Google API geeft geen totaalcijfer vrij`;
+
+  // Build Deepgram snapshot
+  const dgEntry = quotaState.deepgram;
+  const dgConfigured = hasDeepgramKey();
+  const dgUnit = (dgEntry.unit || 'USD').toUpperCase();
+  const fmtCurrency = (val: number) => (dgUnit === 'USD' ? `$${val.toFixed(2)}` : `${val.toFixed(2)} ${dgUnit}`);
+  const dgDisplay = !dgConfigured
+    ? 'Niet ingesteld'
+    : dgEntry.remaining !== null && dgEntry.limit !== null
+      ? `${fmtCurrency(dgEntry.remaining)} / ${fmtCurrency(dgEntry.limit)}`
+      : dgEntry.remaining !== null
+        ? `${fmtCurrency(dgEntry.remaining)} over`
+        : `${dgEntry.used} gebruikt vandaag`;
+  const dgNote = !dgConfigured
+    ? 'Sleutel niet ingesteld'
+    : dgEntry.statusNote || 'Via Deepgram API';
+
+  // Build Groq snapshot
+  const grEntry = quotaState.groq;
+  const grConfigured = hasGroqKey();
+  const grInvalid = grConfigured && grEntry.statusNote === 'API-sleutel ongeldig of geweigerd';
+  const grExhausted = !grConfigured || grEntry.exhausted || (grEntry.remaining !== null && grEntry.remaining <= 0);
+  const grDisplay = !grConfigured
+    ? 'Niet ingesteld'
+    : grInvalid
+      ? 'Sleutel ongeldig'
+      : grEntry.remaining !== null && grEntry.limit !== null
+        ? `${grEntry.remaining}/${grEntry.limit}`
+        : `${grEntry.used} gebruikt vandaag`;
+  const grNote = !grConfigured
+    ? 'Sleutel niet ingesteld'
+    : grInvalid
+      ? grEntry.statusNote || 'API-sleutel ongeldig of geweigerd'
+      : grExhausted
+        ? 'Limiet bereikt (429)'
+        : grEntry.statusNote || `${grEntry.used} gebruikt vandaag`;
+
+  return {
+    gemini: {
+      configured: gemConfigured,
+      liveVerified: Boolean(gemEntry.liveVerified),
+      used: gemEntry.used,
+      remaining: gemRemaining,
+      limit: gemLimit,
+      unit: 'aanvragen',
+      displayValue: gemDisplay,
+      statusNote: gemNote,
+      exhausted: gemExhausted,
+      period: 'dag' as const,
+    },
+    deepgram: {
+      configured: dgConfigured,
+      liveVerified: Boolean(dgEntry.liveVerified),
+      used: dgEntry.used,
+      remaining: dgConfigured ? dgEntry.remaining : 0,
+      limit: dgConfigured ? dgEntry.limit : null,
+      unit: dgUnit,
+      displayValue: dgDisplay,
+      statusNote: dgNote,
+      exhausted: !dgConfigured || dgEntry.exhausted,
+      period: 'tegoed' as const,
+    },
+    groq: {
+      configured: grConfigured,
+      liveVerified: Boolean(grEntry.liveVerified),
+      used: grEntry.used,
+      remaining: dgOrNull(grConfigured, grExhausted, grEntry.remaining),
+      limit: grConfigured ? grEntry.limit : null,
+      unit: 'aanvragen',
+      displayValue: grDisplay,
+      statusNote: grNote,
+      exhausted: grExhausted,
+      period: 'dag' as const,
+    },
+  };
+}
+
+function dgOrNull(configured: boolean, exhausted: boolean, remaining: number | null): number | null {
+  if (!configured) return 0;
+  if (exhausted) return 0;
+  return remaining;
 }
 
 function mimeToExtension(mime: string): string {
@@ -217,6 +782,7 @@ async function createInteractionWithFallback(
     if (isModelInCooldown(model)) continue;
 
     try {
+      recordProviderUsage('gemini');
       const interaction = (await ai.interactions.create({
         ...params,
         model,
@@ -225,6 +791,8 @@ async function createInteractionWithFallback(
       return { interaction, usedModel: model, usedFallback: i > 0 };
     } catch (err) {
       lastErr = err;
+      const rawErrMsg = err instanceof Error ? err.message : String(err);
+      maybeExtractGeminiQuotaFromError(rawErrMsg);
       const info = extractGeminiError(err);
       if (!isRetryableModelError(err)) throw err;
       markModelCooldown(model, info.quotaType);
@@ -234,6 +802,7 @@ async function createInteractionWithFallback(
     }
   }
 
+  markProviderExhausted('gemini');
   throw lastErr ?? new Error('RESOURCE_EXHAUSTED: RequestsPerDay limit reached across all free models');
 }
 
@@ -536,6 +1105,7 @@ async function transcribeWithDeepgram(params: {
   }
 
   const audioBuffer = Buffer.from(params.cleanBase64, 'base64');
+  recordProviderUsage('deepgram');
   const upstream = await fetch(`https://api.deepgram.com/v1/listen?${query.toString()}`, {
     method: 'POST',
     headers: {
@@ -548,6 +1118,12 @@ async function transcribeWithDeepgram(params: {
 
   if (!upstream.ok) {
     const errText = await upstream.text().catch(() => '');
+    if (upstream.status === 402 || upstream.status === 403 || upstream.status === 429) {
+      const lower = errText.toLowerCase();
+      if (upstream.status === 402 || lower.includes('credit') || lower.includes('balance') || lower.includes('quota') || lower.includes('limit')) {
+        markProviderExhausted('deepgram');
+      }
+    }
     throw new Error(`Deepgram ${upstream.status}: ${errText.slice(0, 220)}`);
   }
 
@@ -699,18 +1275,23 @@ function normalizeMonotonicOffsets(
   if (segments.length === 0) return [];
   const safeTotal = Math.max(1, totalDur);
 
-  // Detect if model returned all-zero or heavily scrambled backward timestamps
+  // Detect if model returned all-zero or out-of-order / outlier timestamps
   let nonZeroCount = 0;
   let backwardJumps = 0;
   for (let i = 0; i < segments.length; i++) {
     if (segments[i].startOffsetSec > 0.2) nonZeroCount++;
-    if (i > 0 && segments[i].startOffsetSec + 2 < segments[i - 1].startOffsetSec) {
+    if (i > 0 && segments[i].startOffsetSec + 1.5 < segments[i - 1].startOffsetSec) {
       backwardJumps++;
     }
   }
 
+  const firstSpikesAhead =
+    segments.length >= 2 &&
+    segments[0].startOffsetSec > segments[1].startOffsetSec + 10;
   const allZero = segments.length > 1 && nonZeroCount === 0;
-  const heavilyScrambled = segments.length >= 3 && backwardJumps / (segments.length - 1) > 0.35;
+  const heavilyScrambled =
+    (segments.length >= 3 && backwardJumps / (segments.length - 1) > 0.35) ||
+    (firstSpikesAhead && backwardJumps >= 1);
 
   if (allZero || heavilyScrambled) {
     const weights = segments.map((s) => Math.max(12, s.text.length));
@@ -979,6 +1560,7 @@ async function enrichDeepgramDiarization(params: {
   if (hasGroqKey()) {
     try {
       const apiKey = (process.env.GROQ_API_KEY || '').trim();
+      recordProviderUsage('groq');
       const chatRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: {
@@ -1010,6 +1592,7 @@ async function enrichDeepgramDiarization(params: {
         signal: AbortSignal.timeout(25_000),
       });
 
+      captureGroqRateHeaders(chatRes.headers);
       if (chatRes.ok) {
         const chatData = (await chatRes.json()) as {
           choices?: Array<{ message?: { content?: string } }>;
@@ -1061,6 +1644,7 @@ async function transcribeWithGroq(params: {
     );
   }
 
+  recordProviderUsage('groq');
   const sttRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
     method: 'POST',
     headers: {
@@ -1069,9 +1653,13 @@ async function transcribeWithGroq(params: {
     body: form,
     signal: AbortSignal.timeout(120_000),
   });
+  captureGroqRateHeaders(sttRes.headers);
 
   if (!sttRes.ok) {
     const errText = await sttRes.text().catch(() => '');
+    if (sttRes.status === 429 && /day|daily|rpd|tpd/i.test(errText)) {
+      markProviderExhausted('groq');
+    }
     throw new Error(`Groq Whisper ${sttRes.status}: ${errText.slice(0, 220)}`);
   }
 
@@ -1169,6 +1757,7 @@ async function transcribeWithGroq(params: {
       .map((s) => `- id: "${s.id}", naam: "${s.name}"`)
       .join('\n');
 
+    recordProviderUsage('groq');
     const chatRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
@@ -1201,6 +1790,7 @@ async function transcribeWithGroq(params: {
       signal: AbortSignal.timeout(45_000),
     });
 
+    captureGroqRateHeaders(chatRes.headers);
     if (chatRes.ok) {
       const chatData = (await chatRes.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
@@ -1298,6 +1888,7 @@ async function summarizeDayWithGroq(params: {
   const apiKey = (process.env.GROQ_API_KEY || '').trim();
   if (!apiKey) throw new Error('GROQ_API_KEY missing');
 
+  recordProviderUsage('groq');
   const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -1323,6 +1914,7 @@ async function summarizeDayWithGroq(params: {
     signal: AbortSignal.timeout(60_000),
   });
 
+  captureGroqRateHeaders(res.headers);
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     throw new Error(`Groq summary ${res.status}: ${errText.slice(0, 220)}`);
@@ -1379,7 +1971,9 @@ function isSafeHttpsUrl(raw?: string): string {
   }
 }
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (req, res) => {
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  await refreshLiveProviderQuotas(forceRefresh);
   res.json({
     ok: true,
     providers: {
@@ -1387,6 +1981,16 @@ app.get('/api/health', (_req, res) => {
       deepgram: hasDeepgramKey(),
       groq: hasGroqKey(),
     },
+    quotas: getQuotaSnapshot(),
+  });
+});
+
+app.get('/api/usage', async (req, res) => {
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  await refreshLiveProviderQuotas(forceRefresh);
+  res.json({
+    ok: true,
+    quotas: getQuotaSnapshot(),
   });
 });
 
@@ -1799,6 +2403,7 @@ app.post('/api/transcribe', async (req, res) => {
             const audioPrompt = diarize
               ? `Transcribeer deze audio woordelijk in ${langLabel}. Zet bij elke stemwisseling de spreker ervoor als "[Spreker 1]: tekst" en "[Spreker 2]: tekst". Als er geen spraak is, antwoord uitsluitend [GEEN_SPRAAK].`
               : `Transcribeer deze audio woordelijk in ${langLabel}. Als er geen spraak is, antwoord uitsluitend [GEEN_SPRAAK].`;
+            recordProviderUsage('gemini');
             const audioInteraction = (await audioAi.interactions.create({
               model: TRANSCRIBE_AUDIO_MODEL,
               input: [
@@ -2189,6 +2794,7 @@ app.post('/api/audit-speakers', async (req, res) => {
 
     if (!rawResult && hasGroqKey()) {
       const apiKey = (process.env.GROQ_API_KEY || '').trim();
+      recordProviderUsage('groq');
       const chatRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: {
@@ -2210,6 +2816,7 @@ app.post('/api/audit-speakers', async (req, res) => {
         }),
         signal: AbortSignal.timeout(45_000),
       });
+      captureGroqRateHeaders(chatRes.headers);
       if (!chatRes.ok) {
         const errText = await chatRes.text().catch(() => '');
         throw new Error(`Groq audit ${chatRes.status}: ${errText.slice(0, 200)}`);
