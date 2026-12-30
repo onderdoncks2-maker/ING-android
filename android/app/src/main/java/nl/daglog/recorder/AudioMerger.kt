@@ -23,8 +23,8 @@ data class CompactQueueResult(
 )
 
 object AudioMerger {
-    private const val MAX_GROUP_DURATION_SEC = 600.0 // ~10 min per bundled request
-    private const val SMALL_CLIP_THRESHOLD_SEC = 180.0 // only bundle clips shorter than 3 min
+    private const val MAX_GROUP_DURATION_SEC = 900.0 // ~15 min per bundled request
+    private const val SMALL_CLIP_THRESHOLD_SEC = 840.0 // bundle clips shorter than 14 min
     private const val MAX_IMPORT_BYTES = 28L * 1024L * 1024L
 
     fun compactQueue(archive: LocalArchive): CompactQueueResult {
@@ -56,7 +56,10 @@ object AudioMerger {
                             startTimeIso = first.startTimeIso,
                             durationSec = batchDuration.coerceAtLeast(1.0),
                             attempts = 0,
-                            lastError = ""
+                            lastError = "",
+                            locationLabel = first.locationLabel,
+                            latitude = first.latitude,
+                            longitude = first.longitude
                         )
                     )
                     mergedGroups++

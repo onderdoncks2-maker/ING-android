@@ -122,6 +122,43 @@ function extractGeminiError(err: unknown): GeminiErrorInfo {
   };
 }
 
+const PRIMARY_MODEL = 'gemini-helium';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+let primaryDailyCooldownUntilMs = 0;
+const PRIMARY_DAILY_COOLDOWN_MS = 60 * 60 * 1000;
+
+async function createInteractionWithFallback(
+  params: Record<string, unknown>
+): Promise<{ interaction: { output_text?: string }; usedModel: string; usedFallback: boolean }> {
+  const skipPrimary = Date.now() < primaryDailyCooldownUntilMs;
+  if (!skipPrimary) {
+    try {
+      const interaction = (await ai.interactions.create({
+        ...params,
+        model: PRIMARY_MODEL,
+        stream: false,
+      } as never)) as { output_text?: string };
+      return { interaction, usedModel: PRIMARY_MODEL, usedFallback: false };
+    } catch (err) {
+      const info = extractGeminiError(err);
+      if (info.status !== 429) throw err;
+      if (info.quotaType === 'daily') {
+        primaryDailyCooldownUntilMs = Date.now() + PRIMARY_DAILY_COOLDOWN_MS;
+      }
+      console.warn(
+        `[gemini fallback] ${PRIMARY_MODEL} hit ${info.quotaType ?? 'rate'} 429 — retrying with ${FALLBACK_MODEL}`
+      );
+    }
+  }
+
+  const interaction = (await ai.interactions.create({
+    ...params,
+    model: FALLBACK_MODEL,
+    stream: false,
+  } as never)) as { output_text?: string };
+  return { interaction, usedModel: FALLBACK_MODEL, usedFallback: true };
+}
+
 // Never cache or index audio/transcript API payloads
 app.use('/api', (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store, private');
@@ -292,8 +329,7 @@ app.post('/api/identify-speaker', async (req, res) => {
       .map((s) => `- id: "${s.id}", naam: "${s.name}"${s.voiceProfile ? `, stemprofiel: "${s.voiceProfile}"` : ''}`)
       .join('\n');
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+    const { interaction } = await createInteractionWithFallback({
       system_instruction:
         'Je identificeert razendsnel welke bekende spreker je hoort in een kort audiofragment. Antwoord uitsluitend in geldige JSON volgens het schema.',
       input: [
@@ -449,8 +485,7 @@ app.post('/api/transcribe', async (req, res) => {
         ].join('\n\n')
       : `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel} in één segment met speakerId "speaker-1" en speakerLabel "Spreker 1".`;
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+    const { interaction, usedModel, usedFallback } = await createInteractionWithFallback({
       system_instruction: systemInstruction,
       input: [
         {
@@ -527,7 +562,8 @@ app.post('/api/transcribe', async (req, res) => {
       topic: typeof parsed.topic === 'string' ? parsed.topic.trim() : '',
       segments: cleanSegments,
       mode: diarize ? 'diarized' : 'verbatim',
-      model: 'gemini-helium',
+      model: usedModel,
+      usedFallback,
     });
   } catch (err) {
     console.error('[transcribe error]', err);
@@ -562,8 +598,7 @@ app.post('/api/summarize-day', async (req, res) => {
       .map((line) => `[${line.time}] ${line.speaker}: ${line.text}`)
       .join('\n');
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+    const { interaction } = await createInteractionWithFallback({
       system_instruction:
         'Je maakt heldere, beknopte Nederlandse dagoverzichten van opgenomen gesprekken. Gebruik uitsluitend feiten uit het transcript.',
       input: `Maak een dagoverzicht voor ${dateLabel || 'vandaag'} op basis van dit transcript:\n\n${formatted}`,

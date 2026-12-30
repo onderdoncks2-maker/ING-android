@@ -63,8 +63,6 @@ interface RecordViewProps {
   onDismissError: () => void;
 }
 
-const CHUNK_OPTIONS: Array<RecorderSettings['chunkDurationSec']> = [30, 60, 120, 300, 600, 900];
-
 export const RecordView: React.FC<RecordViewProps> = ({
   status,
   sessionSeconds,
@@ -452,23 +450,11 @@ export const RecordView: React.FC<RecordViewProps> = ({
               <span>Bloklengte per transcriptie</span>
             </div>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-              Bij automatische uurindeling worden alle blokken van hetzelfde uur samengevoegd tot één uurbestand.
+              Vast ingesteld op 15 minuten om je API-limiet te sparen. Bij automatische uurindeling worden alle blokken van hetzelfde uur samengevoegd tot één uurbestand.
             </p>
-            <div className="mt-3 grid grid-cols-3 sm:grid-cols-6 gap-1 p-1 bg-zinc-100 dark:bg-zinc-800 rounded-xl">
-              {CHUNK_OPTIONS.map((sec) => (
-                <button
-                  key={sec}
-                  type="button"
-                  onClick={() => onUpdateSettings({ chunkDurationSec: sec })}
-                  className={`min-h-[38px] rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                    settings.chunkDurationSec === sec
-                      ? 'bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 shadow-xs'
-                      : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
-                  }`}
-                >
-                  {sec >= 60 ? `${sec / 60}m` : `${sec}s`}
-                </button>
-              ))}
+            <div className="mt-3 flex items-center gap-2 px-3 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-200">
+              <span className="font-mono text-[#007AFF] dark:text-[#0A84FF]">15 min</span>
+              <span className="text-zinc-500 dark:text-zinc-400">· vast vergrendeld</span>
             </div>
           </div>
 

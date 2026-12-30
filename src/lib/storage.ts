@@ -220,6 +220,7 @@ export function loadSettings(): RecorderSettings {
       return {
         ...DEFAULT_SETTINGS,
         ...parsed,
+        chunkDurationSec: 900,
       };
     }
     const rawV2 = localStorage.getItem(PREV_SETTINGS_KEY);
@@ -249,7 +250,7 @@ export function loadSettings(): RecorderSettings {
 
 export function saveSettings(settings: RecorderSettings) {
   try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...settings, chunkDurationSec: 900 }));
   } catch {
     // Ignore storage quota errors
   }

@@ -523,10 +523,7 @@ class RecordingForegroundService : Service() {
         )
     }
 
-    private fun currentMaxChunkSec(): Long {
-        val fastMode = archive.liveSpeakerMode
-        return if (fastMode) minOf(300L, archive.chunkSeconds.toLong()) else archive.chunkSeconds.toLong()
-    }
+    private fun currentMaxChunkSec(): Long = 900L
 
     private fun startTimerLoop() {
         timerJob?.cancel()
@@ -570,6 +567,17 @@ class RecordingForegroundService : Service() {
         if (queueJob?.isActive == true) return
         queueJob = scope.launch {
             while (true) {
+                val preQueue = archive.loadQueue()
+                if (preQueue.isEmpty()) break
+                if (preQueue.size >= 2) {
+                    val compacted = runCatching { AudioMerger.compactQueue(archive) }.getOrNull()
+                    if (compacted != null && compacted.afterCount < compacted.beforeCount) {
+                        _snapshot.value = _snapshot.value.copy(
+                            queueCount = compacted.afterCount,
+                            lastStatus = "Wachtrij automatisch gebundeld (${compacted.beforeCount} → ${compacted.afterCount} blok${if (compacted.afterCount == 1) "" else "ken"})"
+                        )
+                    }
+                }
                 val pending = archive.loadQueue().firstOrNull() ?: break
                 val clipFile = archive.getAudioFile(pending.clipFileName)
                 if (!clipFile.exists()) {

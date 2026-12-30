@@ -228,6 +228,9 @@ private fun DaglogScreen(archive: LocalArchive) {
                     SharedArchiveBackup.restoreIntoArchive(context, archive)
                 }.getOrNull()
                 runCatching {
+                    archive.repairSegmentsFromTranscripts()
+                }
+                runCatching {
                     SharedArchiveBackup.syncAll(context, archive, forceScripts = false)
                 }
                 restored
@@ -1293,35 +1296,28 @@ private fun RecordTab(
                         fontSize = 13.sp,
                         color = InkLight
                     )
-                    val chunkOptions = listOf(60 to "1m", 120 to "2m", 300 to "5m", 600 to "10m", 900 to "15m")
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = SurfaceInset,
+                        border = GlassStroke,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        chunkOptions.forEach { (sec, label) ->
-                            val selected = chunkSeconds == sec
-                            Surface(
-                                onClick = {
-                                    chunkSeconds = sec
-                                    archive.chunkSeconds = sec
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) AccentBlue else SurfaceInset,
-                                border = if (selected) null else GlassStroke,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(vertical = 8.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (selected) Color.White else MutedZinc
-                                    )
-                                }
-                            }
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = AccentBlue,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "Vast ingesteld op 15 minuten · wachtrij bundelt automatisch",
+                                fontSize = 12.sp,
+                                color = MutedZinc
+                            )
                         }
                     }
                 }
@@ -3023,7 +3019,6 @@ private fun FilesAndSettingsTab(
         }
 
         item {
-            var liveMode by remember { mutableStateOf(archive.liveSpeakerMode) }
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
@@ -3035,29 +3030,23 @@ private fun FilesAndSettingsTab(
                         .fillMaxWidth()
                         .padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text("Snellere blokken (5 min)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = AccentBlue,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Bloklengte vast op 15 min", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = InkLight)
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Standaard elke 15 min (900s). Met deze optie aan elke 5 min (300s) zodat je nooit een grote wachtrij of rate-limit opbouwt.",
+                            text = "Elke opname wordt verwerkt in blokken van 15 minuten (900s) en losse wachtrijblokken worden automatisch gebundeld om de API-limiet te sparen.",
                             fontSize = 12.sp,
                             color = MutedZinc
                         )
                     }
-                    Switch(
-                        checked = liveMode,
-                        onCheckedChange = {
-                            liveMode = it
-                            archive.liveSpeakerMode = it
-                        },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = AccentBlue,
-                            uncheckedTrackColor = TrackColor
-                        )
-                    )
                 }
             }
         }

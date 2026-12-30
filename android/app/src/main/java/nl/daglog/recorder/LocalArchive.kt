@@ -36,9 +36,9 @@ class LocalArchive(context: Context) {
         }
 
     var chunkSeconds: Int
-        get() = prefs.getInt("chunk_seconds_v2", 900).coerceIn(15, 900)
-        set(value) {
-            prefs.edit().putInt("chunk_seconds_v2", value.coerceIn(15, 900)).apply()
+        get() = 900
+        set(_) {
+            prefs.edit().putInt("chunk_seconds_v2", 900).apply()
         }
 
     var languageHint: String
@@ -48,9 +48,9 @@ class LocalArchive(context: Context) {
         }
 
     var liveSpeakerMode: Boolean
-        get() = prefs.getBoolean("live_speaker_mode", false)
-        set(value) {
-            prefs.edit().putBoolean("live_speaker_mode", value).apply()
+        get() = false
+        set(_) {
+            prefs.edit().putBoolean("live_speaker_mode", false).apply()
         }
 
     var micMode: String
@@ -120,7 +120,16 @@ class LocalArchive(context: Context) {
                 }
             )
         }
-        speakersFile.writeText(arr.toString(2))
+        writeFileAtomic(speakersFile, arr.toString(2))
+    }
+
+    private fun writeFileAtomic(target: File, content: String) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(content)
+        if (!tmp.renameTo(target)) {
+            target.writeText(content)
+            runCatching { tmp.delete() }
+        }
     }
 
     @Synchronized
@@ -206,7 +215,7 @@ class LocalArchive(context: Context) {
                 }
             )
         }
-        segmentsFile.writeText(arr.toString(2))
+        writeFileAtomic(segmentsFile, arr.toString(2))
     }
 
     @Synchronized
@@ -223,19 +232,7 @@ class LocalArchive(context: Context) {
         val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
 
         val added = mutableListOf<TranscriptEntry>()
-        val txtFile = getHourlyTranscriptFile(job.hourKey)
-        val fileIsNew = !txtFile.exists()
-        if (fileIsNew) {
-            txtFile.appendText("Daglog Transcript — ${formatHourRange(job.hourKey)} (${job.dateKey})\n\n")
-        }
-
-        val lastLocInHour = existingSegments
-            .filter { it.hourKey == job.hourKey && it.locationLabel.isNotBlank() }
-            .maxByOrNull { it.startTimeIso }
-            ?.locationLabel ?: ""
-        if (job.locationLabel.isNotBlank() && (fileIsNew || job.locationLabel != lastLocInHour)) {
-            txtFile.appendText("Locatie: ${job.locationLabel}\n")
-        }
+        val pendingTxtLines = mutableListOf<Triple<String, String, String>>() // hourKey, dateKey, line
 
         result.segments.forEachIndexed { idx, seg ->
             val rawId = seg.speakerId.trim().ifEmpty { "speaker-1" }
@@ -261,10 +258,12 @@ class LocalArchive(context: Context) {
             val startOffset = seg.startOffsetSec.coerceAtLeast(0.0)
             val endOffset = seg.endOffsetSec.coerceAtLeast(startOffset + 1.0)
             val absStartMs = baseTimeMs + (startOffset * 1000).toLong()
+            val entryDateKey = dateKeyFor(absStartMs)
+            val entryHourKey = hourKeyFor(absStartMs)
             val entry = TranscriptEntry(
                 id = "${job.id}-seg-$idx",
-                dateKey = job.dateKey,
-                hourKey = job.hourKey,
+                dateKey = entryDateKey,
+                hourKey = entryHourKey,
                 clipFileName = job.clipFileName,
                 speakerId = sp.id,
                 startTimeIso = isoFmt.format(Date(absStartMs)),
@@ -277,14 +276,131 @@ class LocalArchive(context: Context) {
                 longitude = job.longitude
             )
             added.add(entry)
-            txtFile.appendText("[${clockFmt.format(Date(absStartMs))}] ${sp.name}: ${entry.text}\n")
+            pendingTxtLines.add(
+                Triple(entryHourKey, entryDateKey, "[${clockFmt.format(Date(absStartMs))}] ${sp.name}: ${entry.text}\n")
+            )
         }
 
+        // Sla eerst speakers.json en segments.json atomisch op zodat .txt nooit vooruit kan lopen op de tijdlijn
         saveSpeakers(speakers)
         existingSegments.addAll(added)
         saveSegments(existingSegments.sortedBy { it.startTimeIso })
+
+        // Schrijf daarna elke regel naar het bijhorende echte uurbestand
+        val initializedHours = mutableSetOf<String>()
+        for ((hourKey, dateKey, line) in pendingTxtLines) {
+            val txtFile = getHourlyTranscriptFile(hourKey)
+            val fileIsNew = !txtFile.exists()
+            if (fileIsNew) {
+                txtFile.appendText("Daglog Transcript — ${formatHourRange(hourKey)} ($dateKey)\n\n")
+            }
+            if (initializedHours.add(hourKey) && job.locationLabel.isNotBlank()) {
+                val lastLocInHour = existingSegments
+                    .filter { it.hourKey == hourKey && it.locationLabel.isNotBlank() && it.id !in added.map { a -> a.id }.toSet() }
+                    .maxByOrNull { it.startTimeIso }
+                    ?.locationLabel ?: ""
+                if (fileIsNew || job.locationLabel != lastLocInHour) {
+                    txtFile.appendText("Locatie: ${job.locationLabel}\n")
+                }
+            }
+            txtFile.appendText(line)
+        }
+
         SharedArchiveBackup.scheduleSync(appContext, this)
         return added
+    }
+
+    /**
+     * Herstelt eventuele ontbrekende regels uit de uurlijkse .txt-scripten terug in segments.json
+     * (bijv. wanneer een eerdere versie wel naar .txt schreef maar niet op tijd naar segments.json).
+     */
+    @Synchronized
+    fun repairSegmentsFromTranscripts(): Int {
+        val txtFiles = transcriptsDir.listFiles { f ->
+            f.isFile && f.name.startsWith("daglog-") && f.name.endsWith(".txt", ignoreCase = true)
+        }?.sortedBy { it.name } ?: return 0
+        if (txtFiles.isEmpty()) return 0
+
+        val existingSegments = loadSegments().toMutableList()
+        val speakers = loadSpeakers().toMutableList()
+        val existingKeys = existingSegments.map { seg ->
+            val hhmm = seg.startTimeIso.substringAfter("T", "").take(5)
+            "${seg.hourKey}|$hhmm|${seg.text.trim().lowercase(Locale.ROOT)}"
+        }.toMutableSet()
+
+        val nameRegex = Regex("""^daglog-(\d{4}-\d{2}-\d{2})-(\d{2})u\.txt$""", RegexOption.IGNORE_CASE)
+        val lineRegex = Regex("""^\[(\d{2}):(\d{2}):(\d{2})]\s+([^:]+):\s+(.+)$""")
+        val locRegex = Regex("""^Locatie:\s*(.+)$""")
+
+        var addedCount = 0
+        var speakersChanged = false
+
+        for (file in txtFiles) {
+            val nm = nameRegex.matchEntire(file.name) ?: continue
+            val dateKey = nm.groupValues[1]
+            val hourStr = nm.groupValues[2]
+            val hourKey = "${dateKey}T$hourStr"
+            var activeLocation = ""
+            val lines = runCatching { file.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+
+            lines.forEachIndexed { lineIdx, rawLine ->
+                val line = rawLine.trim()
+                val locMatch = locRegex.matchEntire(line)
+                if (locMatch != null) {
+                    activeLocation = locMatch.groupValues[1].trim()
+                    return@forEachIndexed
+                }
+                val lm = lineRegex.matchEntire(line) ?: return@forEachIndexed
+                val hh = lm.groupValues[1]
+                val mm = lm.groupValues[2]
+                val ss = lm.groupValues[3]
+                val spName = lm.groupValues[4].trim()
+                val text = lm.groupValues[5].trim()
+                if (text.isEmpty()) return@forEachIndexed
+
+                val dedupeKey = "$hourKey|$hh:$mm|${text.lowercase(Locale.ROOT)}"
+                if (!existingKeys.add(dedupeKey)) return@forEachIndexed
+
+                var sp = speakers.find { it.name.equals(spName, ignoreCase = true) }
+                if (sp == null) {
+                    val slug = spName.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "speaker-${speakers.size + 1}" }
+                    sp = SpeakerInfo(
+                        id = if (speakers.any { it.id == slug }) "$slug-${speakers.size + 1}" else slug,
+                        name = spName,
+                        voiceProfile = "",
+                        colorHex = speakerPalette[speakers.size % speakerPalette.size]
+                    )
+                    speakers.add(sp)
+                    speakersChanged = true
+                }
+
+                existingSegments.add(
+                    TranscriptEntry(
+                        id = "recovered-$hourKey-$hh$mm$ss-$lineIdx",
+                        dateKey = dateKey,
+                        hourKey = hourKey,
+                        clipFileName = "",
+                        speakerId = sp.id,
+                        startTimeIso = "${dateKey}T$hh:$mm:$ss.000Z",
+                        offsetStartSec = 0.0,
+                        offsetEndSec = 5.0,
+                        text = text,
+                        topic = "",
+                        locationLabel = activeLocation
+                    )
+                )
+                addedCount++
+            }
+        }
+
+        if (speakersChanged) {
+            saveSpeakersWithoutBackup(speakers)
+        }
+        if (addedCount > 0) {
+            saveSegmentsWithoutBackup(existingSegments.sortedBy { it.startTimeIso })
+            SharedArchiveBackup.scheduleSync(appContext, this)
+        }
+        return addedCount
     }
 
     @Synchronized
