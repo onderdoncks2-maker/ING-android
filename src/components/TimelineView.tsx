@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Search,
   Pencil,
@@ -17,6 +17,7 @@ import {
   Mic,
   ArrowRight,
   Play,
+  Lock,
 } from 'lucide-react';
 import type { DaySummary, SpeakerProfile, TranscriptSegment } from '../types';
 import {
@@ -254,6 +255,9 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   const [renamingSpeakerId, setRenamingSpeakerId] = useState<string | null>(null);
   const [draftSpeakerName, setDraftSpeakerName] = useState('');
   const [flippedIds, setFlippedIds] = useState<Set<string>>(() => new Set());
+  const [blurredIds, setBlurredIds] = useState<Set<string>>(() => new Set());
+  const [tempRevealedIds, setTempRevealedIds] = useState<Set<string>>(() => new Set());
+  const touchStartXRef = useRef<number>(0);
   const [speakerModalSeg, setSpeakerModalSeg] = useState<TranscriptSegment | null>(null);
   const [modalDraftName, setModalDraftName] = useState('');
   const [modalSelectedId, setModalSelectedId] = useState<string | null>(null);
@@ -912,7 +916,28 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                         : '';
 
                       return (
-                        <div key={seg.id} className="flip-scene">
+                        <div
+                          key={seg.id}
+                          className="flip-scene"
+                          onTouchStart={(e) => {
+                            touchStartXRef.current = e.touches[0].clientX;
+                          }}
+                          onTouchEnd={(e) => {
+                            const deltaX = e.changedTouches[0].clientX - touchStartXRef.current;
+                            if (deltaX < -70) {
+                              onDeleteSegment(seg.id);
+                            } else if (deltaX > 70 && blurredIds.has(seg.id)) {
+                              setTempRevealedIds((prev) => new Set(prev).add(seg.id));
+                              window.setTimeout(() => {
+                                setTempRevealedIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.delete(seg.id);
+                                  return next;
+                                });
+                              }, 10000);
+                            }
+                          }}
+                        >
                           <div className={`flip-card ${isFlipped ? 'flip-card-flipped' : ''}`}>
                             {/* Front Face: Clean Script */}
                             <article
@@ -1071,11 +1096,30 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                                 </div>
                               ) : (
                                 <p
+                                  onClick={(e) => {
+                                    if (blurredIds.has(seg.id)) {
+                                      e.stopPropagation();
+                                      setTempRevealedIds((prev) => new Set(prev).add(seg.id));
+                                      window.setTimeout(() => {
+                                        setTempRevealedIds((prev) => {
+                                          const next = new Set(prev);
+                                          next.delete(seg.id);
+                                          return next;
+                                        });
+                                      }, 10000);
+                                    }
+                                  }}
                                   className={`mt-1.5 text-[15px] leading-relaxed text-zinc-800 dark:text-zinc-200 ${
                                     speaker.avatarDataUrl ? 'pl-8' : 'pl-4.5'
-                                  }`}
+                                  } ${blurredIds.has(seg.id) && !tempRevealedIds.has(seg.id) ? 'blur-sm select-none filter transition-all duration-300 cursor-pointer' : ''}`}
+                                  title={blurredIds.has(seg.id) && !tempRevealedIds.has(seg.id) ? 'Gebelurd (tik of swipe rechts om 10s te lezen)' : undefined}
                                 >
                                   {renderHighlightedText(seg.text, searchQuery)}
+                                  {blurredIds.has(seg.id) && !tempRevealedIds.has(seg.id) && (
+                                    <span className="ml-2 text-xs font-medium text-amber-600 dark:text-amber-400 no-blur not-italic">
+                                      🔒 [Gevoelige info gebelurd]
+                                    </span>
+                                  )}
                                 </p>
                               )}
                             </article>
@@ -1097,6 +1141,27 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                                   </span>
                                 </div>
                                 <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setBlurredIds((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(seg.id)) next.delete(seg.id);
+                                        else next.add(seg.id);
+                                        return next;
+                                      });
+                                    }}
+                                    title="Blur gevoelige info zoals pincodes (swipe rechts om 10s te lezen)"
+                                    className={`min-h-[32px] inline-flex items-center gap-1 px-2.5 rounded-lg border text-xs font-medium cursor-pointer shrink-0 ${
+                                      blurredIds.has(seg.id)
+                                        ? 'bg-amber-500/25 border-amber-500/40 text-amber-700 dark:text-amber-300'
+                                        : 'bg-black/[0.05] dark:bg-white/[0.08] border-transparent text-zinc-700 dark:text-zinc-200'
+                                    }`}
+                                  >
+                                    <Lock className="w-3 h-3" />
+                                    <span>{blurredIds.has(seg.id) ? 'Gebelurd' : 'Blur info'}</span>
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={(e) => {

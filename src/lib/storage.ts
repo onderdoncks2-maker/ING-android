@@ -177,23 +177,21 @@ export async function loadAllData() {
     loadAllAudioClipMeta(),
   ]);
 
-  // Deduplicate segments by chunkId (keeping latest) or signature (startTimeIso + text)
-  const seenChunkIds = new Set<string>();
-  const seenSignatures = new Set<string>();
-  const dedupedSegments: TranscriptSegment[] = [];
+  // Deduplicate segments: prefer entry with audio (chunkId) when text/time signature matches
+  const sigMap = new Map<string, TranscriptSegment>();
   const sortedRaw = [...rawSegments].sort((a, b) => b.startTimeIso.localeCompare(a.startTimeIso) || b.id.localeCompare(a.id));
   for (const seg of sortedRaw) {
-    const chunkKey = seg.chunkId ? seg.chunkId.trim() : '';
     const sig = `${seg.startTimeIso}|${seg.text.trim().toLowerCase()}`;
-    if (chunkKey) {
-      if (seenChunkIds.has(chunkKey)) continue;
-      seenChunkIds.add(chunkKey);
+    const existing = sigMap.get(sig);
+    if (existing) {
+      if (seg.chunkId && !existing.chunkId) {
+        sigMap.set(sig, seg);
+      }
     } else {
-      if (seenSignatures.has(sig)) continue;
-      seenSignatures.add(sig);
+      sigMap.set(sig, seg);
     }
-    dedupedSegments.push(seg);
   }
+  const dedupedSegments = Array.from(sigMap.values());
   dedupedSegments.sort(compareSegmentsChronologically);
   const segments = dedupedSegments;
 
