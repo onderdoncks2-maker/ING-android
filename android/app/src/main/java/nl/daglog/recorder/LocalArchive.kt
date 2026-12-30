@@ -9,6 +9,7 @@ import java.util.Date
 import java.util.Locale
 
 class LocalArchive(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val rootDir = File(context.filesDir, "daglog").apply { mkdirs() }
     val audioDir = File(rootDir, "audio").apply { mkdirs() }
     val transcriptsDir = File(rootDir, "transcripts").apply { mkdirs() }
@@ -102,6 +103,12 @@ class LocalArchive(context: Context) {
 
     @Synchronized
     fun saveSpeakers(list: List<SpeakerInfo>) {
+        saveSpeakersWithoutBackup(list)
+        SharedArchiveBackup.scheduleSync(appContext, this)
+    }
+
+    @Synchronized
+    fun saveSpeakersWithoutBackup(list: List<SpeakerInfo>) {
         val arr = JSONArray()
         for (s in list) {
             arr.put(
@@ -169,6 +176,12 @@ class LocalArchive(context: Context) {
 
     @Synchronized
     fun saveSegments(list: List<TranscriptEntry>) {
+        saveSegmentsWithoutBackup(list)
+        SharedArchiveBackup.scheduleSync(appContext, this)
+    }
+
+    @Synchronized
+    fun saveSegmentsWithoutBackup(list: List<TranscriptEntry>) {
         val arr = JSONArray()
         for (e in list) {
             arr.put(
@@ -270,6 +283,7 @@ class LocalArchive(context: Context) {
         saveSpeakers(speakers)
         existingSegments.addAll(added)
         saveSegments(existingSegments.sortedBy { it.startTimeIso })
+        SharedArchiveBackup.scheduleSync(appContext, this)
         return added
     }
 
@@ -329,6 +343,7 @@ class LocalArchive(context: Context) {
         }
         val locSuffix = if (location.label.isNotBlank()) " · Locatie: ${location.label}" else ""
         txtFile.appendText("[$startClock–$endClock] $summaryText$locSuffix\n")
+        SharedArchiveBackup.scheduleSync(appContext, this)
         return entry
     }
 

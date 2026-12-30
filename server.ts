@@ -190,6 +190,7 @@ app.get('/api/app-version', async (_req, res) => {
         const data = (await upstream.json()) as {
           versionCode?: number;
           versionName?: string;
+          apkFileName?: string;
           apkUrl?: string;
           notes?: string;
           builtAt?: string;
@@ -201,7 +202,8 @@ app.get('/api/app-version', async (_req, res) => {
           res.json({
             webVersion,
             versionCode: Number(data.versionCode),
-            versionName: (data.versionName || `1.0.${data.versionCode}`).trim(),
+            versionName: (data.versionName || `2.0.${data.versionCode}`).trim(),
+            apkFileName: (data.apkFileName || '').trim(),
             apkUrl: safeApk,
             notes: (data.notes || 'Nieuwe versie beschikbaar.').slice(0, 300),
             builtAt: data.builtAt || '',

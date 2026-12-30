@@ -9,7 +9,15 @@ android {
     compileSdk = 35
 
     val envVersionCode = System.getenv("DAGLOG_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-    val envVersionName = System.getenv("DAGLOG_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+    val envVersionName = System.getenv("DAGLOG_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.0.0"
+    val envGithubRepo = System.getenv("DAGLOG_GITHUB_REPO")?.trim()?.takeIf {
+        Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").matches(it)
+    }.orEmpty()
+    val defaultUpdateFeedUrl = if (envGithubRepo.isNotEmpty()) {
+        "https://github.com/$envGithubRepo/releases/download/latest/latest.json"
+    } else {
+        ""
+    }
 
     val ksPath = System.getenv("DAGLOG_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
     val ksFile = ksPath?.let { file(it) }?.takeIf { it.exists() }
@@ -30,6 +38,12 @@ android {
             "String",
             "DEFAULT_SERVER_URL",
             "\"https://daglog.ai.studio\""
+        )
+        // Automatisch ingevuld door GitHub Actions zodat de app rechtstreeks updates van GitHub haalt
+        buildConfigField(
+            "String",
+            "DEFAULT_UPDATE_FEED_URL",
+            "\"$defaultUpdateFeedUrl\""
         )
     }
 

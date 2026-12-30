@@ -17,17 +17,24 @@ data class AppUpdateInfo(
     val versionName: String,
     val apkUrl: String,
     val notes: String,
-    val builtAt: String
+    val builtAt: String,
+    val apkFileName: String = ""
 )
 
 object AppUpdater {
     fun resolveFeedUrl(archive: LocalArchive): String {
         val custom = archive.updateFeedUrl.trim()
-        return if (custom.startsWith("https://")) {
-            custom
-        } else {
-            "${archive.serverUrl.trimEnd('/')}/api/app-version"
-        }
+        if (custom.startsWith("https://")) return custom
+
+        val githubDefault = BuildConfig.DEFAULT_UPDATE_FEED_URL.trim()
+        if (githubDefault.startsWith("https://")) return githubDefault
+
+        return "${archive.serverUrl.trimEnd('/')}/api/app-version"
+    }
+
+    fun isUsingBuiltInGitHub(archive: LocalArchive): Boolean {
+        return archive.updateFeedUrl.trim().isBlank() &&
+            BuildConfig.DEFAULT_UPDATE_FEED_URL.trim().startsWith("https://")
     }
 
     fun checkForUpdate(archive: LocalArchive): AppUpdateInfo? {
@@ -41,6 +48,7 @@ object AppUpdater {
             instanceFollowRedirects = true
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Cache-Control", "no-cache")
+            setRequestProperty("User-Agent", "Daglog-Android-Updater")
         }
 
         return try {
@@ -50,16 +58,19 @@ object AppUpdater {
             val remoteCode = json.optInt("versionCode", 0)
             val remoteName = json.optString("versionName", "").trim()
             val apkUrl = json.optString("apkUrl", "").trim()
+            val apkFileName = json.optString("apkFileName", "").trim()
+                .ifBlank { apkUrl.substringAfterLast("/").substringBefore("?") }
             val notes = json.optString("notes", "Nieuwe versie beschikbaar.").trim()
             val builtAt = json.optString("builtAt", "").trim()
 
             if (remoteCode > BuildConfig.VERSION_CODE && apkUrl.startsWith("https://")) {
                 AppUpdateInfo(
                     versionCode = remoteCode,
-                    versionName = remoteName.ifEmpty { "1.0.$remoteCode" },
+                    versionName = remoteName.ifEmpty { "2.0.$remoteCode" },
                     apkUrl = apkUrl,
                     notes = notes,
-                    builtAt = builtAt
+                    builtAt = builtAt,
+                    apkFileName = apkFileName
                 )
             } else {
                 null
@@ -74,18 +85,29 @@ object AppUpdater {
     fun downloadApk(
         context: Context,
         apkUrl: String,
+        fileName: String = "",
         onProgress: (Int) -> Unit
     ): File {
         require(apkUrl.startsWith("https://")) { "Update-URL moet HTTPS gebruiken." }
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val target = File(updatesDir, "daglog-update.apk")
-        if (target.exists()) target.delete()
+        val safeName = fileName.trim()
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .let { if (it.endsWith(".apk", ignoreCase = true)) it else "daglog-update.apk" }
+        // Ruim oude gedownloade APK's in cache op
+        updatesDir.listFiles()?.forEach { old ->
+            if (old.isFile && old.name.endsWith(".apk", ignoreCase = true)) {
+                runCatching { old.delete() }
+            }
+        }
+        val target = File(updatesDir, safeName)
 
         val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15_000
             readTimeout = 60_000
             instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "Daglog-Android-Updater")
+            setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream, */*")
         }
 
         try {

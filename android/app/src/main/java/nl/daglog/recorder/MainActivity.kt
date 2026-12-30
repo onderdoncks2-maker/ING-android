@@ -198,6 +198,10 @@ private fun DaglogScreen(archive: LocalArchive) {
     var showMicPermissionDialog by remember { mutableStateOf(false) }
     var currentLocationLabel by remember { mutableStateOf("") }
     var loadingLocation by remember { mutableStateOf(false) }
+    var linkedBackupFolder by remember { mutableStateOf(SharedArchiveBackup.getLinkedFolderLabel(context)) }
+    var lastBackupLabel by remember { mutableStateOf(SharedArchiveBackup.getLastSyncLabel(context)) }
+    var backupFeedback by remember { mutableStateOf<String?>(null) }
+    var syncingBackup by remember { mutableStateOf(false) }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
@@ -215,8 +219,44 @@ private fun DaglogScreen(archive: LocalArchive) {
         }
     }
 
+    fun runBackupSyncAndRestore(showFeedback: Boolean) {
+        if (syncingBackup) return
+        syncingBackup = true
+        appScope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                val restored = runCatching {
+                    SharedArchiveBackup.restoreIntoArchive(context, archive)
+                }.getOrNull()
+                runCatching {
+                    SharedArchiveBackup.syncAll(context, archive, forceScripts = false)
+                }
+                restored
+            }
+            segments = archive.loadSegments()
+            speakers = archive.loadSpeakers()
+            linkedBackupFolder = SharedArchiveBackup.getLinkedFolderLabel(context)
+            lastBackupLabel = SharedArchiveBackup.getLastSyncLabel(context)
+            if (showFeedback && summary != null) {
+                backupFeedback = summary.message
+            } else if (summary != null && (summary.restoredSegments > 0 || summary.restoredScripts > 0)) {
+                backupFeedback = summary.message
+            }
+            syncingBackup = false
+        }
+    }
+
+    val linkBackupFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        linkedBackupFolder = SharedArchiveBackup.persistLinkedTreeUri(context, uri)
+        backupFeedback = "Back-upmap gekoppeld. Gegevens controleren..."
+        runBackupSyncAndRestore(showFeedback = true)
+    }
+
     LaunchedEffect(Unit) {
         refreshHeaderLocation()
+        runBackupSyncAndRestore(showFeedback = false)
         val found = withContext(Dispatchers.IO) {
             AppUpdater.checkForUpdate(archive)
         }
@@ -238,6 +278,7 @@ private fun DaglogScreen(archive: LocalArchive) {
     LaunchedEffect(lastEvent) {
         segments = archive.loadSegments()
         speakers = archive.loadSpeakers()
+        lastBackupLabel = SharedArchiveBackup.getLastSyncLabel(context)
     }
 
     fun stopPlayback() {
@@ -576,6 +617,14 @@ private fun DaglogScreen(archive: LocalArchive) {
                     onSearchChange = { searchQuery = it },
                     playingEntryId = playingEntryId,
                     archive = archive,
+                    linkedBackupFolder = linkedBackupFolder,
+                    onLinkBackupFolder = {
+                        runCatching {
+                            linkBackupFolderLauncher.launch(SharedArchiveBackup.buildInitialDocumentsHintUri())
+                        }.onFailure {
+                            backupFeedback = "Kon mapkiezer niet openen."
+                        }
+                    },
                     onPlayEntry = { playEntry(it) }
                 )
 
@@ -616,6 +665,21 @@ private fun DaglogScreen(archive: LocalArchive) {
                         pinEnabled = false
                         biometricEnabled = true
                         isLocked = false
+                    },
+                    linkedBackupFolder = linkedBackupFolder,
+                    lastBackupLabel = lastBackupLabel,
+                    backupFeedback = backupFeedback,
+                    syncingBackup = syncingBackup,
+                    onLinkBackupFolder = {
+                        runCatching {
+                            linkBackupFolderLauncher.launch(SharedArchiveBackup.buildInitialDocumentsHintUri())
+                        }.onFailure {
+                            backupFeedback = "Kon mapkiezer niet openen."
+                        }
+                    },
+                    onSyncBackupNow = {
+                        backupFeedback = "Back-up synchroniseren..."
+                        runBackupSyncAndRestore(showFeedback = true)
                     }
                 )
             }
@@ -676,7 +740,11 @@ private fun DaglogScreen(archive: LocalArchive) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Daglog ${update.versionName} (build #${update.versionCode}) staat klaar. Je gebruikt nu ${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE}).",
+                        text = if (update.apkFileName.isNotBlank()) {
+                            "${update.apkFileName} staat klaar om te downloaden van GitHub. Je gebruikt nu ${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})."
+                        } else {
+                            "Daglog ${update.versionName} (build #${update.versionCode}) staat klaar. Je gebruikt nu ${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})."
+                        },
                         fontSize = 13.sp,
                         color = InkLight
                     )
@@ -716,7 +784,7 @@ private fun DaglogScreen(archive: LocalArchive) {
                         appScope.launch {
                             try {
                                 val apkFile = withContext(Dispatchers.IO) {
-                                    AppUpdater.downloadApk(context, update.apkUrl) { pct ->
+                                    AppUpdater.downloadApk(context, update.apkUrl, update.apkFileName) { pct ->
                                         mainHandler.post { downloadProgress = pct }
                                     }
                                 }
@@ -1543,6 +1611,8 @@ private fun TimelineTab(
     onSearchChange: (String) -> Unit,
     playingEntryId: String?,
     archive: LocalArchive,
+    linkedBackupFolder: String,
+    onLinkBackupFolder: () -> Unit,
     onPlayEntry: (TranscriptEntry) -> Unit
 ) {
     val speakerMap = remember(speakers) { speakers.associateBy { it.id } }
@@ -1628,11 +1698,58 @@ private fun TimelineTab(
 
     if (groupedByHour.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(
-                text = if (segments.isEmpty()) "Nog geen opnames uitgeschreven" else "Geen resultaten gevonden",
-                color = MutedZinc,
-                fontSize = 14.sp
-            )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(horizontal = 24.dp)
+            ) {
+                Text(
+                    text = if (segments.isEmpty()) "Nog geen opnames uitgeschreven" else "Geen resultaten gevonden",
+                    color = MutedZinc,
+                    fontSize = 14.sp
+                )
+                if (segments.isEmpty() && linkedBackupFolder.isBlank()) {
+                    Card(
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                        border = GlassStroke,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Eerdere back-up terugzetten?",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                color = InkLight
+                            )
+                            Text(
+                                text = "Kies één keer je Daglog-map om scripten en tijdlijn automatisch terug te laden.",
+                                fontSize = 12.sp,
+                                color = MutedZinc
+                            )
+                            Button(
+                                onClick = onLinkBackupFolder,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentBlue,
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderOpen,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Koppel & herstel")
+                            }
+                        }
+                    }
+                }
+            }
         }
         return
     }
@@ -2352,7 +2469,13 @@ private fun FilesAndSettingsTab(
     onSetupPin: () -> Unit,
     onChangePin: () -> Unit,
     onLockNow: () -> Unit,
-    onRemovePin: () -> Unit
+    onRemovePin: () -> Unit,
+    linkedBackupFolder: String,
+    lastBackupLabel: String,
+    backupFeedback: String?,
+    syncingBackup: Boolean,
+    onLinkBackupFolder: () -> Unit,
+    onSyncBackupNow: () -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -2481,6 +2604,94 @@ private fun FilesAndSettingsTab(
                                 )
                             )
                         }
+                    }
+                }
+            }
+        }
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = GlassStroke,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Automatische back-up (scripten & tijdlijn)",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        color = InkLight
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Alle scripten (.txt), tijdlijn, oproepen, locaties en sprekers worden automatisch bewaard in Documenten/Daglog.",
+                        fontSize = 12.sp,
+                        color = MutedZinc
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = SurfaceInset,
+                        border = GlassStroke,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = if (linkedBackupFolder.isNotBlank()) {
+                                    "Gekoppeld: $linkedBackupFolder"
+                                } else {
+                                    "Automatische kopie actief: Documenten/Daglog"
+                                },
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (linkedBackupFolder.isNotBlank()) Color(0xFF30D158) else AccentBlue
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = if (linkedBackupFolder.isNotBlank()) {
+                                    "Automatisch opslaan én terugladen na herinstallatie actief."
+                                } else {
+                                    "Koppel één keer een map zodat alles na een herinstallatie ook automatisch terugkomt."
+                                },
+                                fontSize = 11.sp,
+                                color = MutedZinc
+                            )
+                            if (lastBackupLabel.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Text(
+                                    text = "Laatst gesynchroniseerd: $lastBackupLabel",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    color = MutedZinc
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onLinkBackupFolder,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (linkedBackupFolder.isNotBlank()) "Andere map" else "Koppel back-upmap")
+                        }
+                        OutlinedButton(
+                            enabled = !syncingBackup,
+                            onClick = onSyncBackupNow
+                        ) {
+                            Text(if (syncingBackup) "Bezig..." else "Synchroniseer nu")
+                        }
+                    }
+                    backupFeedback?.let { msg ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(msg, fontSize = 12.sp, color = MutedZinc)
                     }
                 }
             }
@@ -2927,7 +3138,11 @@ private fun FilesAndSettingsTab(
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "Optionele update-feed (latest.json van je GitHub Release). Leeg laten gebruikt je server (/api/app-version).",
+                        text = if (AppUpdater.isUsingBuiltInGitHub(archive)) {
+                            "Automatisch gekoppeld met GitHub Releases (${BuildConfig.DEFAULT_UPDATE_FEED_URL}). Vul hieronder alleen iets in om een andere feed te gebruiken."
+                        } else {
+                            "Update-feed (latest.json van je GitHub Release). Wordt automatisch door GitHub Actions ingevuld bij elke build."
+                        },
                         fontSize = 11.sp,
                         color = MutedZinc
                     )
@@ -2946,7 +3161,15 @@ private fun FilesAndSettingsTab(
                             unfocusedTextColor = InkLight,
                             cursorColor = AccentBlue
                         ),
-                        placeholder = { Text("https://github.com/naam/repo/releases/download/latest/latest.json", fontSize = 11.sp, color = MutedZinc) },
+                        placeholder = {
+                            Text(
+                                text = BuildConfig.DEFAULT_UPDATE_FEED_URL.ifBlank {
+                                    "https://github.com/naam/repo/releases/download/latest/latest.json"
+                                },
+                                fontSize = 11.sp,
+                                color = MutedZinc
+                            )
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(10.dp))
@@ -2966,7 +3189,7 @@ private fun FilesAndSettingsTab(
                                 scope.launch {
                                     try {
                                         val file = withContext(Dispatchers.IO) {
-                                            AppUpdater.downloadApk(context, activeUpdate.apkUrl) { pct ->
+                                            AppUpdater.downloadApk(context, activeUpdate.apkUrl, activeUpdate.apkFileName) { pct ->
                                                 uiHandler.post {
                                                     downloadPct = pct
                                                     updateStatus = "Downloaden... $pct%"
@@ -2992,7 +3215,8 @@ private fun FilesAndSettingsTab(
                                     checkingUpdate = false
                                     foundUpdate = info
                                     updateStatus = if (info != null) {
-                                        "Update klaar: ${info.versionName} (build #${info.versionCode})."
+                                        val label = info.apkFileName.ifBlank { "${info.versionName} (build #${info.versionCode})" }
+                                        "Update klaar: $label"
                                     } else {
                                         "Je hebt de nieuwste versie (${BuildConfig.VERSION_NAME} #${BuildConfig.VERSION_CODE})."
                                     }
