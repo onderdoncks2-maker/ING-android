@@ -1,6 +1,24 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Camera, Check, Merge, Trash2, UserCheck } from 'lucide-react';
-import { SPEAKER_PALETTE, type SpeakerProfile, type TranscriptSegment } from '../types';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Camera,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  FileText,
+  Heart,
+  Home,
+  Merge,
+  Trash2,
+  UserCheck,
+  Users,
+  Compass,
+} from 'lucide-react';
+import {
+  SPEAKER_PALETTE,
+  type SpeakerInfoCard,
+  type SpeakerProfile,
+  type TranscriptSegment,
+} from '../types';
 import { formatDuration } from '../lib/storage';
 import { resizeImageToAvatarDataUrl } from '../lib/avatar';
 import { SpeakerAvatar } from './SpeakerAvatar';
@@ -11,6 +29,177 @@ interface SpeakersViewProps {
   onUpdateSpeaker: (speaker: SpeakerProfile) => void;
   onMergeSpeakers: (sourceId: string, targetId: string) => void;
 }
+
+function parseCommaList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+function countInfoCardFields(card?: SpeakerInfoCard): number {
+  if (!card) return 0;
+  let n = 0;
+  if (card.partnerName?.trim()) n++;
+  if (card.children && card.children.length > 0) n++;
+  if (card.address?.trim()) n++;
+  if (card.hobbies && card.hobbies.length > 0) n++;
+  if (card.notes?.trim()) n++;
+  return n;
+}
+
+const SpeakerInfoCardSection: React.FC<{
+  speaker: SpeakerProfile;
+  onChangeCard: (nextCard: SpeakerInfoCard) => void;
+}> = ({ speaker, onChangeCard }) => {
+  const card = speaker.infoCard || {};
+  const filledCount = countInfoCardFields(card);
+  const [open, setOpen] = useState(filledCount > 0);
+  const [childrenDraft, setChildrenDraft] = useState((card.children || []).join(', '));
+  const [hobbiesDraft, setHobbiesDraft] = useState((card.hobbies || []).join(', '));
+
+  const externalChildrenKey = (card.children || []).join(', ');
+  const externalHobbiesKey = (card.hobbies || []).join(', ');
+
+  useEffect(() => {
+    setChildrenDraft(externalChildrenKey);
+  }, [externalChildrenKey]);
+
+  useEffect(() => {
+    setHobbiesDraft(externalHobbiesKey);
+  }, [externalHobbiesKey]);
+
+  useEffect(() => {
+    if (filledCount > 0) setOpen(true);
+  }, [filledCount]);
+
+  const inputClass =
+    'w-full min-h-[38px] px-3 rounded-xl border border-black/[0.08] dark:border-white/[0.12] bg-black/[0.03] dark:bg-white/[0.05] text-xs text-[#1D1D1F] dark:text-[#F5F5F7] placeholder:text-black/40 dark:placeholder:text-white/40 focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50';
+
+  return (
+    <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800 space-y-3">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full flex items-center justify-between gap-2 text-left cursor-pointer group"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <FileText className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#0A84FF] shrink-0" />
+          <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+            Info-fiche
+          </span>
+          {filledCount > 0 ? (
+            <span className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
+              <span aria-hidden="true">· </span>
+              {filledCount} {filledCount === 1 ? 'gegeven' : 'gegevens'}
+            </span>
+          ) : (
+            <span className="text-xs text-zinc-400 dark:text-zinc-500">
+              <span aria-hidden="true">· </span>
+              wordt automatisch aangevuld
+            </span>
+          )}
+        </div>
+        {open ? (
+          <ChevronUp className="w-4 h-4 text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200 shrink-0" />
+        ) : (
+          <ChevronDown className="w-4 h-4 text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200 shrink-0" />
+        )}
+      </button>
+
+      {open && (
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label className="flex items-center gap-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+                <Heart className="w-3 h-3 shrink-0" />
+                <span>Partner (vrouw / man)</span>
+              </label>
+              <input
+                type="text"
+                value={card.partnerName || ''}
+                onChange={(e) =>
+                  onChangeCard({ ...card, partnerName: e.target.value })
+                }
+                placeholder="Bijv. Sarah"
+                className={inputClass}
+              />
+            </div>
+
+            <div>
+              <label className="flex items-center gap-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+                <Users className="w-3 h-3 shrink-0" />
+                <span>Kinderen (komma-gescheiden)</span>
+              </label>
+              <input
+                type="text"
+                value={childrenDraft}
+                onChange={(e) => setChildrenDraft(e.target.value)}
+                onBlur={() =>
+                  onChangeCard({ ...card, children: parseCommaList(childrenDraft) })
+                }
+                placeholder="Bijv. Emma, Lucas"
+                className={inputClass}
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="flex items-center gap-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+              <Home className="w-3 h-3 shrink-0" />
+              <span>Adres / woonplaats</span>
+            </label>
+            <input
+              type="text"
+              value={card.address || ''}
+              onChange={(e) => onChangeCard({ ...card, address: e.target.value })}
+              placeholder="Bijv. Kerkstraat 12, Brecht"
+              className={inputClass}
+            />
+          </div>
+
+          <div>
+            <label className="flex items-center gap-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+              <Compass className="w-3 h-3 shrink-0" />
+              <span>Hobby's &amp; interesses (komma-gescheiden)</span>
+            </label>
+            <input
+              type="text"
+              value={hobbiesDraft}
+              onChange={(e) => setHobbiesDraft(e.target.value)}
+              onBlur={() =>
+                onChangeCard({ ...card, hobbies: parseCommaList(hobbiesDraft) })
+              }
+              placeholder="Bijv. wielrennen, padel, tuinieren"
+              className={inputClass}
+            />
+          </div>
+
+          <div>
+            <label className="flex items-center gap-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+              <FileText className="w-3 h-3 shrink-0" />
+              <span>Extra notities</span>
+            </label>
+            <textarea
+              rows={2}
+              value={card.notes || ''}
+              onChange={(e) => onChangeCard({ ...card, notes: e.target.value })}
+              placeholder="Bijv. werk, verjaardag, huisdier..."
+              className="w-full px-3 py-2 rounded-xl border border-black/[0.08] dark:border-white/[0.12] bg-black/[0.03] dark:bg-white/[0.05] text-xs text-[#1D1D1F] dark:text-[#F5F5F7] placeholder:text-black/40 dark:placeholder:text-white/40 focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const SpeakersView: React.FC<SpeakersViewProps> = ({
   speakers,
@@ -240,6 +429,12 @@ export const SpeakersView: React.FC<SpeakersViewProps> = ({
                     <span>{sp.isSelf ? 'Ik' : 'Dit ben ik'}</span>
                   </button>
                 </div>
+
+                {/* Info-fiche */}
+                <SpeakerInfoCardSection
+                  speaker={sp}
+                  onChangeCard={(nextCard) => handleSavePatch(sp, { infoCard: nextCard })}
+                />
 
                 {/* Merge Controls */}
                 {otherSpeakers.length > 0 && (

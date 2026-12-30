@@ -105,12 +105,31 @@ class LocalArchive(context: Context) {
             val arr = JSONArray(speakersFile.readText())
             (0 until arr.length()).map { i ->
                 val obj = arr.getJSONObject(i)
+                val cardObj = obj.optJSONObject("infoCard")
+                val infoCard = if (cardObj != null) {
+                    val chArr = cardObj.optJSONArray("children") ?: JSONArray()
+                    val hbArr = cardObj.optJSONArray("hobbies") ?: JSONArray()
+                    SpeakerInfoCard(
+                        partnerName = cardObj.optString("partnerName", ""),
+                        children = (0 until chArr.length()).mapNotNull { c ->
+                            chArr.optString(c, "").trim().ifEmpty { null }
+                        },
+                        address = cardObj.optString("address", ""),
+                        hobbies = (0 until hbArr.length()).mapNotNull { h ->
+                            hbArr.optString(h, "").trim().ifEmpty { null }
+                        },
+                        notes = cardObj.optString("notes", "")
+                    )
+                } else {
+                    SpeakerInfoCard()
+                }
                 SpeakerInfo(
                     id = obj.getString("id"),
                     name = obj.getString("name"),
                     voiceProfile = obj.optString("voiceProfile", ""),
                     colorHex = obj.optLong("colorHex", speakerPalette[i % speakerPalette.size]),
-                    avatarFileName = obj.optString("avatarFileName", "")
+                    avatarFileName = obj.optString("avatarFileName", ""),
+                    infoCard = infoCard
                 )
             }
         }.getOrDefault(emptyList())
@@ -133,6 +152,16 @@ class LocalArchive(context: Context) {
                     put("voiceProfile", s.voiceProfile)
                     put("colorHex", s.colorHex)
                     if (s.avatarFileName.isNotBlank()) put("avatarFileName", s.avatarFileName)
+                    val c = s.infoCard
+                    if (c.partnerName.isNotBlank() || c.children.isNotEmpty() || c.address.isNotBlank() || c.hobbies.isNotEmpty() || c.notes.isNotBlank()) {
+                        put("infoCard", JSONObject().apply {
+                            if (c.partnerName.isNotBlank()) put("partnerName", c.partnerName)
+                            if (c.children.isNotEmpty()) put("children", JSONArray(c.children))
+                            if (c.address.isNotBlank()) put("address", c.address)
+                            if (c.hobbies.isNotEmpty()) put("hobbies", JSONArray(c.hobbies))
+                            if (c.notes.isNotBlank()) put("notes", c.notes)
+                        })
+                    }
                 }
             )
         }
@@ -243,6 +272,41 @@ class LocalArchive(context: Context) {
         saveSpeakers(updated)
     }
 
+    private fun mergeInfoCards(base: SpeakerInfoCard, inc: SpeakerInfoCard): SpeakerInfoCard {
+        fun unionList(a: List<String>, b: List<String>): List<String> {
+            val seen = a.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.toMutableSet()
+            val out = a.toMutableList()
+            for (item in b) {
+                val clean = item.trim()
+                if (clean.isNotEmpty() && seen.add(clean.lowercase(Locale.ROOT))) {
+                    out.add(clean)
+                }
+            }
+            return out
+        }
+        val mergedNotes = when {
+            base.notes.isBlank() -> inc.notes.trim()
+            inc.notes.isBlank() -> base.notes
+            base.notes.contains(inc.notes.trim(), ignoreCase = true) -> base.notes
+            else -> "${base.notes.trim()}\n${inc.notes.trim()}".take(600)
+        }
+        return SpeakerInfoCard(
+            partnerName = base.partnerName.ifBlank { inc.partnerName.trim() },
+            children = unionList(base.children, inc.children),
+            address = base.address.ifBlank { inc.address.trim() },
+            hobbies = unionList(base.hobbies, inc.hobbies),
+            notes = mergedNotes
+        )
+    }
+
+    @Synchronized
+    fun updateSpeakerInfoCard(speakerId: String, card: SpeakerInfoCard) {
+        val updated = loadSpeakers().map { sp ->
+            if (sp.id == speakerId) sp.copy(infoCard = card) else sp
+        }
+        saveSpeakers(updated)
+    }
+
     @Synchronized
     fun mergeSpeakers(sourceId: String, targetId: String) {
         if (sourceId == targetId) return
@@ -258,8 +322,12 @@ class LocalArchive(context: Context) {
         val updatedSpeakers = speakers
             .filterNot { it.id == sourceId }
             .map { sp ->
-                if (sp.id == targetId && target.avatarFileName.isBlank() && source.avatarFileName.isNotBlank()) {
-                    sp.copy(avatarFileName = source.avatarFileName)
+                if (sp.id == targetId) {
+                    sp.copy(
+                        avatarFileName = target.avatarFileName.ifBlank { source.avatarFileName },
+                        voiceProfile = target.voiceProfile.ifBlank { source.voiceProfile },
+                        infoCard = mergeInfoCards(target.infoCard, source.infoCard)
+                    )
                 } else {
                     sp
                 }
@@ -410,6 +478,23 @@ class LocalArchive(context: Context) {
             pendingTxtLines.add(
                 Triple(entryHourKey, entryDateKey, "[${clockFmt.format(Date(absStartMs))}] ${sp.name}: ${entry.text}\n")
             )
+        }
+
+        for (upd in result.speakerUpdates) {
+            val idx = speakers.indexOfFirst {
+                it.id == upd.speakerId || (upd.speakerLabel.isNotBlank() && it.name.equals(upd.speakerLabel, ignoreCase = true))
+            }
+            if (idx >= 0) {
+                val cur = speakers[idx]
+                val incCard = SpeakerInfoCard(
+                    partnerName = upd.partnerName,
+                    children = upd.children,
+                    address = upd.address,
+                    hobbies = upd.hobbies,
+                    notes = upd.notes
+                )
+                speakers[idx] = cur.copy(infoCard = mergeInfoCards(cur.infoCard, incCard))
+            }
         }
 
         // Sla eerst speakers.json en segments.json atomisch op zodat .txt nooit vooruit kan lopen op de tijdlijn

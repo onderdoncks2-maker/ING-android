@@ -109,10 +109,33 @@ object DaglogApiClient {
                 )
             }
 
+            val updatesArr = json.optJSONArray("speakerUpdates") ?: JSONArray()
+            val speakerUpdates = (0 until updatesArr.length()).mapNotNull { i ->
+                val obj = updatesArr.optJSONObject(i) ?: return@mapNotNull null
+                val spId = obj.optString("speakerId", "").trim()
+                if (spId.isEmpty()) return@mapNotNull null
+                val childrenArr = obj.optJSONArray("children") ?: JSONArray()
+                val children = (0 until childrenArr.length())
+                    .mapNotNull { c -> childrenArr.optString(c, "").trim().ifEmpty { null } }
+                val hobbiesArr = obj.optJSONArray("hobbies") ?: JSONArray()
+                val hobbies = (0 until hobbiesArr.length())
+                    .mapNotNull { h -> hobbiesArr.optString(h, "").trim().ifEmpty { null } }
+                SpeakerUpdateResult(
+                    speakerId = spId,
+                    speakerLabel = obj.optString("speakerLabel", "").trim(),
+                    partnerName = obj.optString("partnerName", "").trim(),
+                    children = children,
+                    address = obj.optString("address", "").trim(),
+                    hobbies = hobbies,
+                    notes = obj.optString("notes", "").trim()
+                )
+            }
+
             return TranscribeResponseResult(
                 isSpeechDetected = json.optBoolean("isSpeechDetected", segments.isNotEmpty()),
                 topic = json.optString("topic", ""),
-                segments = segments
+                segments = segments,
+                speakerUpdates = speakerUpdates
             )
         } finally {
             conn.disconnect()

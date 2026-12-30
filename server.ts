@@ -39,11 +39,22 @@ interface DiarizedSegmentOutput {
   text: string;
 }
 
+interface SpeakerUpdateOutput {
+  speakerId: string;
+  speakerLabel?: string;
+  partnerName?: string;
+  children?: string[];
+  address?: string;
+  hobbies?: string[];
+  notes?: string;
+}
+
 interface DiarizationResult {
   isSpeechDetected: boolean;
   language: string;
   topic: string;
   segments: DiarizedSegmentOutput[];
+  speakerUpdates?: SpeakerUpdateOutput[];
 }
 
 function normalizeMimeType(raw?: string): string {
@@ -352,6 +363,152 @@ function applySelfIntroductionNaming(
   });
 }
 
+function cleanStringList(input: unknown, maxItems = 10): string[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of input) {
+    if (typeof raw !== 'string') continue;
+    const item = raw.trim().replace(/\s+/g, ' ');
+    if (item.length < 2 || item.length > 60) continue;
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function extractDeterministicSpeakerFacts(segments: DiarizedSegmentOutput[]): SpeakerUpdateOutput[] {
+  const bySpeaker = new Map<string, SpeakerUpdateOutput>();
+  const ensure = (seg: DiarizedSegmentOutput) => {
+    let cur = bySpeaker.get(seg.speakerId);
+    if (!cur) {
+      cur = { speakerId: seg.speakerId, speakerLabel: seg.speakerLabel };
+      bySpeaker.set(seg.speakerId, cur);
+    }
+    return cur;
+  };
+
+  for (const seg of segments) {
+    const txt = seg.text;
+
+    const partnerMatch = txt.match(
+      /\bmijn\s+(?:vrouw|man|partner|echtgenote|echtgenoot|vriendin|vriend)\s+(?:heet\s+|is\s+)?([A-ZÀ-Ý][a-zà-ÿ'’-]{1,22})\b/
+    );
+    if (partnerMatch?.[1] && !SELF_INTRO_NON_NAMES.has(partnerMatch[1].toLowerCase())) {
+      const upd = ensure(seg);
+      if (!upd.partnerName) upd.partnerName = partnerMatch[1].trim();
+    }
+
+    const childRe =
+      /\b(?:mijn|onze)\s+(?:zoon|dochter|zoontje|dochtertje|kind)\s+(?:heet\s+|is\s+)?([A-ZÀ-Ý][a-zà-ÿ'’-]{1,22})\b/g;
+    let cm: RegExpExecArray | null;
+    while ((cm = childRe.exec(txt)) !== null) {
+      const child = cm[1]?.trim();
+      if (child && !SELF_INTRO_NON_NAMES.has(child.toLowerCase())) {
+        const upd = ensure(seg);
+        const list = upd.children || [];
+        if (!list.some((x) => x.toLowerCase() === child.toLowerCase())) {
+          upd.children = [...list, child];
+        }
+      }
+    }
+
+    const addrMatch = txt.match(
+      /\bik woon\s+(?:in|op|aan)\s+(?:de\s+|het\s+)?([A-ZÀ-Ýa-zà-ÿ0-9'’.,\s-]{3,55})(?:[.!?]|$)/i
+    );
+    if (addrMatch?.[1]) {
+      const addr = addrMatch[1].trim().replace(/[,.;]+$/, '');
+      if (addr.length >= 3 && !/^(een|het|mijn|ons|hier|daar|nu|al)\b/i.test(addr)) {
+        const upd = ensure(seg);
+        if (!upd.address) upd.address = addr;
+      }
+    }
+  }
+
+  return Array.from(bySpeaker.values()).filter(
+    (u) => Boolean(u.partnerName || u.address || (u.children && u.children.length > 0))
+  );
+}
+
+function normalizeSpeakerUpdates(
+  llmUpdates: unknown,
+  segments: DiarizedSegmentOutput[]
+): SpeakerUpdateOutput[] {
+  const merged = new Map<string, SpeakerUpdateOutput>();
+  const labelById = new Map<string, string>();
+  for (const s of segments) {
+    if (!labelById.has(s.speakerId)) labelById.set(s.speakerId, s.speakerLabel);
+  }
+
+  const upsert = (raw: Partial<SpeakerUpdateOutput>) => {
+    const id = typeof raw.speakerId === 'string' ? raw.speakerId.trim() : '';
+    if (!id) return;
+    const prev = merged.get(id) || {
+      speakerId: id,
+      speakerLabel:
+        (typeof raw.speakerLabel === 'string' && raw.speakerLabel.trim()) ||
+        labelById.get(id) ||
+        undefined,
+    };
+
+    const partner = typeof raw.partnerName === 'string' ? raw.partnerName.trim().slice(0, 60) : '';
+    if (partner && !prev.partnerName) prev.partnerName = partner;
+
+    const address = typeof raw.address === 'string' ? raw.address.trim().slice(0, 120) : '';
+    if (address && !prev.address) prev.address = address;
+
+    const children = cleanStringList(raw.children, 10);
+    if (children.length > 0) {
+      const existing = prev.children || [];
+      const seen = new Set(existing.map((x) => x.toLowerCase()));
+      prev.children = [...existing, ...children.filter((c) => !seen.has(c.toLowerCase()))];
+    }
+
+    const hobbies = cleanStringList(raw.hobbies, 12);
+    if (hobbies.length > 0) {
+      const existing = prev.hobbies || [];
+      const seen = new Set(existing.map((x) => x.toLowerCase()));
+      prev.hobbies = [...existing, ...hobbies.filter((h) => !seen.has(h.toLowerCase()))];
+    }
+
+    const notes = typeof raw.notes === 'string' ? raw.notes.trim().slice(0, 220) : '';
+    if (notes) {
+      if (!prev.notes) {
+        prev.notes = notes;
+      } else if (!prev.notes.toLowerCase().includes(notes.toLowerCase())) {
+        prev.notes = `${prev.notes}; ${notes}`.slice(0, 260);
+      }
+    }
+
+    if (
+      prev.partnerName ||
+      prev.address ||
+      (prev.children && prev.children.length > 0) ||
+      (prev.hobbies && prev.hobbies.length > 0) ||
+      prev.notes
+    ) {
+      merged.set(id, prev);
+    }
+  };
+
+  if (Array.isArray(llmUpdates)) {
+    for (const item of llmUpdates) {
+      if (item && typeof item === 'object') {
+        upsert(item as Partial<SpeakerUpdateOutput>);
+      }
+    }
+  }
+
+  for (const det of extractDeterministicSpeakerFacts(segments)) {
+    upsert(det);
+  }
+
+  return Array.from(merged.values());
+}
+
 async function transcribeWithDeepgram(params: {
   cleanBase64: string;
   safeMime: string;
@@ -652,7 +809,7 @@ async function transcribeWithGroq(params: {
           {
             role: 'system',
             content:
-              'Je splitst getranscribeerde Nederlandse/Engelse spraaksegmenten logisch op in sprekerbeurten op basis van vraag-antwoordpatronen, toon en context. Verander de gesproken tekst NIET. Als een spreker zichzelf voorstelt of zijn/haar eigen naam noemt (bijv. "ik ben Stijn", "met Brecht", "ik heet Lisa", "mijn naam is..."), gebruik dan die echte voornaam als speakerLabel voor alle beurten van diezelfde spreker. Antwoord uitsluitend in geldige JSON met exact de velden: {"topic": string, "turns": [{"index": number, "speakerId": string, "speakerLabel": string}]}.',
+              'Je splitst getranscribeerde Nederlandse/Engelse spraaksegmenten logisch op in sprekerbeurten op basis van vraag-antwoordpatronen, toon en context. Verander de gesproken tekst NIET. Als een spreker zichzelf voorstelt of zijn/haar eigen naam noemt (bijv. "ik ben Stijn", "met Brecht", "ik heet Lisa", "mijn naam is..."), gebruik dan die echte voornaam als speakerLabel voor alle beurten van diezelfde spreker. Als een spreker concrete persoonlijke feitjes over ZICHZELF vertelt (partner/vrouw/man naam, namen van kinderen, adres/woonplaats, hobby\'s, werk/notities), zet die dan in speakerUpdates — verzin NOOIT feiten die niet gezegd zijn. Antwoord uitsluitend in geldige JSON met exact de velden: {"topic": string, "turns": [{"index": number, "speakerId": string, "speakerLabel": string}], "speakerUpdates": [{"speakerId": string, "speakerLabel": string, "partnerName": string, "children": string[], "address": string, "hobbies": string[], "notes": string}]}.',
           },
           {
             role: 'user',
@@ -660,7 +817,7 @@ async function transcribeWithGroq(params: {
               knownNames
                 ? `Bekende sprekers (hergebruik bij voorkeur het speakerId):\n${knownNames}\nAls een spreker nog een algemene naam heeft ("Spreker 1") of nieuw is én zichzelf voorstelt in de tekst, gebruik dan zijn/haar echte voornaam als speakerLabel.`
                 : 'Label sprekers consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), enz. Als iemand zichzelf voorstelt ("ik ben ...", "met ..."), gebruik dan die echte naam als speakerLabel.',
-              'Geef ook een kort onderwerp (2-5 woorden) in "topic".',
+              'Geef ook een kort onderwerp (2-5 woorden) in "topic". Laat speakerUpdates leeg ([]) als er geen persoonlijke feitjes over een spreker verteld worden.',
               'Segmenten:',
               timelineText,
             ].join('\n\n'),
@@ -678,6 +835,7 @@ async function transcribeWithGroq(params: {
       const parsedChat = JSON.parse(content) as {
         topic?: string;
         turns?: Array<{ index?: number; speakerId?: string; speakerLabel?: string }>;
+        speakerUpdates?: SpeakerUpdateOutput[];
       };
 
       const turnMap = new Map<number, { speakerId: string; speakerLabel: string }>();
@@ -707,6 +865,7 @@ async function transcribeWithGroq(params: {
         language: detectedLang,
         topic: typeof parsedChat.topic === 'string' ? parsedChat.topic.trim() : '',
         segments: labeledSegments,
+        speakerUpdates: Array.isArray(parsedChat.speakerUpdates) ? parsedChat.speakerUpdates : [],
       };
     }
   } catch (diarizeErr) {
@@ -1097,6 +1256,7 @@ app.post('/api/transcribe', async (req, res) => {
           'Geef voor elke nieuwe stem een duidelijk en consistent label: "Spreker 1" (id: "speaker-1"), "Spreker 2" (id: "speaker-2"), "Spreker 3" (id: "speaker-3"), enz. — MAAR als een spreker zichzelf voorstelt of bij naam noemt in het gesprek (bijv. "ik ben Stijn", "ik heet Lisa", "met Brecht", "dit is Marc", "mijn naam is ..."), vervang dat generieke label dan direct door die echte voornaam (met hoofdletter) voor ALLE beurten van die stem.',
           'Gebruik NOOIT de naam van een derde persoon waarover alleen gepraat wordt ("Jan belde gisteren"); gebruik alleen een naam wanneer een spreker zichzelf duidelijk benoemt of voorstelt.',
           'Vul voor elke spreker het veld voiceProfile met een korte Nederlandse omschrijving (bijv. "mannelijke stem, laag en rustig" of "vrouwelijke stem, helder en vlot") zodat diezelfde persoon in latere fragmenten herkend blijft.',
+          'Als een spreker persoonlijke details over zichzelf vertelt (naam van vrouw/man/partner in partnerName, namen van kinderen in children, adres/woonplaats in address, hobby\'s/interesses in hobbies, of overige info zoals beroep/huisdier/verjaardag in notes), leg die dan vast in speakerUpdates bij het juiste speakerId. Verzin NOOIT iets dat niet letterlijk of duidelijk door die spreker over zichzelf is gezegd; laat speakerUpdates leeg ([]) als er niets persoonlijks genoemd wordt.',
           'Houd binnen het hele audiofragment EXACT hetzelfde speakerId en speakerLabel aan wanneer een eerdere spreker terugkomt.',
           'Voeg meerdere sprekers NOOIT samen tot één blok wanneer je hoort dat een andere persoon spreekt.',
           'Verzin NOOIT tekst. Als er alleen stilte, ruis of muziek zonder verstaanbare spraak is, zet isSpeechDetected op false en segments op [].',
@@ -1117,7 +1277,7 @@ app.post('/api/transcribe', async (req, res) => {
             : 'Label de stemmen consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), enz. Als iemand zichzelf voorstelt of benoemt in het gesprek ("ik ben ...", "met ...", "ik heet ..."), gebruik dan meteen die echte voornaam als speakerLabel.',
           'Let extra scherp op stemwisselingen bij vragen en antwoorden, overgangen en korte tussenwerpsels. Maak voor elke beurt een apart segment met realistische startOffsetSec en endOffsetSec (in seconden vanaf 0 tot de totale duur).',
           'Vul bij elk nieuw gevonden sprekerprofiel het veld voiceProfile in (geschatte stemhoogte, klank en tempo in 3-6 woorden).',
-          'Voeg indien zinvol een kort onderwerp (2-5 woorden) toe in het veld topic.',
+          'Voeg indien zinvol een kort onderwerp (2-5 woorden) toe in het veld topic. Vul speakerUpdates aan met persoonlijke feitjes (partner, kinderen, adres, hobby\'s, notities) als een spreker die over zichzelf vertelt.',
         ].join('\n\n')
       : `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel} in één segment met speakerId "speaker-1" en speakerLabel "Spreker 1" (of de voornaam als de spreker zichzelf expliciet voorstelt).`;
 
@@ -1167,6 +1327,22 @@ app.post('/api/transcribe', async (req, res) => {
                       text: { type: 'string' },
                     },
                     required: ['speakerId', 'speakerLabel', 'startOffsetSec', 'endOffsetSec', 'text'],
+                  },
+                },
+                speakerUpdates: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      speakerId: { type: 'string' },
+                      speakerLabel: { type: 'string' },
+                      partnerName: { type: 'string' },
+                      children: { type: 'array', items: { type: 'string' } },
+                      address: { type: 'string' },
+                      hobbies: { type: 'array', items: { type: 'string' } },
+                      notes: { type: 'string' },
+                    },
+                    required: ['speakerId'],
                   },
                 },
               },
@@ -1296,12 +1472,14 @@ app.post('/api/transcribe', async (req, res) => {
       baseCleanSegments,
       Array.isArray(knownSpeakers) ? knownSpeakers : []
     );
+    const speakerUpdates = normalizeSpeakerUpdates(parsed?.speakerUpdates, cleanSegments);
 
     res.json({
       isSpeechDetected: Boolean(parsed?.isSpeechDetected) && cleanSegments.length > 0,
       language: typeof parsed?.language === 'string' && parsed.language.trim() ? parsed.language.trim() : languageHint,
       topic: typeof parsed?.topic === 'string' ? parsed.topic.trim() : '',
       segments: cleanSegments,
+      speakerUpdates,
       mode: diarize ? 'diarized' : 'verbatim',
       model: usedModel,
       usedFallback,

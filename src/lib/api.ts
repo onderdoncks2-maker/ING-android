@@ -9,11 +9,22 @@ export interface TranscribeSegmentDTO {
   text: string;
 }
 
+export interface SpeakerUpdateDTO {
+  speakerId: string;
+  speakerLabel?: string;
+  partnerName?: string;
+  children?: string[];
+  address?: string;
+  hobbies?: string[];
+  notes?: string;
+}
+
 export interface TranscribeResponseDTO {
   isSpeechDetected: boolean;
   language: string;
   topic: string;
   segments: TranscribeSegmentDTO[];
+  speakerUpdates?: SpeakerUpdateDTO[];
   mode: 'diarized' | 'verbatim';
 }
 

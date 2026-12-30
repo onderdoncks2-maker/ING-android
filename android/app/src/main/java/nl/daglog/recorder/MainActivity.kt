@@ -753,6 +753,10 @@ private fun DaglogScreen(archive: LocalArchive) {
                     onRemoveAvatar = { id ->
                         archive.removeSpeakerAvatar(id)
                         speakers = archive.loadSpeakers()
+                    },
+                    onUpdateInfoCard = { id, card ->
+                        archive.updateSpeakerInfoCard(id, card)
+                        speakers = archive.loadSpeakers()
                     }
                 )
 
@@ -2514,7 +2518,8 @@ private fun SpeakersTab(
     onRename: (String, String) -> Unit,
     onMerge: (String, String) -> Unit,
     onPickAvatar: (String, Uri) -> Unit,
-    onRemoveAvatar: (String) -> Unit
+    onRemoveAvatar: (String) -> Unit,
+    onUpdateInfoCard: (String, SpeakerInfoCard) -> Unit
 ) {
     val totalDurationSec = remember(segments) {
         segments.filter { it.entryType != "call" }
@@ -2745,6 +2750,12 @@ private fun SpeakersTab(
                         trackColor = TrackColor
                     )
 
+                    Spacer(modifier = Modifier.height(12.dp))
+                    SpeakerInfoCardBox(
+                        card = sp.infoCard,
+                        onSaveCard = { updatedCard -> onUpdateInfoCard(sp.id, updatedCard) }
+                    )
+
                     if (otherSpeakers.isNotEmpty() && !editing) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Box {
@@ -2770,6 +2781,225 @@ private fun SpeakersTab(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SpeakerInfoCardBox(
+    card: SpeakerInfoCard,
+    onSaveCard: (SpeakerInfoCard) -> Unit
+) {
+    val filledCount = remember(card) {
+        listOf(
+            card.partnerName.isNotBlank(),
+            card.children.isNotEmpty(),
+            card.address.isNotBlank(),
+            card.hobbies.isNotEmpty(),
+            card.notes.isNotBlank()
+        ).count { it }
+    }
+    var expanded by remember(filledCount > 0) { mutableStateOf(filledCount > 0) }
+    var editing by remember(card) { mutableStateOf(false) }
+
+    var draftPartner by remember(card) { mutableStateOf(card.partnerName) }
+    var draftChildren by remember(card) { mutableStateOf(card.children.joinToString(", ")) }
+    var draftAddress by remember(card) { mutableStateOf(card.address) }
+    var draftHobbies by remember(card) { mutableStateOf(card.hobbies.joinToString(", ")) }
+    var draftNotes by remember(card) { mutableStateOf(card.notes) }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = SurfaceInset,
+        border = GlassStroke,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FormatListBulleted,
+                        contentDescription = null,
+                        tint = AccentBlue,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (filledCount > 0) "Info-fiche ($filledCount)" else "Info-fiche",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = InkLight
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Inklappen" else "Uitklappen",
+                    tint = MutedZinc,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            if (expanded) {
+                Spacer(modifier = Modifier.height(8.dp))
+                if (editing) {
+                    val fieldColors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AccentBlue,
+                        unfocusedBorderColor = GlassBorder,
+                        focusedContainerColor = SurfaceCard,
+                        unfocusedContainerColor = SurfaceCard,
+                        focusedTextColor = InkLight,
+                        unfocusedTextColor = InkLight,
+                        cursorColor = AccentBlue
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = draftPartner,
+                            onValueChange = { draftPartner = it },
+                            label = { Text("Partner (vrouw / man)", fontSize = 11.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = fieldColors,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = draftChildren,
+                            onValueChange = { draftChildren = it },
+                            label = { Text("Kinderen (komma-gescheiden)", fontSize = 11.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = fieldColors,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = draftAddress,
+                            onValueChange = { draftAddress = it },
+                            label = { Text("Adres / woonplaats", fontSize = 11.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = fieldColors,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = draftHobbies,
+                            onValueChange = { draftHobbies = it },
+                            label = { Text("Hobby's (komma-gescheiden)", fontSize = 11.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = fieldColors,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = draftNotes,
+                            onValueChange = { draftNotes = it },
+                            label = { Text("Extra notities", fontSize = 11.sp) },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = fieldColors,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(onClick = {
+                                draftPartner = card.partnerName
+                                draftChildren = card.children.joinToString(", ")
+                                draftAddress = card.address
+                                draftHobbies = card.hobbies.joinToString(", ")
+                                draftNotes = card.notes
+                                editing = false
+                            }) {
+                                Text("Annuleer", fontSize = 12.sp, color = MutedZinc)
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Button(
+                                onClick = {
+                                    fun parseList(raw: String): List<String> = raw
+                                        .split(",")
+                                        .map { it.trim() }
+                                        .filter { it.isNotEmpty() }
+                                        .distinctBy { it.lowercase() }
+                                    onSaveCard(
+                                        SpeakerInfoCard(
+                                            partnerName = draftPartner.trim(),
+                                            children = parseList(draftChildren),
+                                            address = draftAddress.trim(),
+                                            hobbies = parseList(draftHobbies),
+                                            notes = draftNotes.trim()
+                                        )
+                                    )
+                                    editing = false
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentBlue,
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Text("Opslaan", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                } else {
+                    if (filledCount == 0) {
+                        Text(
+                            text = "Wordt automatisch aangevuld als deze persoon over hobby's, adres, partner of kinderen vertelt.",
+                            fontSize = 12.sp,
+                            color = MutedZinc
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (card.partnerName.isNotBlank()) {
+                                InfoFicheRow("Partner", card.partnerName)
+                            }
+                            if (card.children.isNotEmpty()) {
+                                InfoFicheRow("Kinderen", card.children.joinToString(", "))
+                            }
+                            if (card.address.isNotBlank()) {
+                                InfoFicheRow("Adres", card.address)
+                            }
+                            if (card.hobbies.isNotEmpty()) {
+                                InfoFicheRow("Hobby's", card.hobbies.joinToString(", "))
+                            }
+                            if (card.notes.isNotBlank()) {
+                                InfoFicheRow("Notities", card.notes)
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (filledCount == 0) "Zelf invullen" else "Info bewerken",
+                        fontSize = 12.sp,
+                        color = AccentBlue,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.clickable { editing = true }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoFicheRow(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = "$label: ",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = MutedZinc
+        )
+        Text(
+            text = value,
+            fontSize = 12.sp,
+            color = InkLight,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 

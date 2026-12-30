@@ -1,11 +1,20 @@
 export type AppTab = 'record' | 'timeline' | 'speakers' | 'files';
 
+export interface SpeakerInfoCard {
+  partnerName?: string;
+  children?: string[];
+  address?: string;
+  hobbies?: string[];
+  notes?: string;
+}
+
 export interface SpeakerProfile {
   id: string;
   name: string;
   color: string;
   voiceProfile: string;
   avatarDataUrl?: string;
+  infoCard?: SpeakerInfoCard;
   isSelf?: boolean;
   createdAt: string;
 }

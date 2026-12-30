@@ -237,11 +237,35 @@ object SharedArchiveBackup {
                         localSpeakers.add(sp)
                         addedSpeakers++
                         speakersDirty = true
-                    } else if (sp.avatarFileName.isNotBlank()) {
+                    } else {
                         val idx = localSpeakers.indexOfFirst { it.id == sp.id }
-                        if (idx >= 0 && localSpeakers[idx].avatarFileName.isBlank()) {
-                            localSpeakers[idx] = localSpeakers[idx].copy(avatarFileName = sp.avatarFileName)
-                            speakersDirty = true
+                        if (idx >= 0) {
+                            val cur = localSpeakers[idx]
+                            val mergedAvatar = cur.avatarFileName.ifBlank { sp.avatarFileName }
+                            val cCur = cur.infoCard
+                            val cBak = sp.infoCard
+                            val mergedChildren = (cCur.children + cBak.children)
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                                .distinctBy { it.lowercase(Locale.ROOT) }
+                            val mergedHobbies = (cCur.hobbies + cBak.hobbies)
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                                .distinctBy { it.lowercase(Locale.ROOT) }
+                            val mergedCard = SpeakerInfoCard(
+                                partnerName = cCur.partnerName.ifBlank { cBak.partnerName },
+                                children = mergedChildren,
+                                address = cCur.address.ifBlank { cBak.address },
+                                hobbies = mergedHobbies,
+                                notes = cCur.notes.ifBlank { cBak.notes }
+                            )
+                            if (mergedAvatar != cur.avatarFileName || mergedCard != cur.infoCard) {
+                                localSpeakers[idx] = cur.copy(
+                                    avatarFileName = mergedAvatar,
+                                    infoCard = mergedCard
+                                )
+                                speakersDirty = true
+                            }
                         }
                     }
                 }
@@ -320,6 +344,16 @@ object SharedArchiveBackup {
                                     }
                                 }
                             }
+                            val c = s.infoCard
+                            if (c.partnerName.isNotBlank() || c.children.isNotEmpty() || c.address.isNotBlank() || c.hobbies.isNotEmpty() || c.notes.isNotBlank()) {
+                                put("infoCard", JSONObject().apply {
+                                    if (c.partnerName.isNotBlank()) put("partnerName", c.partnerName)
+                                    if (c.children.isNotEmpty()) put("children", JSONArray(c.children))
+                                    if (c.address.isNotBlank()) put("address", c.address)
+                                    if (c.hobbies.isNotEmpty()) put("hobbies", JSONArray(c.hobbies))
+                                    if (c.notes.isNotBlank()) put("notes", c.notes)
+                                })
+                            }
                         }
                     )
                 }
@@ -380,13 +414,32 @@ object SharedArchiveBackup {
                     avatarName = safeTargetName
                 }
             }
+            val cardObj = obj.optJSONObject("infoCard")
+            val infoCard = if (cardObj != null) {
+                val chArr = cardObj.optJSONArray("children") ?: JSONArray()
+                val hbArr = cardObj.optJSONArray("hobbies") ?: JSONArray()
+                SpeakerInfoCard(
+                    partnerName = cardObj.optString("partnerName", ""),
+                    children = (0 until chArr.length()).mapNotNull { c ->
+                        chArr.optString(c, "").trim().ifEmpty { null }
+                    },
+                    address = cardObj.optString("address", ""),
+                    hobbies = (0 until hbArr.length()).mapNotNull { h ->
+                        hbArr.optString(h, "").trim().ifEmpty { null }
+                    },
+                    notes = cardObj.optString("notes", "")
+                )
+            } else {
+                SpeakerInfoCard()
+            }
             out.add(
                 SpeakerInfo(
                     id = id,
                     name = obj.optString("name", id),
                     voiceProfile = obj.optString("voiceProfile", ""),
                     colorHex = obj.optLong("colorHex", 0xFF0A84FF),
-                    avatarFileName = avatarName
+                    avatarFileName = avatarName,
+                    infoCard = infoCard
                 )
             )
         }

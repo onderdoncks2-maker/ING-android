@@ -1,11 +1,20 @@
 package nl.daglog.recorder
 
+data class SpeakerInfoCard(
+    val partnerName: String = "",
+    val children: List<String> = emptyList(),
+    val address: String = "",
+    val hobbies: List<String> = emptyList(),
+    val notes: String = ""
+)
+
 data class SpeakerInfo(
     val id: String,
     val name: String,
     val voiceProfile: String = "",
     val colorHex: Long = 0xFF0A84FF,
-    val avatarFileName: String = ""
+    val avatarFileName: String = "",
+    val infoCard: SpeakerInfoCard = SpeakerInfoCard()
 )
 
 data class TranscriptEntry(
@@ -51,8 +60,19 @@ data class TranscribedSegmentResult(
     val text: String
 )
 
+data class SpeakerUpdateResult(
+    val speakerId: String,
+    val speakerLabel: String = "",
+    val partnerName: String = "",
+    val children: List<String> = emptyList(),
+    val address: String = "",
+    val hobbies: List<String> = emptyList(),
+    val notes: String = ""
+)
+
 data class TranscribeResponseResult(
     val isSpeechDetected: Boolean,
     val topic: String,
-    val segments: List<TranscribedSegmentResult>
+    val segments: List<TranscribedSegmentResult>,
+    val speakerUpdates: List<SpeakerUpdateResult> = emptyList()
 )

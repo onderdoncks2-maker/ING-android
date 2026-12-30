@@ -7,6 +7,7 @@ import {
   type DaySummary,
   type PendingChunk,
   type RecorderSettings,
+  type SpeakerInfoCard,
   type SpeakerProfile,
   type TranscriptSegment,
 } from './types';
@@ -547,6 +548,77 @@ export default function App() {
           };
         });
 
+        if (Array.isArray(result.speakerUpdates) && result.speakerUpdates.length > 0) {
+          const mergeStringList = (existing: string[] = [], incoming: string[] = []) => {
+            const seen = new Set(existing.map((x) => x.trim().toLowerCase()).filter(Boolean));
+            const next = [...existing];
+            for (const raw of incoming) {
+              const item = raw.trim();
+              if (!item) continue;
+              const key = item.toLowerCase();
+              if (seen.has(key)) continue;
+              seen.add(key);
+              next.push(item);
+            }
+            return next;
+          };
+
+          for (const upd of result.speakerUpdates) {
+            const idx = currentSpeakers.findIndex(
+              (s) =>
+                s.id === upd.speakerId ||
+                (upd.speakerLabel && s.name.toLowerCase() === upd.speakerLabel.trim().toLowerCase())
+            );
+            if (idx < 0) continue;
+            const prevSp = currentSpeakers[idx];
+            const prevCard: SpeakerInfoCard = prevSp.infoCard || {};
+            const nextCard: SpeakerInfoCard = { ...prevCard };
+            let cardChanged = false;
+
+            if (upd.partnerName?.trim() && !prevCard.partnerName?.trim()) {
+              nextCard.partnerName = upd.partnerName.trim();
+              cardChanged = true;
+            }
+            if (upd.address?.trim() && !prevCard.address?.trim()) {
+              nextCard.address = upd.address.trim();
+              cardChanged = true;
+            }
+            if (Array.isArray(upd.children) && upd.children.length > 0) {
+              const mergedChildren = mergeStringList(prevCard.children, upd.children);
+              if (mergedChildren.length > (prevCard.children?.length || 0)) {
+                nextCard.children = mergedChildren;
+                cardChanged = true;
+              }
+            }
+            if (Array.isArray(upd.hobbies) && upd.hobbies.length > 0) {
+              const mergedHobbies = mergeStringList(prevCard.hobbies, upd.hobbies);
+              if (mergedHobbies.length > (prevCard.hobbies?.length || 0)) {
+                nextCard.hobbies = mergedHobbies;
+                cardChanged = true;
+              }
+            }
+            if (upd.notes?.trim()) {
+              const incNote = upd.notes.trim();
+              const prevNotes = (prevCard.notes || '').trim();
+              if (!prevNotes) {
+                nextCard.notes = incNote;
+                cardChanged = true;
+              } else if (!prevNotes.toLowerCase().includes(incNote.toLowerCase())) {
+                nextCard.notes = `${prevNotes}\n${incNote}`.slice(0, 600);
+                cardChanged = true;
+              }
+            }
+
+            if (cardChanged) {
+              const updatedSpeaker: SpeakerProfile = { ...prevSp, infoCard: nextCard };
+              currentSpeakers[idx] = updatedSpeaker;
+              const saveIdx = newSpeakersToSave.findIndex((s) => s.id === updatedSpeaker.id);
+              if (saveIdx >= 0) newSpeakersToSave[saveIdx] = updatedSpeaker;
+              else newSpeakersToSave.push(updatedSpeaker);
+            }
+          }
+        }
+
         if (newSpeakersToSave.length > 0) {
           speakersRef.current = currentSpeakers;
           setSpeakers(currentSpeakers);
@@ -749,6 +821,51 @@ export default function App() {
   const handleMergeSpeakers = useCallback(
     async (sourceId: string, targetId: string) => {
       if (sourceId === targetId) return;
+      const sourceSpeaker = speakersRef.current.find((s) => s.id === sourceId);
+      const targetSpeaker = speakersRef.current.find((s) => s.id === targetId);
+      let mergedTarget: SpeakerProfile | undefined;
+
+      if (sourceSpeaker && targetSpeaker) {
+        const sCard = sourceSpeaker.infoCard || {};
+        const tCard = targetSpeaker.infoCard || {};
+        const mergeList = (a: string[] = [], b: string[] = []) => {
+          const seen = new Set(a.map((x) => x.trim().toLowerCase()).filter(Boolean));
+          const out = [...a];
+          for (const item of b) {
+            const clean = item.trim();
+            if (clean && !seen.has(clean.toLowerCase())) {
+              seen.add(clean.toLowerCase());
+              out.push(clean);
+            }
+          }
+          return out;
+        };
+        const mergedChildren = mergeList(tCard.children, sCard.children);
+        const mergedHobbies = mergeList(tCard.hobbies, sCard.hobbies);
+        const mergedNotes = [tCard.notes?.trim(), sCard.notes?.trim()]
+          .filter((n): n is string => Boolean(n))
+          .filter((n, i, arr) => arr.findIndex((x) => x.toLowerCase() === n.toLowerCase()) === i)
+          .join('\n');
+        const combinedCard: SpeakerInfoCard = {
+          ...(tCard.partnerName || sCard.partnerName
+            ? { partnerName: tCard.partnerName || sCard.partnerName }
+            : {}),
+          ...(tCard.address || sCard.address
+            ? { address: tCard.address || sCard.address }
+            : {}),
+          ...(mergedChildren.length > 0 ? { children: mergedChildren } : {}),
+          ...(mergedHobbies.length > 0 ? { hobbies: mergedHobbies } : {}),
+          ...(mergedNotes ? { notes: mergedNotes } : {}),
+        };
+        const hasCard = Object.keys(combinedCard).length > 0;
+        mergedTarget = {
+          ...targetSpeaker,
+          avatarDataUrl: targetSpeaker.avatarDataUrl || sourceSpeaker.avatarDataUrl,
+          voiceProfile: targetSpeaker.voiceProfile || sourceSpeaker.voiceProfile,
+          infoCard: hasCard ? combinedCard : targetSpeaker.infoCard,
+        };
+      }
+
       const affected: TranscriptSegment[] = [];
       setSegments((prev) =>
         prev.map((seg) => {
@@ -758,8 +875,13 @@ export default function App() {
           return next;
         })
       );
-      setSpeakers((prev) => prev.filter((s) => s.id !== sourceId));
+      setSpeakers((prev) =>
+        prev
+          .filter((s) => s.id !== sourceId)
+          .map((s) => (mergedTarget && s.id === targetId ? mergedTarget : s))
+      );
       await saveSegments(affected);
+      if (mergedTarget) await saveSpeaker(mergedTarget);
       await removeSpeaker(sourceId);
       showNotice('Sprekers samengevoegd');
     },
