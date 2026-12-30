@@ -27,7 +27,7 @@ jobs:
 
       - name: Web dependencies installeren en bouwen
         run: |
-          npm ci || npm install
+          npm install --legacy-peer-deps
           npm run build
 
       - name: Bestandsnaam en versie bepalen (uit android/apk-config.json)
