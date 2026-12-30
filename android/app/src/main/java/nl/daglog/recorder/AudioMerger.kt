@@ -33,7 +33,9 @@ object AudioMerger {
             return CompactQueueResult(current.size, current.size, 0)
         }
 
-        val sorted = current.sortedBy { it.startTimeIso }
+        val sorted = current.sortedWith(
+            compareBy<PendingAudioJob>({ LocalArchive.parseIsoMsOrZero(it.startTimeIso) }, { it.startTimeIso })
+        )
         val resultJobs = mutableListOf<PendingAudioJob>()
         val batch = mutableListOf<PendingAudioJob>()
         var batchDuration = 0.0
@@ -244,20 +246,7 @@ object AudioMerger {
     }
 
     private fun parseIsoMs(iso: String): Long {
-        if (iso.isBlank()) return 0L
-        return runCatching {
-            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }
-            fmt.parse(iso)?.time ?: 0L
-        }.getOrElse {
-            runCatching {
-                val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-                    timeZone = java.util.TimeZone.getTimeZone("UTC")
-                }
-                fmt.parse(iso)?.time ?: 0L
-            }.getOrDefault(0L)
-        }
+        return LocalArchive.parseIsoMsOrZero(iso)
     }
 
     private fun readDurationSec(file: File): Double {

@@ -526,14 +526,15 @@ export const RecordView: React.FC<RecordViewProps> = ({
               </button>
             </div>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Bij automatisch kiest Mike Drop de beste aangesloten microfoon.
+              Auto kiest de beste mic. Combi (experimenteel) probeert telefoon + headset tegelijk te mixen en valt automatisch terug op 1 mic als het toestel dit blokkeert.
             </p>
-            <div className="grid grid-cols-3 gap-1.5 p-1 bg-zinc-100 dark:bg-zinc-800 rounded-xl">
+            <div className="grid grid-cols-4 gap-1.5 p-1 bg-zinc-100 dark:bg-zinc-800 rounded-xl">
               {(
                 [
                   { id: 'auto', title: 'Auto' },
                   { id: 'headset', title: 'Oortjes' },
                   { id: 'device', title: 'Telefoon' },
+                  { id: 'dual', title: 'Combi (telefoon + headset)' },
                 ] as const
               ).map((opt) => (
                 <button
@@ -551,6 +552,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
                   {opt.id === 'auto' && <span>Auto</span>}
                   {opt.id === 'headset' && <Headphones className="w-4 h-4" />}
                   {opt.id === 'device' && <Smartphone className="w-4 h-4" />}
+                  {opt.id === 'dual' && <span>Combi</span>}
                 </button>
               ))}
             </div>

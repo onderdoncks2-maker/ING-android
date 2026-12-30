@@ -17,6 +17,16 @@ data class SelectedMicInfo(
     val device: AudioDeviceInfo? = null
 )
 
+data class DualMicPair(
+    val builtIn: AudioDeviceInfo?,
+    val headset: AudioDeviceInfo?,
+    val builtInLabel: String,
+    val headsetLabel: String
+) {
+    val hasBoth: Boolean
+        get() = builtIn != null && headset != null && builtIn.id != headset.id
+}
+
 class AudioDeviceHelper(
     private val context: Context,
     private val onActiveMicChanged: (SelectedMicInfo) -> Unit
@@ -107,7 +117,54 @@ class AudioDeviceHelper(
         }
     }
 
+    fun resolveDualMics(): DualMicPair {
+        val inputs = runCatching {
+            audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).toList()
+        }.getOrDefault(emptyList())
+
+        val canUseBt = hasBluetoothConnectPermission()
+        val usable = inputs.filter { device ->
+            val rank = rankDevice(device)
+            if (rank <= 0) return@filter false
+            val isBt = device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                device.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            !isBt || canUseBt
+        }
+
+        val builtIn = usable.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        val headset = usable
+            .filter { isHeadsetType(it.type) }
+            .maxByOrNull { rankDevice(it) }
+
+        return DualMicPair(
+            builtIn = builtIn,
+            headset = headset,
+            builtInLabel = builtIn?.let { friendlyName(it) } ?: "Telefoonmicrofoon",
+            headsetLabel = headset?.let { friendlyName(it) } ?: ""
+        )
+    }
+
     fun resolveBestMic(mode: String): SelectedMicInfo {
+        if (mode == "dual") {
+            val pair = resolveDualMics()
+            if (pair.hasBoth) {
+                return SelectedMicInfo(
+                    label = "Combi: ${pair.builtInLabel} + ${pair.headsetLabel}",
+                    isHeadset = true,
+                    device = pair.headset
+                )
+            }
+            val single = pair.headset ?: pair.builtIn
+            if (single != null) {
+                return SelectedMicInfo(
+                    label = friendlyName(single),
+                    isHeadset = isHeadsetType(single.type),
+                    device = single
+                )
+            }
+            return SelectedMicInfo(label = "Telefoonmicrofoon", isHeadset = false, device = null)
+        }
+
         val inputs = runCatching {
             audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).toList()
         }.getOrDefault(emptyList())

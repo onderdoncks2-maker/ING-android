@@ -84,7 +84,18 @@ class LocalArchive(context: Context) {
             prefs.edit().putBoolean("asked_phone_once", value).apply()
         }
 
-    fun getAudioFile(fileName: String): File = File(audioDir, fileName)
+    fun getAudioFile(fileName: String): File {
+        val safeName = File(fileName).name.trim()
+        if (safeName.isEmpty()) return File(audioDir, "__missing_audio__")
+        return File(audioDir, safeName)
+    }
+
+    fun hasPlayableAudio(fileName: String): Boolean {
+        val safeName = File(fileName).name.trim()
+        if (safeName.isEmpty()) return false
+        val file = File(audioDir, safeName)
+        return file.exists() && file.isFile && file.length() > 256L
+    }
 
     fun getAvatarFile(fileName: String): File? {
         if (fileName.isBlank()) return null
@@ -179,10 +190,133 @@ class LocalArchive(context: Context) {
 
     @Synchronized
     fun renameSpeaker(speakerId: String, newName: String) {
-        val updated = loadSpeakers().map {
-            if (it.id == speakerId) it.copy(name = newName.trim().ifEmpty { it.name }) else it
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        val speakers = loadSpeakers()
+        val updated = speakers.map {
+            if (it.id == speakerId) it.copy(name = clean) else it
         }
-        saveSpeakers(updated)
+        saveSpeakersWithoutBackup(updated)
+        val affectedHours = loadSegments()
+            .filter { it.speakerId == speakerId }
+            .map { canonicalHourKey(it) }
+            .toSet()
+        rebuildHourlyTranscripts(affectedHours, loadSegments(), updated)
+        SharedArchiveBackup.scheduleSync(appContext, this)
+    }
+
+    /**
+     * Wijzigt de naam van een spreker overal (tijdlijn, sprekersprofiel, toekomstige herkenning en .txt-scripten).
+     * Als er al een andere spreker met exact dezelfde naam bestaat, worden beide profielen automatisch samengevoegd.
+     */
+    @Synchronized
+    fun renameOrMergeSpeaker(speakerId: String, newName: String): String {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return "Vul een geldige naam in."
+        val speakers = loadSpeakers()
+        val current = speakers.find { it.id == speakerId }
+            ?: return "Spreker niet gevonden."
+        val duplicateTarget = speakers.find {
+            it.id != speakerId && it.name.equals(clean, ignoreCase = true)
+        }
+        return if (duplicateTarget != null) {
+            mergeSpeakers(sourceId = speakerId, targetId = duplicateTarget.id)
+            "Alle fragmenten van '${current.name}' samengevoegd met '${duplicateTarget.name}'."
+        } else {
+            renameSpeaker(speakerId, clean)
+            "Spreker overal aangepast naar '$clean'."
+        }
+    }
+
+    /**
+     * Wijzigt de spreker van één specifiek tijdlijnfragment.
+     * Koppelt aan een bestaande spreker (op ID of naam) of maakt een nieuw sprekersprofiel aan.
+     */
+    @Synchronized
+    fun reassignSegmentSpeaker(
+        segmentId: String,
+        targetName: String,
+        explicitTargetId: String? = null
+    ): String {
+        val cleanName = targetName.trim()
+        val segments = loadSegments()
+        val entry = segments.find { it.id == segmentId } ?: return "Fragment niet gevonden."
+        val speakers = loadSpeakers().toMutableList()
+
+        val targetSpeaker = explicitTargetId?.let { id -> speakers.find { it.id == id } }
+            ?: speakers.find { it.name.equals(cleanName, ignoreCase = true) }
+            ?: run {
+                if (cleanName.isEmpty()) return "Vul een geldige naam in."
+                val slug = cleanName.lowercase(Locale.ROOT)
+                    .replace(Regex("[^a-z0-9]+"), "-")
+                    .trim('-')
+                    .ifEmpty { "speaker-${speakers.size + 1}" }
+                val uniqueId = if (speakers.any { it.id == slug }) "$slug-${System.currentTimeMillis() % 10000}" else slug
+                val created = SpeakerInfo(
+                    id = uniqueId,
+                    name = cleanName,
+                    voiceProfile = "",
+                    colorHex = speakerPalette[speakers.size % speakerPalette.size]
+                )
+                speakers.add(created)
+                created
+            }
+
+        if (entry.speakerId == targetSpeaker.id) {
+            return "Dit fragment staat al op '${targetSpeaker.name}'."
+        }
+
+        val updatedSegments = segments.map {
+            if (it.id == segmentId) it.copy(speakerId = targetSpeaker.id) else it
+        }
+        saveSpeakersWithoutBackup(speakers)
+        saveSegmentsWithoutBackup(updatedSegments)
+        rebuildHourlyTranscripts(setOf(canonicalHourKey(entry)), updatedSegments, speakers)
+        SharedArchiveBackup.scheduleSync(appContext, this)
+        return "Fragment aangepast naar '${targetSpeaker.name}'."
+    }
+
+    private fun rebuildHourlyTranscripts(
+        hourKeys: Set<String>,
+        allSegments: List<TranscriptEntry>,
+        allSpeakers: List<SpeakerInfo>
+    ) {
+        if (hourKeys.isEmpty()) return
+        val spMap = allSpeakers.associateBy { it.id }
+        val clockFullFmt = SimpleDateFormat("HH:mm:ss", Locale("nl", "NL"))
+        val clockShortFmt = SimpleDateFormat("HH:mm", Locale("nl", "NL"))
+
+        for (hourKey in hourKeys) {
+            val hourEntries = allSegments
+                .filter { canonicalHourKey(it) == hourKey }
+                .sortedWith(segmentChronologicalComparator)
+            if (hourEntries.isEmpty()) continue
+            val dateKey = canonicalDateKey(hourEntries.first()).ifBlank { hourKey.substringBefore("T") }
+            val sb = StringBuilder()
+            sb.append("Daglog Transcript — ${formatHourRange(hourKey)} ($dateKey)\n\n")
+            var lastLoc = ""
+            for (e in hourEntries) {
+                if (e.entryType == "call") {
+                    val startClock = clockShortFmt.format(Date(parseIsoMs(e.startTimeIso)))
+                    val endClock = if (e.endTimeIso.isNotBlank()) {
+                        clockShortFmt.format(Date(parseIsoMs(e.endTimeIso)))
+                    } else {
+                        startClock
+                    }
+                    val locSuffix = if (e.locationLabel.isNotBlank()) " · Locatie: ${e.locationLabel}" else ""
+                    sb.append("[$startClock–$endClock] ${e.text}$locSuffix\n")
+                } else {
+                    if (e.locationLabel.isNotBlank() && e.locationLabel != lastLoc) {
+                        sb.append("Locatie: ${e.locationLabel}\n")
+                        lastLoc = e.locationLabel
+                    }
+                    val spName = spMap[e.speakerId]?.name ?: e.speakerId
+                    val clock = clockFullFmt.format(Date(parseIsoMs(e.startTimeIso)))
+                    sb.append("[$clock] $spName: ${e.text}\n")
+                }
+            }
+            writeFileAtomic(getHourlyTranscriptFile(hourKey), sb.toString())
+        }
     }
 
     @Synchronized
@@ -314,10 +448,16 @@ class LocalArchive(context: Context) {
         val source = speakers.find { it.id == sourceId } ?: return
         val target = speakers.find { it.id == targetId } ?: return
 
-        val updatedSegments = loadSegments().map { entry ->
+        val currentSegments = loadSegments()
+        val affectedHours = currentSegments
+            .filter { it.speakerId == sourceId }
+            .map { canonicalHourKey(it) }
+            .toSet()
+
+        val updatedSegments = currentSegments.map { entry ->
             if (entry.speakerId == sourceId) entry.copy(speakerId = targetId) else entry
         }
-        saveSegments(updatedSegments)
+        saveSegmentsWithoutBackup(updatedSegments)
 
         val updatedSpeakers = speakers
             .filterNot { it.id == sourceId }
@@ -332,7 +472,9 @@ class LocalArchive(context: Context) {
                     sp
                 }
             }
-        saveSpeakers(updatedSpeakers)
+        saveSpeakersWithoutBackup(updatedSpeakers)
+        rebuildHourlyTranscripts(affectedHours, updatedSegments, updatedSpeakers)
+        SharedArchiveBackup.scheduleSync(appContext, this)
     }
 
     @Synchronized
@@ -342,7 +484,7 @@ class LocalArchive(context: Context) {
             val arr = JSONArray(segmentsFile.readText())
             (0 until arr.length()).map { i ->
                 val obj = arr.getJSONObject(i)
-                TranscriptEntry(
+                val rawEntry = TranscriptEntry(
                     id = obj.getString("id"),
                     dateKey = obj.getString("dateKey"),
                     hourKey = obj.getString("hourKey"),
@@ -361,7 +503,14 @@ class LocalArchive(context: Context) {
                     phoneNumber = obj.optString("phoneNumber", ""),
                     endTimeIso = obj.optString("endTimeIso", "")
                 )
-            }.sortedBy { it.startTimeIso }
+                val fixedHour = canonicalHourKey(rawEntry)
+                val fixedDate = canonicalDateKey(rawEntry)
+                if (fixedHour != rawEntry.hourKey || fixedDate != rawEntry.dateKey) {
+                    rawEntry.copy(dateKey = fixedDate, hourKey = fixedHour)
+                } else {
+                    rawEntry
+                }
+            }.sortedWith(segmentChronologicalComparator)
         }.getOrDefault(emptyList())
     }
 
@@ -747,6 +896,15 @@ class LocalArchive(context: Context) {
     }
 
     companion object {
+        private val isoPrefixRegex = Regex("""^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2}):(\d{2})""")
+
+        val segmentChronologicalComparator = compareBy<TranscriptEntry>(
+            { parseIsoMsOrZero(it.startTimeIso) },
+            { it.startTimeIso },
+            { it.offsetStartSec },
+            { it.id }
+        )
+
         fun dateKeyFor(ms: Long): String =
             SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ms))
 
@@ -759,10 +917,45 @@ class LocalArchive(context: Context) {
             return "%02d:00 – %02d:00".format(hh, next)
         }
 
+        fun canonicalHourKey(entry: TranscriptEntry): String {
+            val m = isoPrefixRegex.find(entry.startTimeIso.trim())
+            if (m != null) {
+                return "${m.groupValues[1]}T${m.groupValues[2]}"
+            }
+            if (entry.hourKey.isNotBlank()) return entry.hourKey
+            if (entry.dateKey.isNotBlank()) return "${entry.dateKey}T00"
+            return "0000-00-00T00"
+        }
+
+        fun canonicalDateKey(entry: TranscriptEntry): String {
+            val m = isoPrefixRegex.find(entry.startTimeIso.trim())
+            if (m != null) return m.groupValues[1]
+            return entry.dateKey
+        }
+
+        fun parseIsoMsOrZero(iso: String): Long {
+            val trimmed = iso.trim()
+            if (trimmed.isEmpty()) return 0L
+            val patterns = listOf(
+                "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+                "yyyy-MM-dd'T'HH:mm:ssXXX",
+                "yyyy-MM-dd'T'HH:mm:ss.SSS",
+                "yyyy-MM-dd'T'HH:mm:ss"
+            )
+            for (pattern in patterns) {
+                val parsed = runCatching {
+                    SimpleDateFormat(pattern, Locale.US).parse(trimmed)?.time
+                }.getOrNull()
+                if (parsed != null) return parsed
+            }
+            return 0L
+        }
+
         fun parseIsoMs(iso: String): Long {
-            return runCatching {
-                SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).parse(iso)?.time
-            }.getOrNull() ?: System.currentTimeMillis()
+            val ms = parseIsoMsOrZero(iso)
+            return if (ms > 0L) ms else System.currentTimeMillis()
         }
     }
 }

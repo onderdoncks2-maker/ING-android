@@ -206,15 +206,15 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
         onTimeUpdate={(e) => {
           const el = e.currentTarget;
           setCurrentTime(el.currentTime);
-          if (!target.playFullClip && target.offsetEndSec > target.offsetStartSec && el.currentTime >= target.offsetEndSec + 0.35) {
+          if (!target.playFullClip && target.offsetEndSec > target.offsetStartSec && el.currentTime >= target.offsetEndSec + 0.2) {
             el.pause();
             setIsPlaying(false);
-            onClose();
+            setCurrentTime(rangeEnd);
           }
         }}
         onEnded={() => {
           setIsPlaying(false);
-          onClose();
+          setCurrentTime(rangeStart);
         }}
         onPause={() => setIsPlaying(false)}
         onPlay={() => setIsPlaying(true)}
@@ -239,28 +239,37 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
             )}
           </div>
           <span className="font-mono tabular-nums opacity-75 shrink-0">
-            {formatDuration(Math.max(0, currentTime - rangeStart))} / {formatDuration(span)}
+            {formatDuration(Math.max(0, Math.min(span, currentTime - rangeStart)))} / {formatDuration(span)}
           </span>
         </div>
 
         {error ? (
-          <div className="text-xs text-red-300 dark:text-red-700 mt-1">{error}</div>
+          <div className="text-xs text-red-500 dark:text-red-400 mt-1">{error}</div>
         ) : (
-          <div
-            className="mt-2 h-1.5 w-full rounded-full bg-black/[0.1] dark:bg-white/[0.16] overflow-hidden cursor-pointer"
-            onClick={(e) => {
-              const audio = audioRef.current;
-              if (!audio) return;
-              const rect = e.currentTarget.getBoundingClientRect();
-              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-              const nextTime = rangeStart + ratio * span;
-              audio.currentTime = nextTime;
-              setCurrentTime(nextTime);
-            }}
-          >
-            <div
-              className="h-full bg-[#007AFF] dark:bg-[#0A84FF] transition-all duration-100"
-              style={{ width: `${progressPct}%` }}
+          <div className="relative mt-2 flex items-center h-4">
+            <div className="h-1.5 w-full rounded-full bg-black/[0.1] dark:bg-white/[0.16] overflow-hidden">
+              <div
+                className="h-full bg-[#007AFF] dark:bg-[#0A84FF] transition-all duration-75"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={span}
+              step={0.1}
+              value={Math.max(0, Math.min(span, currentTime - rangeStart))}
+              aria-label="Spoel door audiofragment"
+              onChange={(e) => {
+                const audio = audioRef.current;
+                const rel = Number(e.target.value);
+                const nextTime = rangeStart + (Number.isFinite(rel) ? rel : 0);
+                if (audio) {
+                  audio.currentTime = nextTime;
+                }
+                setCurrentTime(nextTime);
+              }}
+              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
             />
           </div>
         )}

@@ -59,6 +59,7 @@ class RecordingForegroundService : Service() {
     private lateinit var audioDevices: AudioDeviceHelper
     private lateinit var callMonitor: PhoneCallMonitor
     private var recorder: MediaRecorder? = null
+    private var dualRecorder: DualMicM4aRecorder? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var timerJob: Job? = null
     private var meterJob: Job? = null
@@ -163,11 +164,6 @@ class RecordingForegroundService : Service() {
         acquireWakeLock()
         totalElapsedSeconds = 0L
 
-        val started = startNewChunk()
-        if (!started) {
-            return
-        }
-
         val selectedMic = runCatching {
             audioDevices.startMonitoring(archive.micMode)
         }.getOrElse {
@@ -177,7 +173,20 @@ class RecordingForegroundService : Service() {
             activeMicLabel = selectedMic.label,
             activeMicIsHeadset = selectedMic.isHeadset
         )
-        updateSnapshot(RecorderRunState.RECORDING, "Opname actief — veilig in broekzak")
+
+        val started = startNewChunk()
+        if (!started) {
+            return
+        }
+
+        val initialStatus = if (dualRecorder != null) {
+            "Opname actief (Combi: telefoon + headset)"
+        } else if (archive.micMode == "dual") {
+            "Opname actief (teruggevallen op 1 microfoon)"
+        } else {
+            "Opname actief — veilig in broekzak"
+        }
+        updateSnapshot(RecorderRunState.RECORDING, initialStatus)
         runCatching { callMonitor.start() }
         refreshLocationAsync()
         startLocationLoop()
@@ -190,6 +199,7 @@ class RecordingForegroundService : Service() {
         if (_snapshot.value.runState != RecorderRunState.RECORDING) return
         callResumeJob?.cancel()
         pausedByCall = true
+        runCatching { dualRecorder?.pause() }
         runCatching { recorder?.pause() }
         resetMeter()
         val label = when (direction) {
@@ -289,6 +299,45 @@ class RecordingForegroundService : Service() {
         val outFile = archive.getAudioFile(fileName)
         runCatching { outFile.parentFile?.mkdirs() }
 
+        if (archive.micMode == "dual") {
+            val pair = audioDevices.resolveDualMics()
+            if (pair.hasBoth && pair.builtIn != null && pair.headset != null) {
+                val candidate = DualMicM4aRecorder(
+                    outputFile = outFile,
+                    primaryDevice = pair.builtIn,
+                    secondaryDevice = pair.headset,
+                    primaryLabel = pair.builtInLabel,
+                    secondaryLabel = pair.headsetLabel,
+                    onStatusUpdate = { bothActive, label ->
+                        _snapshot.value = _snapshot.value.copy(
+                            activeMicLabel = label,
+                            activeMicIsHeadset = bothActive
+                        )
+                    }
+                )
+                val res = candidate.start()
+                if (res.started) {
+                    dualRecorder = candidate
+                    recorder = null
+                    activeFile = outFile
+                    activeStartMs = nowMs
+                    activeHourKey = hourKey
+                    activeChunkSeconds = 0L
+                    activeChunkLocation = activeLocation
+                    _snapshot.value = _snapshot.value.copy(
+                        activeMicLabel = res.detail,
+                        activeMicIsHeadset = true
+                    )
+                    return true
+                } else {
+                    runCatching { if (outFile.exists() && outFile.length() == 0L) outFile.delete() }
+                    _snapshot.value = _snapshot.value.copy(
+                        activeMicLabel = "${pair.headsetLabel.ifBlank { pair.builtInLabel }} (1 mic actief)"
+                    )
+                }
+            }
+        }
+
         val profiles = listOf(
             RecorderProfile(MediaRecorder.AudioSource.MIC, 16_000, 32_000, resetAudioModeFirst = false),
             RecorderProfile(MediaRecorder.AudioSource.MIC, 44_100, 64_000, resetAudioModeFirst = true),
@@ -313,6 +362,7 @@ class RecordingForegroundService : Service() {
                     start()
                 }
                 recorder = mr
+                dualRecorder = null
                 activeFile = outFile
                 activeStartMs = nowMs
                 activeHourKey = hourKey
@@ -339,6 +389,8 @@ class RecordingForegroundService : Service() {
         callResumeJob?.cancel()
         pausedByCall = false
         runCatching { callMonitor.stop() }
+        runCatching { dualRecorder?.stopAndRelease() }
+        dualRecorder = null
         runCatching { recorder?.release() }
         recorder = null
         activeFile = null
@@ -359,6 +411,12 @@ class RecordingForegroundService : Service() {
         val hourKey = activeHourKey
         val chunkLoc = if (activeChunkLocation.label.isNotBlank()) activeChunkLocation else activeLocation
         activeFile = null
+
+        val activeDual = dualRecorder
+        dualRecorder = null
+        if (activeDual != null) {
+            runCatching { activeDual.stopAndRelease() }
+        }
 
         runCatching {
             recorder?.stop()
@@ -418,6 +476,7 @@ class RecordingForegroundService : Service() {
         if (_snapshot.value.runState != RecorderRunState.RECORDING) return
         pausedByCall = false
         callResumeJob?.cancel()
+        runCatching { dualRecorder?.pause() }
         runCatching { recorder?.pause() }
         resetMeter()
         updateSnapshot(RecorderRunState.PAUSED, "Opname gepauzeerd")
@@ -427,6 +486,14 @@ class RecordingForegroundService : Service() {
     private fun resumeRecording(statusMessage: String = "Opname hervat") {
         if (_snapshot.value.runState != RecorderRunState.PAUSED) return
         pausedByCall = false
+        val activeDual = dualRecorder
+        if (activeDual != null) {
+            runCatching { activeDual.resume() }
+            updateSnapshot(RecorderRunState.RECORDING, statusMessage)
+            startMeterLoop()
+            refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
+            return
+        }
         val resumed = runCatching { recorder?.resume() }.isSuccess
         if (!resumed) {
             if (startNewChunk()) {
@@ -494,7 +561,9 @@ class RecordingForegroundService : Service() {
                 if (_snapshot.value.runState != RecorderRunState.RECORDING) {
                     continue
                 }
-                val rawAmp = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
+                val rawAmp = runCatching {
+                    dualRecorder?.maxAmplitude ?: recorder?.maxAmplitude ?: 0
+                }.getOrDefault(0)
                 // Perceptual curve (sqrt) makes soft speech clearly visible while keeping loud peaks distinct
                 val norm = (kotlin.math.sqrt((rawAmp.coerceIn(0, 28_000) / 28_000.0))).toFloat().coerceIn(0f, 1f)
                 val barVal = norm.coerceAtLeast(0.08f)

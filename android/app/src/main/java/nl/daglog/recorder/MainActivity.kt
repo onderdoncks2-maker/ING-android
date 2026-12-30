@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -41,6 +42,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -93,6 +96,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -134,10 +139,12 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 
 private val BgCanvas = Color(0xFF000000)
 private val SurfaceCard = Color(0xB81C1C1E)
@@ -218,6 +225,18 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+private data class ActiveAudioPlayback(
+    val entry: TranscriptEntry,
+    val speakerName: String,
+    val rangeStartMs: Int,
+    val rangeEndMs: Int,
+    val clipDurationMs: Int,
+    val currentPosMs: Int,
+    val isPlaying: Boolean,
+    val isLoading: Boolean = false,
+    val error: String? = null
+)
+
 @Composable
 private fun DaglogScreen(archive: LocalArchive) {
     val context = LocalContext.current
@@ -228,7 +247,10 @@ private fun DaglogScreen(archive: LocalArchive) {
     var segments by remember { mutableStateOf(archive.loadSegments()) }
     var speakers by remember { mutableStateOf(archive.loadSpeakers()) }
     var searchQuery by remember { mutableStateOf("") }
-    var playingEntryId by remember { mutableStateOf<String?>(null) }
+    var activePlayback by remember { mutableStateOf<ActiveAudioPlayback?>(null) }
+    var isScrubbingAudio by remember { mutableStateOf(false) }
+    var scrubTargetPosMs by remember { mutableIntStateOf(0) }
+    var playbackToken by remember { mutableIntStateOf(0) }
     var pinEnabled by remember { mutableStateOf(PinStore.hasPin(context)) }
     var isLocked by remember { mutableStateOf(PinStore.hasPin(context)) }
     var pinModalMode by remember { mutableStateOf<PinMode?>(null) }
@@ -251,7 +273,6 @@ private fun DaglogScreen(archive: LocalArchive) {
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
-    var stopPlaybackRunnable by remember { mutableStateOf<Runnable?>(null) }
 
     fun refreshHeaderLocation() {
         if (!LocationHelper.hasLocationPermission(context)) return
@@ -383,48 +404,237 @@ private fun DaglogScreen(archive: LocalArchive) {
     }
 
     fun stopPlayback() {
-        stopPlaybackRunnable?.let { mainHandler.removeCallbacks(it) }
-        stopPlaybackRunnable = null
+        playbackToken++
+        isScrubbingAudio = false
         runCatching {
-            mediaPlayer?.stop()
+            mediaPlayer?.setOnPreparedListener(null)
+            mediaPlayer?.setOnSeekCompleteListener(null)
+            mediaPlayer?.setOnCompletionListener(null)
+            mediaPlayer?.setOnErrorListener(null)
+            if (mediaPlayer?.isPlaying == true) {
+                mediaPlayer?.stop()
+            }
             mediaPlayer?.release()
         }
         mediaPlayer = null
-        playingEntryId = null
+        activePlayback = null
+    }
+
+    fun togglePlaybackPause() {
+        val current = activePlayback ?: return
+        val mp = mediaPlayer ?: return
+        if (current.isLoading) return
+        if (current.isPlaying) {
+            runCatching {
+                if (mp.isPlaying) mp.pause()
+            }
+            val pos = runCatching { mp.currentPosition }.getOrDefault(current.currentPosMs)
+            activePlayback = current.copy(
+                isPlaying = false,
+                currentPosMs = pos.coerceIn(current.rangeStartMs, current.rangeEndMs)
+            )
+        } else {
+            val curPos = current.currentPosMs
+            val resumeTarget = if (curPos >= current.rangeEndMs - 250 || curPos < current.rangeStartMs) {
+                current.rangeStartMs
+            } else {
+                curPos
+            }
+            val token = playbackToken
+            runCatching {
+                val playerPos = runCatching { mp.currentPosition }.getOrDefault(resumeTarget)
+                if (kotlin.math.abs(playerPos - resumeTarget) > 250) {
+                    mp.setOnSeekCompleteListener { player ->
+                        if (playbackToken == token) {
+                            runCatching { player.start() }
+                            activePlayback = activePlayback?.copy(
+                                isPlaying = true,
+                                currentPosMs = resumeTarget,
+                                error = null
+                            )
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        mp.seekTo(resumeTarget.toLong(), MediaPlayer.SEEK_CLOSEST)
+                    } else {
+                        mp.seekTo(resumeTarget)
+                    }
+                } else {
+                    mp.start()
+                    activePlayback = current.copy(
+                        isPlaying = true,
+                        currentPosMs = resumeTarget,
+                        error = null
+                    )
+                }
+            }.onFailure { err ->
+                activePlayback = current.copy(
+                    isPlaying = false,
+                    error = "Kon weergave niet hervatten: ${err.message ?: "onbekend"}"
+                )
+            }
+        }
+    }
+
+    fun seekPlaybackTo(targetAbsMs: Int) {
+        val current = activePlayback ?: return
+        val mp = mediaPlayer ?: return
+        val clamped = targetAbsMs.coerceIn(current.rangeStartMs, current.rangeEndMs)
+        val shouldPlay = current.isPlaying
+        val token = playbackToken
+        activePlayback = current.copy(currentPosMs = clamped, error = null)
+        runCatching {
+            mp.setOnSeekCompleteListener { player ->
+                if (playbackToken == token && shouldPlay && !player.isPlaying) {
+                    runCatching { player.start() }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                mp.seekTo(clamped.toLong(), MediaPlayer.SEEK_CLOSEST)
+            } else {
+                mp.seekTo(clamped)
+            }
+        }
     }
 
     fun playEntry(entry: TranscriptEntry) {
-        if (playingEntryId == entry.id) {
-            stopPlayback()
+        val existing = activePlayback
+        if (existing != null && existing.entry.id == entry.id && mediaPlayer != null && existing.error == null) {
+            togglePlaybackPause()
             return
         }
+
         stopPlayback()
+        if (!archive.hasPlayableAudio(entry.clipFileName)) {
+            Toast.makeText(
+                context,
+                "Geen audiobestand beschikbaar voor dit fragment.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         val file = archive.getAudioFile(entry.clipFileName)
-        if (!file.exists()) return
+        val speakerLabel = speakers.find { it.id == entry.speakerId }?.name ?: entry.speakerId
+        val initialStartMs = (entry.offsetStartSec * 1000).toInt().coerceAtLeast(0)
+        val initialEndMs = if (entry.offsetEndSec > entry.offsetStartSec + 0.5) {
+            (entry.offsetEndSec * 1000).toInt()
+        } else {
+            initialStartMs + 5_000
+        }
+
+        val token = ++playbackToken
+        activePlayback = ActiveAudioPlayback(
+            entry = entry,
+            speakerName = speakerLabel,
+            rangeStartMs = initialStartMs,
+            rangeEndMs = initialEndMs.coerceAtLeast(initialStartMs + 1_000),
+            clipDurationMs = initialEndMs.coerceAtLeast(initialStartMs + 1_000),
+            currentPosMs = initialStartMs,
+            isPlaying = false,
+            isLoading = true
+        )
 
         runCatching {
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                setDataSource(file.absolutePath)
-                prepare()
-                val startMs = (entry.offsetStartSec * 1000).toInt().coerceIn(0, (duration - 300).coerceAtLeast(0))
-                seekTo(startMs)
-                start()
-            }
+            val mp = MediaPlayer()
             mediaPlayer = mp
-            playingEntryId = entry.id
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            FileInputStream(file).use { fis ->
+                mp.setDataSource(fis.fd)
+            }
+            mp.setOnErrorListener { _, what, extra ->
+                if (playbackToken == token) {
+                    runCatching {
+                        mp.reset()
+                        mp.release()
+                    }
+                    mediaPlayer = null
+                    activePlayback = activePlayback?.copy(
+                        isPlaying = false,
+                        isLoading = false,
+                        error = "Kon audio niet afspelen (code $what/$extra)"
+                    )
+                }
+                true
+            }
+            mp.setOnCompletionListener {
+                if (playbackToken == token) {
+                    val cur = activePlayback
+                    if (cur != null) {
+                        activePlayback = cur.copy(
+                            isPlaying = false,
+                            isLoading = false,
+                            currentPosMs = cur.rangeStartMs
+                        )
+                    }
+                }
+            }
+            mp.setOnPreparedListener { prepared ->
+                if (playbackToken != token) {
+                    runCatching { prepared.release() }
+                    return@setOnPreparedListener
+                }
+                val rawDur = prepared.duration
+                val clipDurMs = if (rawDur > 0) {
+                    rawDur
+                } else {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(file.absolutePath)
+                        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull()
+                    } catch (_: Exception) {
+                        null
+                    } finally {
+                        runCatching { retriever.release() }
+                    }?.takeIf { it > 0 } ?: initialEndMs.coerceAtLeast(5_000)
+                }
+                val safeClipDur = clipDurMs.coerceAtLeast(1_000)
+                val safeStart = (entry.offsetStartSec * 1000).toInt()
+                    .coerceIn(0, (safeClipDur - 400).coerceAtLeast(0))
+                val safeEnd = if (entry.offsetEndSec > entry.offsetStartSec + 0.5) {
+                    (entry.offsetEndSec * 1000).toInt()
+                        .coerceIn((safeStart + 1_000).coerceAtMost(safeClipDur), safeClipDur)
+                } else {
+                    safeClipDur
+                }
+                activePlayback = activePlayback?.copy(
+                    rangeStartMs = safeStart,
+                    rangeEndMs = safeEnd,
+                    clipDurationMs = safeClipDur,
+                    currentPosMs = safeStart,
+                    isLoading = false
+                )
 
-            val spanMs = (((entry.offsetEndSec - entry.offsetStartSec).coerceAtLeast(2.0)) * 1000).toLong() + 350L
-            val stopTask = Runnable { stopPlayback() }
-            stopPlaybackRunnable = stopTask
-            mainHandler.postDelayed(stopTask, spanMs)
-
-            mp.setOnCompletionListener { stopPlayback() }
+                if (safeStart > 0) {
+                    prepared.setOnSeekCompleteListener { player ->
+                        if (playbackToken == token) {
+                            runCatching { player.start() }
+                            activePlayback = activePlayback?.copy(
+                                isPlaying = true,
+                                isLoading = false,
+                                currentPosMs = safeStart
+                            )
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        prepared.seekTo(safeStart.toLong(), MediaPlayer.SEEK_CLOSEST)
+                    } else {
+                        prepared.seekTo(safeStart)
+                    }
+                } else {
+                    runCatching { prepared.start() }
+                    activePlayback = activePlayback?.copy(
+                        isPlaying = true,
+                        isLoading = false,
+                        currentPosMs = 0
+                    )
+                }
+            }
+            mp.prepareAsync()
         }.onFailure { err ->
             stopPlayback()
             Toast.makeText(
@@ -432,6 +642,34 @@ private fun DaglogScreen(archive: LocalArchive) {
                 "Kon audiofragment niet afspelen: ${err.message ?: "onbekend"}",
                 Toast.LENGTH_SHORT
             ).show()
+        }
+    }
+
+    LaunchedEffect(activePlayback?.entry?.id, activePlayback?.isPlaying) {
+        while (true) {
+            val cur = activePlayback ?: break
+            if (!cur.isPlaying) break
+            val mp = mediaPlayer ?: break
+            if (!isScrubbingAudio) {
+                val pos = runCatching {
+                    if (mp.isPlaying) mp.currentPosition else cur.currentPosMs
+                }.getOrDefault(cur.currentPosMs)
+                if (pos >= cur.rangeEndMs + 150) {
+                    runCatching {
+                        if (mp.isPlaying) mp.pause()
+                    }
+                    activePlayback = cur.copy(
+                        isPlaying = false,
+                        currentPosMs = cur.rangeEndMs
+                    )
+                    break
+                } else {
+                    activePlayback = cur.copy(
+                        currentPosMs = pos.coerceIn(cur.rangeStartMs, cur.rangeEndMs)
+                    )
+                }
+            }
+            delay(90L)
         }
     }
 
@@ -581,41 +819,61 @@ private fun DaglogScreen(archive: LocalArchive) {
     Scaffold(
         containerColor = Color.Transparent,
         bottomBar = {
-            Surface(
-                color = Color(0xD81C1C1E),
-                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-                border = BorderStroke(1.dp, GlassBorder)
-            ) {
-                NavigationBar(containerColor = Color.Transparent) {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        colors = navColors,
-                        icon = { Icon(Icons.Default.Mic, contentDescription = "Opnemen") },
-                        label = { Text("Opnemen") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = {
-                            segments = archive.loadSegments()
-                            speakers = archive.loadSpeakers()
-                            selectedTab = 1
+            Column(modifier = Modifier.fillMaxWidth()) {
+                activePlayback?.let { pb ->
+                    AudioPlaybackBar(
+                        playback = pb,
+                        isScrubbing = isScrubbingAudio,
+                        scrubTargetPosMs = scrubTargetPosMs,
+                        onTogglePlayPause = { togglePlaybackPause() },
+                        onScrubChange = { relMs ->
+                            isScrubbingAudio = true
+                            scrubTargetPosMs = (pb.rangeStartMs + relMs.toInt()).coerceIn(pb.rangeStartMs, pb.rangeEndMs)
                         },
-                        colors = navColors,
-                        icon = { Icon(Icons.Default.FormatListBulleted, contentDescription = "Tijdlijn") },
-                        label = { Text("Tijdlijn") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = {
-                            segments = archive.loadSegments()
-                            speakers = archive.loadSpeakers()
-                            selectedTab = 2
+                        onScrubFinished = {
+                            val target = scrubTargetPosMs
+                            isScrubbingAudio = false
+                            seekPlaybackTo(target)
                         },
-                        colors = navColors,
-                        icon = { Icon(Icons.Default.People, contentDescription = "Sprekers") },
-                        label = { Text("Sprekers") }
+                        onClose = { stopPlayback() }
                     )
+                }
+                Surface(
+                    color = Color(0xD81C1C1E),
+                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                    border = BorderStroke(1.dp, GlassBorder)
+                ) {
+                    NavigationBar(containerColor = Color.Transparent) {
+                        NavigationBarItem(
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            colors = navColors,
+                            icon = { Icon(Icons.Default.Mic, contentDescription = "Opnemen") },
+                            label = { Text("Opnemen") }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 1,
+                            onClick = {
+                                segments = archive.loadSegments()
+                                speakers = archive.loadSpeakers()
+                                selectedTab = 1
+                            },
+                            colors = navColors,
+                            icon = { Icon(Icons.Default.FormatListBulleted, contentDescription = "Tijdlijn") },
+                            label = { Text("Tijdlijn") }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 2,
+                            onClick = {
+                                segments = archive.loadSegments()
+                                speakers = archive.loadSpeakers()
+                                selectedTab = 2
+                            },
+                            colors = navColors,
+                            icon = { Icon(Icons.Default.People, contentDescription = "Sprekers") },
+                            label = { Text("Sprekers") }
+                        )
+                    }
                 }
             }
         }
@@ -717,11 +975,46 @@ private fun DaglogScreen(archive: LocalArchive) {
                     speakers = speakers,
                     searchQuery = searchQuery,
                     onSearchChange = { searchQuery = it },
-                    playingEntryId = playingEntryId,
+                    activePlaybackEntryId = activePlayback?.entry?.id,
+                    isPlaybackPlaying = activePlayback?.isPlaying == true,
                     archive = archive,
                     linkedBackupFolder = linkedBackupFolder,
                     onLinkBackupFolder = { openBackupFolderPicker() },
-                    onPlayEntry = { playEntry(it) }
+                    onPlayEntry = { playEntry(it) },
+                    onRenameOrMergeSpeaker = { speakerId, newName ->
+                        val msg = archive.renameOrMergeSpeaker(speakerId, newName)
+                        speakers = archive.loadSpeakers()
+                        segments = archive.loadSegments()
+                        activePlayback?.let { pb ->
+                            val updatedEntry = segments.find { it.id == pb.entry.id }
+                            val updatedName = speakers.find { it.id == (updatedEntry?.speakerId ?: pb.entry.speakerId) }?.name
+                            if (updatedName != null) {
+                                activePlayback = pb.copy(
+                                    entry = updatedEntry ?: pb.entry,
+                                    speakerName = updatedName
+                                )
+                            }
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    },
+                    onReassignSegmentSpeaker = { segmentId, targetName, explicitTargetId ->
+                        val msg = archive.reassignSegmentSpeaker(segmentId, targetName, explicitTargetId)
+                        speakers = archive.loadSpeakers()
+                        segments = archive.loadSegments()
+                        activePlayback?.let { pb ->
+                            if (pb.entry.id == segmentId) {
+                                val updatedEntry = segments.find { it.id == segmentId }
+                                val updatedName = speakers.find { it.id == (updatedEntry?.speakerId ?: pb.entry.speakerId) }?.name
+                                if (updatedName != null) {
+                                    activePlayback = pb.copy(
+                                        entry = updatedEntry ?: pb.entry,
+                                        speakerName = updatedName
+                                    )
+                                }
+                            }
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
                 )
 
                 2 -> SpeakersTab(
@@ -729,8 +1022,9 @@ private fun DaglogScreen(archive: LocalArchive) {
                     speakers = speakers,
                     segments = segments,
                     onRename = { id, newName ->
-                        archive.renameSpeaker(id, newName)
+                        archive.renameOrMergeSpeaker(id, newName)
                         speakers = archive.loadSpeakers()
+                        segments = archive.loadSegments()
                     },
                     onMerge = { sourceId, targetId ->
                         archive.mergeSpeakers(sourceId, targetId)
@@ -1503,15 +1797,15 @@ private fun RecordTab(
                         color = InkLight
                     )
                     Text(
-                        text = "Bij automatisch kiest Mike Drop de beste aangesloten microfoon.",
+                        text = "Auto kiest de beste mic. Combi (experimenteel) probeert telefoon + headset tegelijk te mixen en valt automatisch terug op 1 mic als Android dit blokkeert.",
                         fontSize = 11.sp,
                         color = MutedZinc
                     )
-                    val micOptions = listOf("auto", "headset", "builtin")
+                    val micOptions = listOf("auto", "headset", "builtin", "dual")
                     val normalizedMicMode = if (micMode == "device") "builtin" else micMode
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         micOptions.forEach { id ->
                             val selected = normalizedMicMode == id
@@ -1534,7 +1828,7 @@ private fun RecordTab(
                                     when (id) {
                                         "auto" -> Text(
                                             text = "Auto",
-                                            fontSize = 12.sp,
+                                            fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = if (selected) Color.White else MutedZinc
                                         )
@@ -1544,11 +1838,17 @@ private fun RecordTab(
                                             tint = if (selected) Color.White else MutedZinc,
                                             modifier = Modifier.size(18.dp)
                                         )
-                                        else -> Icon(
+                                        "builtin" -> Icon(
                                             imageVector = Icons.Default.Smartphone,
                                             contentDescription = "Telefoon",
                                             tint = if (selected) Color.White else MutedZinc,
                                             modifier = Modifier.size(18.dp)
+                                        )
+                                        else -> Text(
+                                            text = "Combi",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (selected) Color.White else MutedZinc
                                         )
                                     }
                                 }
@@ -1800,13 +2100,17 @@ private fun TimelineTab(
     speakers: List<SpeakerInfo>,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
-    playingEntryId: String?,
+    activePlaybackEntryId: String?,
+    isPlaybackPlaying: Boolean,
     archive: LocalArchive,
     linkedBackupFolder: String,
     onLinkBackupFolder: () -> Unit,
-    onPlayEntry: (TranscriptEntry) -> Unit
+    onPlayEntry: (TranscriptEntry) -> Unit,
+    onRenameOrMergeSpeaker: (speakerId: String, newName: String) -> Unit,
+    onReassignSegmentSpeaker: (segmentId: String, targetName: String, explicitTargetId: String?) -> Unit
 ) {
     val speakerMap = remember(speakers) { speakers.associateBy { it.id } }
+    var editingSpeakerEntry by remember { mutableStateOf<TranscriptEntry?>(null) }
     val filtered = remember(segments, searchQuery, speakerMap, speakers) {
         val terms = extractSearchTerms(searchQuery)
         if (terms.isEmpty()) segments
@@ -1866,9 +2170,11 @@ private fun TimelineTab(
 
     val groupedByHour = remember(filtered) {
         filtered
-            .sortedBy { it.startTimeIso }
-            .groupBy { it.hourKey }
+            .groupBy { LocalArchive.canonicalHourKey(it) }
             .toSortedMap(compareByDescending { it })
+            .mapValues { (_, items) ->
+                items.sortedWith(LocalArchive.segmentChronologicalComparator)
+            }
     }
 
     OutlinedTextField(
@@ -1960,10 +2266,11 @@ private fun TimelineTab(
                     modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
                 )
             }
-            items(entries, key = { it.id }) { entry ->
+            itemsIndexed(entries, key = { idx, item -> "${hourKey}_${idx}_${item.id}" }) { _, entry ->
                 val sp = speakerMap[entry.speakerId]
-                val hasAudio = archive.getAudioFile(entry.clipFileName).exists()
-                val isPlaying = playingEntryId == entry.id
+                val hasAudio = archive.hasPlayableAudio(entry.clipFileName)
+                val isCurrentAudio = activePlaybackEntryId == entry.id
+                val isPlaying = isCurrentAudio && isPlaybackPlaying
 
                 TimelineFlipCard(
                     entry = entry,
@@ -1971,8 +2278,348 @@ private fun TimelineTab(
                     avatarFile = sp?.let { archive.getAvatarFile(it.avatarFileName) },
                     searchQuery = searchQuery,
                     hasAudio = hasAudio,
+                    isCurrentAudio = isCurrentAudio,
                     isPlaying = isPlaying,
-                    onPlayEntry = { onPlayEntry(entry) }
+                    onPlayEntry = { onPlayEntry(entry) },
+                    onEditSpeaker = { editingSpeakerEntry = entry }
+                )
+            }
+        }
+    }
+
+    editingSpeakerEntry?.let { targetEntry ->
+        val currentSpeaker = speakerMap[targetEntry.speakerId]
+        val currentName = currentSpeaker?.name ?: targetEntry.speakerId
+        val speakerSegmentCount = remember(segments, targetEntry.speakerId) {
+            segments.count { it.speakerId == targetEntry.speakerId }
+        }
+        val otherSpeakers = remember(speakers, targetEntry.speakerId) {
+            speakers.filter { it.id != targetEntry.speakerId }
+        }
+        var draftName by remember(targetEntry.id, currentName) { mutableStateOf(currentName) }
+        var selectedExistingId by remember(targetEntry.id) { mutableStateOf<String?>(null) }
+        var applyToAll by remember(targetEntry.id) { mutableStateOf(true) }
+
+        val trimmedDraft = draftName.trim()
+        val matchedOther = otherSpeakers.find {
+            (selectedExistingId != null && it.id == selectedExistingId && it.name.equals(trimmedDraft, ignoreCase = true)) ||
+                it.name.equals(trimmedDraft, ignoreCase = true)
+        }
+
+        AlertDialog(
+            onDismissRequest = { editingSpeakerEntry = null },
+            containerColor = DialogSurface,
+            shape = RoundedCornerShape(26.dp),
+            title = {
+                Text(
+                    text = "Spreker aanpassen",
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkLight
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "Huidige spreker: $currentName ($speakerSegmentCount ${if (speakerSegmentCount == 1) "fragment" else "fragmenten"})",
+                        fontSize = 12.sp,
+                        color = MutedZinc
+                    )
+
+                    OutlinedTextField(
+                        value = draftName,
+                        onValueChange = {
+                            draftName = it
+                            selectedExistingId = null
+                        },
+                        singleLine = true,
+                        label = { Text("Naam van spreker") },
+                        placeholder = { Text("bv. Stijn, Brecht...", color = MutedZinc) },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AccentBlue,
+                            unfocusedBorderColor = GlassBorder,
+                            focusedContainerColor = SurfaceInset,
+                            unfocusedContainerColor = SurfaceInset,
+                            focusedTextColor = InkLight,
+                            unfocusedTextColor = InkLight,
+                            cursorColor = AccentBlue
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (otherSpeakers.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Of kies een bekende spreker:",
+                                fontSize = 11.sp,
+                                color = MutedZinc
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                otherSpeakers.forEach { sp ->
+                                    val isChosen = matchedOther?.id == sp.id
+                                    Surface(
+                                        onClick = {
+                                            draftName = sp.name
+                                            selectedExistingId = sp.id
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isChosen) AccentBlue else SurfaceInset,
+                                        border = if (isChosen) null else GlassStroke
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isChosen) Color.White else Color(sp.colorHex))
+                                            )
+                                            Text(
+                                                text = sp.name,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isChosen) Color.White else InkLight
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Wat moet Mike Drop aanpassen?",
+                            fontSize = 11.sp,
+                            color = MutedZinc
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Surface(
+                                onClick = { applyToAll = true },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (applyToAll) AccentBlue else SurfaceInset,
+                                border = if (applyToAll) null else GlassStroke,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp)
+                                ) {
+                                    Text(
+                                        text = "Alles van spreker",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (applyToAll) Color.White else InkLight,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = { applyToAll = false },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (!applyToAll) AccentBlue else SurfaceInset,
+                                border = if (!applyToAll) null else GlassStroke,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp)
+                                ) {
+                                    Text(
+                                        text = "Alleen dit blok",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (!applyToAll) Color.White else InkLight,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+
+                        val hintText = when {
+                            trimmedDraft.isEmpty() -> "Vul een naam in om op te slaan."
+                            applyToAll && matchedOther != null ->
+                                "Voegt alle $speakerSegmentCount fragmenten van '$currentName' samen met bestaande spreker '${matchedOther.name}' (incl. scripten & herkenning)."
+                            applyToAll ->
+                                "Past alle $speakerSegmentCount fragmenten van '$currentName', de scripten én toekomstige herkenning aan naar '$trimmedDraft'."
+                            matchedOther != null ->
+                                "Koppelt alleen dit fragment aan bestaande spreker '${matchedOther.name}'."
+                            else ->
+                                "Koppelt alleen dit fragment aan '$trimmedDraft'."
+                        }
+                        Text(
+                            text = hintText,
+                            fontSize = 11.sp,
+                            color = MutedZinc
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = trimmedDraft.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = Color.White),
+                    onClick = {
+                        if (applyToAll) {
+                            onRenameOrMergeSpeaker(targetEntry.speakerId, trimmedDraft)
+                        } else {
+                            onReassignSegmentSpeaker(targetEntry.id, trimmedDraft, matchedOther?.id)
+                        }
+                        editingSpeakerEntry = null
+                    }
+                ) {
+                    Text("Opslaan")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingSpeakerEntry = null }) {
+                    Text("Annuleer", color = MutedZinc)
+                }
+            }
+        )
+    }
+}
+
+private fun formatPlaybackClock(ms: Int): String {
+    val totalSec = (ms.coerceAtLeast(0) / 1000)
+    val mins = totalSec / 60
+    val secs = totalSec % 60
+    return "%d:%02d".format(mins, secs)
+}
+
+@Composable
+private fun AudioPlaybackBar(
+    playback: ActiveAudioPlayback,
+    isScrubbing: Boolean,
+    scrubTargetPosMs: Int,
+    onTogglePlayPause: () -> Unit,
+    onScrubChange: (Float) -> Unit,
+    onScrubFinished: () -> Unit,
+    onClose: () -> Unit
+) {
+    val spanMs = (playback.rangeEndMs - playback.rangeStartMs).coerceAtLeast(1_000)
+    val activeAbsPos = if (isScrubbing) scrubTargetPosMs else playback.currentPosMs
+    val relMs = (activeAbsPos - playback.rangeStartMs).coerceIn(0, spanMs)
+
+    Surface(
+        color = Color(0xEC1C1C1E),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        border = BorderStroke(1.dp, GlassBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    onClick = onTogglePlayPause,
+                    shape = CircleShape,
+                    color = AccentBlue,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (playback.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (playback.isPlaying) "Pauzeer audio" else "Speel audio af",
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = playback.speakerName,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = InkLight,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (playback.isLoading) {
+                                "Laden..."
+                            } else {
+                                "${formatPlaybackClock(relMs)} / ${formatPlaybackClock(spanMs)}"
+                            },
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = MutedZinc
+                        )
+                    }
+                    if (playback.error != null) {
+                        Text(
+                            text = playback.error,
+                            fontSize = 11.sp,
+                            color = RecordRed,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Text(
+                            text = playback.entry.text,
+                            fontSize = 11.sp,
+                            color = MutedZinc,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Sluit audiospeler",
+                        tint = MutedZinc,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            if (playback.error == null) {
+                Slider(
+                    value = relMs.toFloat(),
+                    onValueChange = onScrubChange,
+                    onValueChangeFinished = onScrubFinished,
+                    valueRange = 0f..spanMs.toFloat(),
+                    enabled = !playback.isLoading,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = AccentBlue,
+                        inactiveTrackColor = TrackColor
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(30.dp)
                 )
             }
         }
@@ -2114,8 +2761,10 @@ private fun TimelineFlipCard(
     avatarFile: File?,
     searchQuery: String,
     hasAudio: Boolean,
+    isCurrentAudio: Boolean,
     isPlaying: Boolean,
-    onPlayEntry: () -> Unit
+    onPlayEntry: () -> Unit,
+    onEditSpeaker: () -> Unit
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current.density
@@ -2304,12 +2953,22 @@ private fun TimelineFlipCard(
                     }
 
                     if (hasAudio) {
-                        IconButton(onClick = onPlayEntry) {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
-                                contentDescription = if (isPlaying) "Stop" else "Luister fragment",
-                                tint = if (isPlaying) AccentBlue else InkLight
-                            )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            onClick = onPlayEntry,
+                            shape = CircleShape,
+                            color = if (isCurrentAudio) AccentBlue else SurfaceInset,
+                            border = if (isCurrentAudio) null else GlassStroke,
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (isPlaying) "Pauzeer fragment" else "Luister fragment",
+                                    tint = if (isCurrentAudio) Color.White else InkLight,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -2350,19 +3009,51 @@ private fun TimelineFlipCard(
                             color = InkLight
                         )
                     }
-                    Surface(
-                        onClick = { isFlipped = false },
-                        shape = RoundedCornerShape(10.dp),
-                        color = SurfaceInset,
-                        border = GlassStroke
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = "Terug",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = InkLight,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
+                        if (!isCall) {
+                            Surface(
+                                onClick = onEditSpeaker,
+                                shape = RoundedCornerShape(10.dp),
+                                color = AccentBlue.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.35f))
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = "Spreker wijzigen",
+                                        tint = AccentBlue,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Text(
+                                        text = "Spreker",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = InkLight
+                                    )
+                                }
+                            }
+                        }
+                        Surface(
+                            onClick = { isFlipped = false },
+                            shape = RoundedCornerShape(10.dp),
+                            color = SurfaceInset,
+                            border = GlassStroke
+                        ) {
+                            Text(
+                                text = "Terug",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = InkLight,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
                     }
                 }
 
@@ -3690,7 +4381,7 @@ private fun FilesAndSettingsTab(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Bij automatisch kiest Mike Drop de beste aangesloten microfoon.",
+                        text = "Auto kiest de beste mic. Combi (experimenteel) probeert telefoon + headset tegelijk te mixen en valt automatisch terug op 1 mic als Android dit blokkeert.",
                         fontSize = 12.sp,
                         color = MutedZinc
                     )
@@ -3698,9 +4389,9 @@ private fun FilesAndSettingsTab(
                     val normalizedSelectedMic = if (selectedMicMode == "device") "builtin" else selectedMicMode
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf("auto", "headset", "builtin").forEach { id ->
+                        listOf("auto", "headset", "builtin", "dual").forEach { id ->
                             val active = normalizedSelectedMic == id
                             Surface(
                                 onClick = {
@@ -3721,7 +4412,7 @@ private fun FilesAndSettingsTab(
                                     when (id) {
                                         "auto" -> Text(
                                             text = "Auto",
-                                            fontSize = 12.sp,
+                                            fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = if (active) Color.White else MutedZinc
                                         )
@@ -3731,11 +4422,17 @@ private fun FilesAndSettingsTab(
                                             tint = if (active) Color.White else MutedZinc,
                                             modifier = Modifier.size(18.dp)
                                         )
-                                        else -> Icon(
+                                        "builtin" -> Icon(
                                             imageVector = Icons.Default.Smartphone,
                                             contentDescription = "Telefoon",
                                             tint = if (active) Color.White else MutedZinc,
                                             modifier = Modifier.size(18.dp)
+                                        )
+                                        else -> Text(
+                                            text = "Combi",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (active) Color.White else MutedZinc
                                         )
                                     }
                                 }

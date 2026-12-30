@@ -795,6 +795,44 @@ export default function App() {
     if (updated) await saveSegment(updated);
   }, []);
 
+  const handleReassignSegmentSpeaker = useCallback(
+    async (segmentId: string, targetName: string, explicitTargetId?: string) => {
+      const cleanName = targetName.trim();
+      const currentSpeakers = speakersRef.current;
+      let target =
+        (explicitTargetId ? currentSpeakers.find((s) => s.id === explicitTargetId) : undefined) ||
+        currentSpeakers.find((s) => s.name.trim().toLowerCase() === cleanName.toLowerCase());
+
+      if (!target) {
+        if (!cleanName) return;
+        target = {
+          id: makeId('speaker'),
+          name: cleanName,
+          color: SPEAKER_PALETTE[currentSpeakers.length % SPEAKER_PALETTE.length],
+          voiceProfile: '',
+          createdAt: new Date().toISOString(),
+        };
+        setSpeakers((prev) => [...prev, target!]);
+        await saveSpeaker(target);
+      }
+
+      const targetId = target.id;
+      let updated: TranscriptSegment | undefined;
+      setSegments((prev) =>
+        prev.map((seg) => {
+          if (seg.id !== segmentId) return seg;
+          updated = { ...seg, speakerId: targetId };
+          return updated;
+        })
+      );
+      if (updated) {
+        await saveSegment(updated);
+        showNotice(`Fragment aangepast naar ${target.name}`);
+      }
+    },
+    [showNotice]
+  );
+
   const handleDeleteSegment = useCallback(async (id: string) => {
     setSegments((prev) => prev.filter((seg) => seg.id !== id));
     setActivePlayback((curr) => (curr?.segmentId === id ? null : curr));
@@ -806,17 +844,88 @@ export default function App() {
     await saveSpeaker(speaker);
   }, []);
 
-  const handleRenameSpeaker = useCallback(async (speakerId: string, newName: string) => {
-    let updated: SpeakerProfile | undefined;
-    setSpeakers((prev) =>
-      prev.map((s) => {
-        if (s.id !== speakerId) return s;
-        updated = { ...s, name: newName };
-        return updated;
-      })
-    );
-    if (updated) await saveSpeaker(updated);
-  }, []);
+  const handleRenameSpeaker = useCallback(
+    async (speakerId: string, newName: string) => {
+      const clean = newName.trim();
+      if (!clean) return;
+      const currentSpeakers = speakersRef.current;
+      const duplicate = currentSpeakers.find(
+        (s) => s.id !== speakerId && s.name.trim().toLowerCase() === clean.toLowerCase()
+      );
+      if (duplicate) {
+        const sourceSpeaker = currentSpeakers.find((s) => s.id === speakerId);
+        let mergedTarget: SpeakerProfile = duplicate;
+        if (sourceSpeaker) {
+          const sCard = sourceSpeaker.infoCard || {};
+          const tCard = duplicate.infoCard || {};
+          const mergeList = (a: string[] = [], b: string[] = []) => {
+            const seen = new Set(a.map((x) => x.trim().toLowerCase()).filter(Boolean));
+            const out = [...a];
+            for (const item of b) {
+              const itemClean = item.trim();
+              if (itemClean && !seen.has(itemClean.toLowerCase())) {
+                seen.add(itemClean.toLowerCase());
+                out.push(itemClean);
+              }
+            }
+            return out;
+          };
+          const mergedChildren = mergeList(tCard.children, sCard.children);
+          const mergedHobbies = mergeList(tCard.hobbies, sCard.hobbies);
+          const mergedNotes = [tCard.notes?.trim(), sCard.notes?.trim()]
+            .filter((n): n is string => Boolean(n))
+            .filter((n, i, arr) => arr.findIndex((x) => x.toLowerCase() === n.toLowerCase()) === i)
+            .join('\n');
+          const combinedCard: SpeakerInfoCard = {
+            ...(tCard.partnerName || sCard.partnerName ? { partnerName: tCard.partnerName || sCard.partnerName } : {}),
+            ...(tCard.address || sCard.address ? { address: tCard.address || sCard.address } : {}),
+            ...(mergedChildren.length > 0 ? { children: mergedChildren } : {}),
+            ...(mergedHobbies.length > 0 ? { hobbies: mergedHobbies } : {}),
+            ...(mergedNotes ? { notes: mergedNotes } : {}),
+          };
+          mergedTarget = {
+            ...duplicate,
+            avatarDataUrl: duplicate.avatarDataUrl || sourceSpeaker.avatarDataUrl,
+            voiceProfile: duplicate.voiceProfile || sourceSpeaker.voiceProfile,
+            infoCard: Object.keys(combinedCard).length > 0 ? combinedCard : duplicate.infoCard,
+          };
+        }
+        const affected: TranscriptSegment[] = [];
+        setSegments((prev) =>
+          prev.map((seg) => {
+            if (seg.speakerId !== speakerId) return seg;
+            const next = { ...seg, speakerId: duplicate.id };
+            affected.push(next);
+            return next;
+          })
+        );
+        setSpeakers((prev) =>
+          prev
+            .filter((s) => s.id !== speakerId)
+            .map((s) => (s.id === duplicate.id ? mergedTarget : s))
+        );
+        if (affected.length > 0) await saveSegments(affected);
+        await saveSpeaker(mergedTarget);
+        await removeSpeaker(speakerId);
+        showNotice(`Alle fragmenten samengevoegd onder ${duplicate.name}`);
+        return;
+      }
+
+      let updated: SpeakerProfile | undefined;
+      setSpeakers((prev) =>
+        prev.map((s) => {
+          if (s.id !== speakerId) return s;
+          updated = { ...s, name: clean };
+          return updated;
+        })
+      );
+      if (updated) {
+        await saveSpeaker(updated);
+        showNotice(`Spreker overal aangepast naar ${clean}`);
+      }
+    },
+    [showNotice]
+  );
 
   const handleMergeSpeakers = useCallback(
     async (sourceId: string, targetId: string) => {
@@ -1227,6 +1336,7 @@ export default function App() {
                 onDeleteSegment={handleDeleteSegment}
                 onRenameSpeaker={handleRenameSpeaker}
                 onChangeSegmentSpeaker={handleChangeSegmentSpeaker}
+                onReassignSegmentSpeaker={handleReassignSegmentSpeaker}
                 onQuickExportTxt={handleQuickExportTxt}
                 onExportHourTxt={handleExportHourTxt}
                 compactTitle
@@ -1254,6 +1364,7 @@ export default function App() {
               onDeleteSegment={handleDeleteSegment}
               onRenameSpeaker={handleRenameSpeaker}
               onChangeSegmentSpeaker={handleChangeSegmentSpeaker}
+              onReassignSegmentSpeaker={handleReassignSegmentSpeaker}
               onQuickExportTxt={handleQuickExportTxt}
               onExportHourTxt={handleExportHourTxt}
             />

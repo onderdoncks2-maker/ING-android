@@ -92,7 +92,7 @@ export interface PendingChunk {
   longitude?: number;
 }
 
-export type MicSelectionMode = 'auto' | 'headset' | 'device';
+export type MicSelectionMode = 'auto' | 'headset' | 'device' | 'dual';
 
 export interface RecorderSettings {
   chunkDurationSec: 30 | 60 | 120 | 300 | 600 | 900;

@@ -47,6 +47,7 @@ interface TimelineViewProps {
   onDeleteSegment: (id: string) => void;
   onRenameSpeaker: (speakerId: string, newName: string) => void;
   onChangeSegmentSpeaker: (segmentId: string, speakerId: string) => void;
+  onReassignSegmentSpeaker: (segmentId: string, targetName: string, explicitTargetId?: string) => void;
   onQuickExportTxt: () => void;
   onExportHourTxt: (dateKey: string, hourKey: string) => void;
   compactTitle?: boolean;
@@ -222,6 +223,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   onDeleteSegment,
   onRenameSpeaker,
   onChangeSegmentSpeaker,
+  onReassignSegmentSpeaker,
   onQuickExportTxt,
   onExportHourTxt,
   compactTitle = false,
@@ -235,6 +237,18 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   const [renamingSpeakerId, setRenamingSpeakerId] = useState<string | null>(null);
   const [draftSpeakerName, setDraftSpeakerName] = useState('');
   const [flippedIds, setFlippedIds] = useState<Set<string>>(() => new Set());
+  const [speakerModalSeg, setSpeakerModalSeg] = useState<TranscriptSegment | null>(null);
+  const [modalDraftName, setModalDraftName] = useState('');
+  const [modalSelectedId, setModalSelectedId] = useState<string | null>(null);
+  const [modalApplyAll, setModalApplyAll] = useState(true);
+
+  const openSpeakerModal = (seg: TranscriptSegment) => {
+    const sp = speakerById.get(seg.speakerId);
+    setSpeakerModalSeg(seg);
+    setModalDraftName(sp?.name || seg.speakerId);
+    setModalSelectedId(null);
+    setModalApplyAll(true);
+  };
 
   const toggleFlip = (id: string) => {
     setFlippedIds((prev) => {
@@ -846,17 +860,31 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                                       : 'Opnamelocatie'}
                                   </span>
                                 </div>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    toggleFlip(seg.id);
-                                  }}
-                                  className="min-h-[32px] inline-flex items-center gap-1 px-2.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-black/[0.1] dark:hover:bg-white/[0.14] cursor-pointer shrink-0"
-                                >
-                                  <RotateCcw className="w-3 h-3" />
-                                  <span>Terug</span>
-                                </button>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openSpeakerModal(seg);
+                                    }}
+                                    title="Wijzig de naam van de spreker zodat Mike Drop alles aanpast"
+                                    className="min-h-[32px] inline-flex items-center gap-1 px-2.5 rounded-lg bg-[#007AFF]/12 dark:bg-[#0A84FF]/18 border border-[#007AFF]/25 dark:border-[#0A84FF]/35 text-xs font-medium text-[#007AFF] dark:text-[#64B5FF] hover:brightness-95 dark:hover:brightness-110 cursor-pointer shrink-0"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    <span>Spreker</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      toggleFlip(seg.id);
+                                    }}
+                                    className="min-h-[32px] inline-flex items-center gap-1 px-2.5 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-black/[0.1] dark:hover:bg-white/[0.14] cursor-pointer shrink-0"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>Terug</span>
+                                  </button>
+                                </div>
                               </div>
 
                               {hasCoords && isFlipped ? (
@@ -922,6 +950,176 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
           })}
         </div>
       )}
+
+      {/* Speaker Correction Modal from Card Back Face */}
+      {speakerModalSeg && (() => {
+        const currentSp = speakerById.get(speakerModalSeg.speakerId);
+        const currentName = currentSp?.name || speakerModalSeg.speakerId;
+        const speakerSegCount = segments.filter((s) => s.speakerId === speakerModalSeg.speakerId).length;
+        const otherSpeakers = speakers.filter((s) => s.id !== speakerModalSeg.speakerId);
+        const trimmed = modalDraftName.trim();
+        const matchedOther = otherSpeakers.find(
+          (s) =>
+            (modalSelectedId && s.id === modalSelectedId && s.name.trim().toLowerCase() === trimmed.toLowerCase()) ||
+            s.name.trim().toLowerCase() === trimmed.toLowerCase()
+        );
+
+        const handleSaveModal = () => {
+          if (!trimmed) return;
+          if (modalApplyAll) {
+            onRenameSpeaker(speakerModalSeg.speakerId, trimmed);
+          } else {
+            onReassignSegmentSpeaker(speakerModalSeg.id, trimmed, matchedOther?.id);
+          }
+          setSpeakerModalSeg(null);
+        };
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4"
+            onClick={() => setSpeakerModalSeg(null)}
+          >
+            <div
+              className="liquid-glass-strong w-full max-w-md rounded-[28px] p-5 space-y-4 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">
+                    Spreker aanpassen
+                  </h3>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    Huidige spreker: {currentName} ({speakerSegCount}{' '}
+                    {speakerSegCount === 1 ? 'fragment' : 'fragmenten'})
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSpeakerModalSeg(null)}
+                  className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-xl text-zinc-500 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] cursor-pointer"
+                  aria-label="Sluiten"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                  Naam van spreker
+                </label>
+                <input
+                  type="text"
+                  value={modalDraftName}
+                  onChange={(e) => {
+                    setModalDraftName(e.target.value);
+                    setModalSelectedId(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleSaveModal();
+                    if (e.key === 'Escape') setSpeakerModalSeg(null);
+                  }}
+                  placeholder="bv. Stijn, Brecht..."
+                  autoFocus
+                  className="w-full min-h-[42px] px-3.5 rounded-xl border border-black/[0.1] dark:border-white/[0.14] bg-white/80 dark:bg-zinc-950/70 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-[#007AFF]/45 dark:focus:ring-[#0A84FF]/55"
+                />
+              </div>
+
+              {otherSpeakers.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Of kies een bekende spreker:
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {otherSpeakers.map((sp) => {
+                      const isChosen = matchedOther?.id === sp.id;
+                      return (
+                        <button
+                          key={sp.id}
+                          type="button"
+                          onClick={() => {
+                            setModalDraftName(sp.name);
+                            setModalSelectedId(sp.id);
+                          }}
+                          className={`min-h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                            isChosen
+                              ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+                              : 'bg-black/[0.05] dark:bg-white/[0.08] text-zinc-800 dark:text-zinc-200 hover:bg-black/[0.1] dark:hover:bg-white/[0.14]'
+                          }`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: isChosen ? '#FFFFFF' : sp.color }}
+                          />
+                          <span>{sp.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Wat moet Mike Drop aanpassen?
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setModalApplyAll(true)}
+                    className={`min-h-[38px] px-3 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
+                      modalApplyAll
+                        ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+                        : 'bg-black/[0.05] dark:bg-white/[0.08] text-zinc-700 dark:text-zinc-200'
+                    }`}
+                  >
+                    Alles van spreker
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setModalApplyAll(false)}
+                    className={`min-h-[38px] px-3 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
+                      !modalApplyAll
+                        ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+                        : 'bg-black/[0.05] dark:bg-white/[0.08] text-zinc-700 dark:text-zinc-200'
+                    }`}
+                  >
+                    Alleen dit blok
+                  </button>
+                </div>
+                <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  {!trimmed
+                    ? 'Vul een naam in om op te slaan.'
+                    : modalApplyAll && matchedOther
+                    ? `Voegt alle ${speakerSegCount} fragmenten van '${currentName}' samen met bestaande spreker '${matchedOther.name}'.`
+                    : modalApplyAll
+                    ? `Past alle ${speakerSegCount} fragmenten van '${currentName}' én het stemprofiel aan naar '${trimmed}'.`
+                    : matchedOther
+                    ? `Koppelt alleen dit fragment aan bestaande spreker '${matchedOther.name}'.`
+                    : `Koppelt alleen dit fragment aan '${trimmed}'.`}
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setSpeakerModalSeg(null)}
+                  className="min-h-[38px] px-3.5 rounded-xl text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer"
+                >
+                  Annuleer
+                </button>
+                <button
+                  type="button"
+                  disabled={!trimmed}
+                  onClick={handleSaveModal}
+                  className="min-h-[38px] px-4 rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] text-white text-xs font-semibold hover:brightness-105 disabled:opacity-40 cursor-pointer"
+                >
+                  Opslaan
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

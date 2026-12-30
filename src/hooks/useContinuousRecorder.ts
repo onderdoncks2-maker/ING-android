@@ -129,6 +129,8 @@ export function useContinuousRecorder({
   const [activeLocationLabel, setActiveLocationLabel] = useState<string>('');
 
   const streamRef = useRef<MediaStream | null>(null);
+  const sourceStreamsRef = useRef<MediaStream[]>([]);
+  const mixerCtxRef = useRef<AudioContext | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const probeRecorderRef = useRef<MediaRecorder | null>(null);
   const probeIntervalRef = useRef<number | null>(null);
@@ -558,6 +560,16 @@ export function useContinuousRecorder({
       audioCtxRef.current = null;
     }
     analyserRef.current = null;
+    if (mixerCtxRef.current) {
+      mixerCtxRef.current.close().catch(() => {});
+      mixerCtxRef.current = null;
+    }
+    if (sourceStreamsRef.current.length > 0) {
+      for (const s of sourceStreamsRef.current) {
+        s.getTracks().forEach((track) => track.stop());
+      }
+      sourceStreamsRef.current = [];
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -624,12 +636,107 @@ export function useContinuousRecorder({
       );
 
       let stream: MediaStream;
+      let resolvedMicLabel = '';
+      let resolvedIsHeadset = false;
       const baseAudioConstraints: MediaTrackConstraints = {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
       };
-      if (chosenMic?.deviceId && chosenMic.deviceId !== 'default') {
+
+      if (settingsRef.current.micMode === 'dual') {
+        const headsetMic = [...existingMics]
+          .filter((m) => m.isHeadset && m.deviceId && m.deviceId !== 'default')
+          .sort((a, b) => b.qualityRank - a.qualityRank)[0];
+        const builtInMic = [...existingMics]
+          .filter((m) => !m.isHeadset && m.deviceId && m.deviceId !== 'default')
+          .sort((a, b) => a.qualityRank - b.qualityRank)[0];
+
+        const distinctTargets = [builtInMic, headsetMic].filter(
+          (m): m is AudioInputOption => Boolean(m)
+        );
+        // If labels/ids weren't exposed before first permission grant, start with default and re-enumerate
+        const primaryStream = distinctTargets[0]
+          ? await navigator.mediaDevices
+              .getUserMedia({
+                audio: { ...baseAudioConstraints, deviceId: { ideal: distinctTargets[0].deviceId } },
+              })
+              .catch(() => navigator.mediaDevices.getUserMedia({ audio: baseAudioConstraints }))
+          : await navigator.mediaDevices.getUserMedia({ audio: baseAudioConstraints });
+
+        const primaryTrack = primaryStream.getAudioTracks()[0];
+        const primaryId = primaryTrack?.getSettings?.().deviceId || distinctTargets[0]?.deviceId || '';
+        const primaryLabel = primaryTrack?.label?.trim() || distinctTargets[0]?.label || 'Microfoon 1';
+
+        const refreshed = await refreshMics();
+        const secondTarget =
+          (headsetMic && headsetMic.deviceId !== primaryId ? headsetMic : undefined) ||
+          refreshed.find(
+            (m) =>
+              m.deviceId &&
+              m.deviceId !== 'default' &&
+              m.deviceId !== 'communications' &&
+              m.deviceId !== primaryId &&
+              m.isHeadset !== rankAudioInput(primaryLabel).isHeadset
+          ) ||
+          refreshed.find(
+            (m) =>
+              m.deviceId &&
+              m.deviceId !== 'default' &&
+              m.deviceId !== 'communications' &&
+              m.deviceId !== primaryId
+          );
+
+        let secondaryStream: MediaStream | null = null;
+        if (secondTarget) {
+          try {
+            secondaryStream = await navigator.mediaDevices.getUserMedia({
+              audio: { ...baseAudioConstraints, deviceId: { exact: secondTarget.deviceId } },
+            });
+          } catch {
+            secondaryStream = null;
+          }
+        }
+
+        if (secondaryStream && secondaryStream.getAudioTracks().length > 0) {
+          try {
+            const AudioContextCtor =
+              window.AudioContext ||
+              (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+            const mixCtx = new AudioContextCtor();
+            const dst = mixCtx.createMediaStreamDestination();
+            const compressor = mixCtx.createDynamicsCompressor();
+            const gain1 = mixCtx.createGain();
+            const gain2 = mixCtx.createGain();
+            gain1.gain.value = 0.78;
+            gain2.gain.value = 0.78;
+
+            mixCtx.createMediaStreamSource(primaryStream).connect(gain1);
+            mixCtx.createMediaStreamSource(secondaryStream).connect(gain2);
+            gain1.connect(compressor);
+            gain2.connect(compressor);
+            compressor.connect(dst);
+
+            mixerCtxRef.current = mixCtx;
+            sourceStreamsRef.current = [primaryStream, secondaryStream];
+            stream = dst.stream;
+            const secLabel = secondaryStream.getAudioTracks()[0]?.label?.trim() || secondTarget?.label || 'Headset';
+            resolvedMicLabel = `Combi: ${primaryLabel} + ${secLabel}`;
+            resolvedIsHeadset = true;
+          } catch {
+            secondaryStream.getTracks().forEach((t) => t.stop());
+            sourceStreamsRef.current = [primaryStream];
+            stream = primaryStream;
+            resolvedMicLabel = `${primaryLabel} (1 mic actief)`;
+            resolvedIsHeadset = rankAudioInput(primaryLabel).isHeadset;
+          }
+        } else {
+          sourceStreamsRef.current = [primaryStream];
+          stream = primaryStream;
+          resolvedMicLabel = `${primaryLabel} (1 mic actief)`;
+          resolvedIsHeadset = rankAudioInput(primaryLabel).isHeadset;
+        }
+      } else if (chosenMic?.deviceId && chosenMic.deviceId !== 'default') {
         try {
           stream = await navigator.mediaDevices.getUserMedia({
             audio: {
@@ -640,15 +747,17 @@ export function useContinuousRecorder({
         } catch {
           stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudioConstraints });
         }
+        sourceStreamsRef.current = [stream];
       } else {
         stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudioConstraints });
+        sourceStreamsRef.current = [stream];
       }
 
       const activeTrack = stream.getAudioTracks()[0];
-      const trackLabel = activeTrack?.label?.trim() || chosenMic?.label || 'Standaard microfoon';
+      const trackLabel = resolvedMicLabel || activeTrack?.label?.trim() || chosenMic?.label || 'Standaard microfoon';
       const trackRank = rankAudioInput(trackLabel);
       setActiveMicLabel(trackLabel);
-      setActiveMicIsHeadset(trackRank.isHeadset);
+      setActiveMicIsHeadset(resolvedMicLabel ? resolvedIsHeadset : trackRank.isHeadset);
       void refreshMics();
 
       streamRef.current = stream;
