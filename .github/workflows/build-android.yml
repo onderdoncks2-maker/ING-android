@@ -5,6 +5,8 @@ on:
   push:
     paths:
       - 'android/**'
+      - 'src/**'
+      - 'package.json'
       - '.github/workflows/build-android.yml'
 
 permissions:
@@ -17,6 +19,16 @@ jobs:
     steps:
       - name: Code ophalen
         uses: actions/checkout@v4
+
+      - name: Node.js instellen
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Web dependencies installeren en bouwen
+        run: |
+          npm ci || npm install
+          npm run build
 
       - name: Bestandsnaam en versie bepalen (uit android/apk-config.json)
         id: meta
