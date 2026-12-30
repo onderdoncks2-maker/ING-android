@@ -143,6 +143,8 @@ export function useContinuousRecorder({
   const rafRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
   const rotatingRef = useRef(false);
+  const recoveringRef = useRef(false);
+  const recoverStreamRef = useRef<() => void>(() => {});
   const hourSplitReasonRef = useRef(false);
   const stopRequestedRef = useRef(false);
   const statusRef = useRef<'idle' | 'recording' | 'paused'>('idle');
@@ -290,7 +292,7 @@ export function useContinuousRecorder({
     let recorder: MediaRecorder;
     try {
       recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 32000 })
+        ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 64000 })
         : new MediaRecorder(stream);
     } catch {
       recorder = new MediaRecorder(stream);
@@ -354,19 +356,32 @@ export function useContinuousRecorder({
       if (stopRequestedRef.current) {
         locationInfoRef.current = { label: '' };
         chunkLocationInfoRef.current = { label: '' };
-      } else if (statusRef.current === 'recording') {
-        startChunkRecorder();
-        refreshLocationAsync();
+      } else if (statusRef.current === 'recording' && !recoveringRef.current) {
+        const liveTracks = streamRef.current?.getAudioTracks().filter((t) => t.readyState === 'live') ?? [];
+        if (liveTracks.length > 0) {
+          startChunkRecorder();
+          refreshLocationAsync();
+        } else {
+          recoverStreamRef.current();
+        }
       }
     };
 
     recorder.onerror = () => {
-      onErrorRef.current('Er trad een microfoonfout op tijdens het opnemen.');
+      if (!stopRequestedRef.current && statusRef.current === 'recording') {
+        recoverStreamRef.current();
+      }
     };
 
     recorderRef.current = recorder;
-    recorder.start(1000);
-  }, []);
+    try {
+      recorder.start(1000);
+    } catch {
+      if (!stopRequestedRef.current && statusRef.current === 'recording') {
+        recoverStreamRef.current();
+      }
+    }
+  }, [refreshLocationAsync]);
 
   const rotateChunk = useCallback((isHourSplit = false) => {
     const recorder = recorderRef.current;
@@ -753,6 +768,94 @@ export function useContinuousRecorder({
         sourceStreamsRef.current = [stream];
       }
 
+      const attachTrackRecovery = (targetStream: MediaStream) => {
+        targetStream.getAudioTracks().forEach((track) => {
+          track.onended = () => {
+            if (!stopRequestedRef.current && statusRef.current === 'recording') {
+              recoverStreamRef.current();
+            }
+          };
+        });
+      };
+
+      recoverStreamRef.current = () => {
+        if (recoveringRef.current || stopRequestedRef.current || statusRef.current !== 'recording') return;
+        recoveringRef.current = true;
+        void (async () => {
+          try {
+            const oldRec = recorderRef.current;
+            if (oldRec && oldRec.state !== 'inactive') {
+              try {
+                oldRec.stop();
+              } catch {
+                // ignore
+              }
+            }
+            if (mixerCtxRef.current) {
+              mixerCtxRef.current.close().catch(() => {});
+              mixerCtxRef.current = null;
+            }
+            for (const s of sourceStreamsRef.current) {
+              s.getTracks().forEach((t) => t.stop());
+            }
+            sourceStreamsRef.current = [];
+            if (streamRef.current) {
+              streamRef.current.getTracks().forEach((t) => t.stop());
+              streamRef.current = null;
+            }
+            if (rafRef.current !== null) {
+              cancelAnimationFrame(rafRef.current);
+              rafRef.current = null;
+            }
+            if (audioCtxRef.current) {
+              audioCtxRef.current.close().catch(() => {});
+              audioCtxRef.current = null;
+            }
+            analyserRef.current = null;
+
+            let nextStream: MediaStream | null = null;
+            for (let attempt = 0; attempt < 4; attempt++) {
+              if (stopRequestedRef.current || statusRef.current !== 'recording') return;
+              if (attempt > 0) {
+                await new Promise((r) => window.setTimeout(r, attempt * 800));
+              }
+              try {
+                nextStream = await navigator.mediaDevices.getUserMedia({ audio: baseAudioConstraints });
+                break;
+              } catch {
+                // retry acquiring mic
+              }
+            }
+
+            if (!nextStream || stopRequestedRef.current || statusRef.current !== 'recording') {
+              if (!stopRequestedRef.current) {
+                onErrorRef.current('Microfoonverbinding viel weg en kon niet automatisch worden hersteld.');
+              }
+              return;
+            }
+
+            sourceStreamsRef.current = [nextStream];
+            streamRef.current = nextStream;
+            attachTrackRecovery(nextStream);
+            const recTrack = nextStream.getAudioTracks()[0];
+            const recLabel = recTrack?.label?.trim() || 'Standaard microfoon';
+            setActiveMicLabel(recLabel);
+            setActiveMicIsHeadset(rankAudioInput(recLabel).isHeadset);
+            startVisualizer(nextStream);
+            recoveringRef.current = false;
+            startChunkRecorder();
+            refreshLocationAsync();
+          } finally {
+            recoveringRef.current = false;
+          }
+        })();
+      };
+
+      for (const s of sourceStreamsRef.current) {
+        attachTrackRecovery(s);
+      }
+      attachTrackRecovery(stream);
+
       const activeTrack = stream.getAudioTracks()[0];
       const trackLabel = resolvedMicLabel || activeTrack?.label?.trim() || chosenMic?.label || 'Standaard microfoon';
       const trackRank = rankAudioInput(trackLabel);
@@ -806,6 +909,22 @@ export function useContinuousRecorder({
       let elapsedTicks = 0;
       timerRef.current = window.setInterval(() => {
         if (statusRef.current !== 'recording') return;
+
+        // Houd AudioContext wakker en herstel automatisch als browser de opname-stream stilletjes stopte
+        if (audioCtxRef.current?.state === 'suspended') {
+          audioCtxRef.current.resume().catch(() => {});
+        }
+        if (mixerCtxRef.current?.state === 'suspended') {
+          mixerCtxRef.current.resume().catch(() => {});
+        }
+        if (
+          !rotatingRef.current &&
+          !recoveringRef.current &&
+          (!recorderRef.current || recorderRef.current.state === 'inactive')
+        ) {
+          recoverStreamRef.current();
+          return;
+        }
 
         elapsedTicks += 1;
         if (elapsedTicks % 60 === 0) {

@@ -177,8 +177,8 @@ export async function loadAllData() {
     loadAllAudioClipMeta(),
   ]);
 
-  segments.sort((a, b) => a.startTimeIso.localeCompare(b.startTimeIso));
-  queue.sort((a, b) => a.startTimeIso.localeCompare(b.startTimeIso));
+  segments.sort(compareSegmentsChronologically);
+  queue.sort((a, b) => Date.parse(a.startTimeIso) - Date.parse(b.startTimeIso) || a.startTimeIso.localeCompare(b.startTimeIso));
 
   return { segments, speakers, summaries, queue, audioClipMeta };
 }
@@ -272,7 +272,31 @@ export function getLocalHourKey(isoOrDate: string | Date = new Date()): string {
 }
 
 export function getSegmentHourKey(seg: TranscriptSegment): string {
-  return seg.hourKey || getLocalHourKey(seg.startTimeIso);
+  return getLocalHourKey(seg.startTimeIso) || seg.hourKey || '';
+}
+
+function extractSegmentSequenceIndex(id: string): number {
+  const m = id.match(/(?:^|-)seg-(\d+)(?:-|$)/);
+  if (!m) return Number.MAX_SAFE_INTEGER;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
+}
+
+export function compareSegmentsChronologically(a: TranscriptSegment, b: TranscriptSegment): number {
+  const ta = Date.parse(a.startTimeIso);
+  const tb = Date.parse(b.startTimeIso);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+    return ta - tb;
+  }
+  const oa: number = typeof a.offsetStartSec === 'number' && Number.isFinite(a.offsetStartSec) ? a.offsetStartSec : 0;
+  const ob: number = typeof b.offsetStartSec === 'number' && Number.isFinite(b.offsetStartSec) ? b.offsetStartSec : 0;
+  if (oa !== ob) return oa - ob;
+  const ia = extractSegmentSequenceIndex(a.id);
+  const ib = extractSegmentSequenceIndex(b.id);
+  if (ia !== ib) return ia - ib;
+  const isoCmp = a.startTimeIso.localeCompare(b.startTimeIso);
+  if (isoCmp !== 0) return isoCmp;
+  return a.id.localeCompare(b.id);
 }
 
 export function formatHourRange(hourKey: string): string {

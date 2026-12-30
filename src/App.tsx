@@ -14,6 +14,7 @@ import {
 import {
   clearAllData,
   clearAudioClips,
+  compareSegmentsChronologically,
   formatDutchDate,
   formatHourRange,
   formatShortTime,
@@ -398,16 +399,17 @@ export default function App() {
         if (queuedItems.length >= 2 && nextChunk.durationSec < 600) {
           const batch: PendingChunk[] = [nextChunk];
           let batchDur = nextChunk.durationSec;
-          const firstStartMs = new Date(nextChunk.startTimeIso).getTime();
 
           for (let i = 1; i < queuedItems.length; i++) {
             const cand = queuedItems[i];
             if (cand.durationSec >= 600) break;
-            const sameHour = cand.hourKey === nextChunk.hourKey;
-            const sameDayClose =
-              cand.dateKey === nextChunk.dateKey &&
-              Math.abs(new Date(cand.startTimeIso).getTime() - firstStartMs) <= 20 * 60_000;
-            if (!(sameHour || sameDayClose)) break;
+            const prev = batch[batch.length - 1];
+            const prevEndMs = new Date(prev.startTimeIso).getTime() + prev.durationSec * 1000;
+            const candStartMs = new Date(cand.startTimeIso).getTime();
+            const gapMs = candStartMs - prevEndMs;
+            const isContiguous =
+              cand.dateKey === prev.dateKey && gapMs >= -15_000 && gapMs <= 90_000;
+            if (!isContiguous) break;
             if (batchDur + cand.durationSec > 660) break;
             batch.push(cand);
             batchDur += cand.durationSec;
@@ -483,6 +485,7 @@ export default function App() {
           return clean.toLowerCase() === id.trim().toLowerCase();
         };
 
+        let prevOffsetStartSec = 0;
         const resolvedSegments: TranscriptSegment[] = result.segments.map((seg, idx) => {
           const rawId = seg.speakerId.trim() || 'speaker-1';
           const rawLabel = seg.speakerLabel.trim() || rawId;
@@ -521,14 +524,16 @@ export default function App() {
             }
           }
 
-          const offsetStartSec = Math.max(0, Number(seg.startOffsetSec) || 0);
+          const rawOffsetStart = Math.max(0, Number(seg.startOffsetSec) || 0);
+          const offsetStartSec = idx === 0 ? rawOffsetStart : Math.max(prevOffsetStartSec, rawOffsetStart);
+          prevOffsetStartSec = offsetStartSec;
           const offsetEndSec = Math.max(offsetStartSec + 1, Number(seg.endOffsetSec) || offsetStartSec + 2);
           const startIso = new Date(baseStartMs + offsetStartSec * 1000).toISOString();
           const endIso = new Date(baseStartMs + offsetEndSec * 1000).toISOString();
           const segHourKey = getLocalHourKey(startIso) || processingItem.hourKey;
 
           return {
-            id: makeId(`seg-${idx}`),
+            id: makeId(`seg-${String(idx).padStart(4, '0')}`),
             dateKey: getLocalDateKey(startIso),
             hourKey: segHourKey,
             chunkId: processingItem.id,
@@ -627,7 +632,7 @@ export default function App() {
 
         await saveSegments(resolvedSegments);
         setSegments((prev) =>
-          [...prev, ...resolvedSegments].sort((a, b) => a.startTimeIso.localeCompare(b.startTimeIso))
+          [...prev, ...resolvedSegments].sort(compareSegmentsChronologically)
         );
         setSelectedDate(resolvedSegments[0]?.dateKey || processingItem.dateKey);
 

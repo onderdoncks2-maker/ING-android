@@ -527,6 +527,7 @@ async function transcribeWithDeepgram(params: {
   if (params.diarize) {
     query.set('diarize', 'true');
     query.set('utterances', 'true');
+    query.set('utt_split', '0.6');
   }
   if (params.languageHint === 'auto') {
     query.set('detect_language', 'true');
@@ -576,16 +577,90 @@ async function transcribeWithDeepgram(params: {
 
   const detectedLang = data.results?.channels?.[0]?.detected_language || params.languageHint;
   const utterances = Array.isArray(data.results?.utterances) ? data.results.utterances : [];
+  const alt = data.results?.channels?.[0]?.alternatives?.[0];
+  const rawWords = Array.isArray(alt?.words) ? alt.words : [];
   const segments: DiarizedSegmentOutput[] = [];
 
-  if (utterances.length > 0) {
+  const SHORT_REACTION_WORDS = new Set([
+    'ja', 'nee', 'oké', 'oke', 'ok', 'klopt', 'precies', 'juist', 'echt',
+    'wat', 'hoi', 'hallo', 'dag', 'goed', 'top', 'fijn', 'prima', 'zeker',
+    'huh', 'hmm', 'hm', 'aha', 'oh', 'ow', 'sorry', 'bedankt', 'merci',
+    'yes', 'no', 'yeah', 'yep', 'nope', 'right', 'okay', 'sure', 'thanks',
+  ]);
+
+  if (params.diarize && rawWords.length > 0) {
+    // Normalize word stream and smooth isolated 1-word acoustic flickers (unless real backchannel)
+    const normalizedWords = rawWords
+      .map((w) => ({
+        speaker: typeof w.speaker === 'number' && Number.isFinite(w.speaker) ? w.speaker : 0,
+        start: Math.max(0, Number(w.start) || 0),
+        end: Math.max(0, Number(w.end) || (Number(w.start) || 0) + 0.2),
+        token: (w.punctuated_word || w.word || '').trim(),
+      }))
+      .filter((w) => w.token.length > 0);
+
+    for (let i = 1; i < normalizedWords.length - 1; i++) {
+      const prev = normalizedWords[i - 1];
+      const curr = normalizedWords[i];
+      const next = normalizedWords[i + 1];
+      if (prev.speaker === next.speaker && curr.speaker !== prev.speaker) {
+        const cleanWord = curr.token.toLowerCase().replace(/[^a-zà-ÿ0-9]/gi, '');
+        const gapBefore = curr.start - prev.end;
+        const gapAfter = next.start - curr.end;
+        if (!SHORT_REACTION_WORDS.has(cleanWord) && gapBefore < 0.35 && gapAfter < 0.35) {
+          curr.speaker = prev.speaker;
+        }
+      }
+    }
+
+    if (normalizedWords.length > 0) {
+      let currentSpk = normalizedWords[0].speaker;
+      let currentStart = normalizedWords[0].start;
+      let currentEnd = normalizedWords[0].end;
+      let currentWords: string[] = [];
+
+      const flush = () => {
+        const text = currentWords.join(' ').trim();
+        if (!text) return;
+        const spkNum = currentSpk + 1;
+        const startSec = Math.max(0, Math.round(currentStart * 10) / 10);
+        const endSec = Math.max(startSec + 0.5, Math.round(currentEnd * 10) / 10);
+        segments.push({
+          speakerId: `speaker-${spkNum}`,
+          speakerLabel: `Spreker ${spkNum}`,
+          voiceProfile: '',
+          startOffsetSec: startSec,
+          endOffsetSec: endSec,
+          text,
+        });
+      };
+
+      for (const w of normalizedWords) {
+        const pauseGap = currentWords.length > 0 ? w.start - currentEnd : 0;
+        const turnDur = currentWords.length > 0 ? w.end - currentStart : 0;
+        const speakerChanged = w.speaker !== currentSpk;
+        const longPauseSplit = pauseGap > 2.4 && currentWords.length >= 3;
+        const maxLengthSplit = turnDur > 45 && /[.!?]$/.test(currentWords[currentWords.length - 1] || '');
+
+        if (currentWords.length > 0 && (speakerChanged || longPauseSplit || maxLengthSplit)) {
+          flush();
+          currentSpk = w.speaker;
+          currentStart = w.start;
+          currentWords = [];
+        }
+        currentWords.push(w.token);
+        currentEnd = Math.max(currentEnd, w.end);
+      }
+      flush();
+    }
+  } else if (utterances.length > 0) {
     for (const u of utterances) {
       const text = (u.transcript || '').trim();
       if (!text) continue;
       const spkIdx = typeof u.speaker === 'number' && Number.isFinite(u.speaker) ? u.speaker : 0;
       const spkNum = spkIdx + 1;
-      const start = Math.max(0, Math.round(Number(u.start) || 0));
-      const end = Math.max(start + 1, Math.round(Number(u.end) || start + 2));
+      const start = Math.max(0, Math.round((Number(u.start) || 0) * 10) / 10);
+      const end = Math.max(start + 1, Math.round((Number(u.end) || start + 2) * 10) / 10);
       segments.push({
         speakerId: `speaker-${spkNum}`,
         speakerLabel: `Spreker ${spkNum}`,
@@ -596,54 +671,16 @@ async function transcribeWithDeepgram(params: {
       });
     }
   } else {
-    const alt = data.results?.channels?.[0]?.alternatives?.[0];
-    const words = Array.isArray(alt?.words) ? alt.words : [];
-    if (params.diarize && words.length > 0) {
-      let currentSpk = typeof words[0].speaker === 'number' ? words[0].speaker : 0;
-      let currentStart = Number(words[0].start) || 0;
-      let currentEnd = Number(words[0].end) || currentStart + 1;
-      let currentWords: string[] = [];
-
-      const flush = () => {
-        const text = currentWords.join(' ').trim();
-        if (!text) return;
-        const spkNum = currentSpk + 1;
-        segments.push({
-          speakerId: `speaker-${spkNum}`,
-          speakerLabel: `Spreker ${spkNum}`,
-          voiceProfile: '',
-          startOffsetSec: Math.max(0, Math.round(currentStart)),
-          endOffsetSec: Math.max(Math.round(currentStart) + 1, Math.round(currentEnd)),
-          text,
-        });
-      };
-
-      for (const w of words) {
-        const spk = typeof w.speaker === 'number' ? w.speaker : 0;
-        const token = (w.punctuated_word || w.word || '').trim();
-        if (!token) continue;
-        if (spk !== currentSpk && currentWords.length > 0) {
-          flush();
-          currentSpk = spk;
-          currentStart = Number(w.start) || currentEnd;
-          currentWords = [];
-        }
-        currentWords.push(token);
-        currentEnd = Number(w.end) || currentEnd;
-      }
-      flush();
-    } else {
-      const text = (alt?.transcript || '').trim();
-      if (text) {
-        segments.push({
-          speakerId: 'speaker-1',
-          speakerLabel: 'Spreker 1',
-          voiceProfile: '',
-          startOffsetSec: 0,
-          endOffsetSec: Math.max(1, params.totalDur),
-          text,
-        });
-      }
+    const text = (alt?.transcript || '').trim();
+    if (text) {
+      segments.push({
+        speakerId: 'speaker-1',
+        speakerLabel: 'Spreker 1',
+        voiceProfile: '',
+        startOffsetSec: 0,
+        endOffsetSec: Math.max(1, params.totalDur),
+        text,
+      });
     }
   }
 
@@ -653,6 +690,343 @@ async function transcribeWithDeepgram(params: {
     topic: '',
     segments,
   };
+}
+
+function normalizeMonotonicOffsets(
+  segments: DiarizedSegmentOutput[],
+  totalDur: number
+): DiarizedSegmentOutput[] {
+  if (segments.length === 0) return [];
+  const safeTotal = Math.max(1, totalDur);
+
+  // Detect if model returned all-zero or heavily scrambled backward timestamps
+  let nonZeroCount = 0;
+  let backwardJumps = 0;
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i].startOffsetSec > 0.2) nonZeroCount++;
+    if (i > 0 && segments[i].startOffsetSec + 2 < segments[i - 1].startOffsetSec) {
+      backwardJumps++;
+    }
+  }
+
+  const allZero = segments.length > 1 && nonZeroCount === 0;
+  const heavilyScrambled = segments.length >= 3 && backwardJumps / (segments.length - 1) > 0.35;
+
+  if (allZero || heavilyScrambled) {
+    const weights = segments.map((s) => Math.max(12, s.text.length));
+    const sumWeights = weights.reduce((acc, w) => acc + w, 0) || 1;
+    let cursor = 0;
+    return segments.map((seg, idx) => {
+      const slice = (weights[idx] / sumWeights) * safeTotal;
+      const start = Math.round(cursor * 10) / 10;
+      cursor = Math.min(safeTotal, cursor + slice);
+      const end = Math.max(start + 1, Math.round(cursor * 10) / 10);
+      return {
+        ...seg,
+        startOffsetSec: start,
+        endOffsetSec: end,
+      };
+    });
+  }
+
+  let prevStart = 0;
+  return segments.map((seg, idx) => {
+    const clampedStart = Math.max(0, Math.min(safeTotal, Number(seg.startOffsetSec) || 0));
+    const start = idx === 0 ? clampedStart : Math.max(prevStart, clampedStart);
+    prevStart = start;
+    const rawEnd = Number(seg.endOffsetSec);
+    const end =
+      Number.isFinite(rawEnd) && rawEnd > start
+        ? Math.min(safeTotal + 5, rawEnd)
+        : Math.min(safeTotal + 5, start + Math.max(1, Math.min(12, Math.round(seg.text.length / 14))));
+    return {
+      ...seg,
+      startOffsetSec: Math.round(start * 10) / 10,
+      endOffsetSec: Math.round(Math.max(start + 0.5, end) * 10) / 10,
+    };
+  });
+}
+
+async function enrichDeepgramDiarization(params: {
+  dgResult: Partial<DiarizationResult>;
+  cleanBase64: string;
+  safeMime: string;
+  knownSpeakers: KnownSpeakerInput[];
+}): Promise<Partial<DiarizationResult>> {
+  const segs = Array.isArray(params.dgResult.segments) ? params.dgResult.segments : [];
+  if (segs.length === 0) return params.dgResult;
+
+  // Group sample quotes per acoustic cluster discovered by Deepgram
+  const clusterOrder: string[] = [];
+  const clusterSamples = new Map<string, string[]>();
+  for (const s of segs) {
+    if (!clusterSamples.has(s.speakerId)) {
+      clusterOrder.push(s.speakerId);
+      clusterSamples.set(s.speakerId, []);
+    }
+    const list = clusterSamples.get(s.speakerId)!;
+    if (list.length < 4) {
+      list.push(`[${Math.round(s.startOffsetSec)}s] "${s.text.slice(0, 140)}"`);
+    }
+  }
+
+  const transcriptLines = segs
+    .slice(0, 180)
+    .map((s) => `[${s.speakerId} @ ${Math.round(s.startOffsetSec)}s]: ${s.text}`)
+    .join('\n');
+
+  const knownLines = params.knownSpeakers
+    .slice(0, 12)
+    .map(
+      (s) =>
+        `- id: "${s.id}", label: "${s.name}"${s.voiceProfile ? `, stemprofiel: "${s.voiceProfile}"` : ''}`
+    )
+    .join('\n');
+
+  const clusterSummary = clusterOrder
+    .map((cid) => `${cid}: ${(clusterSamples.get(cid) || []).join(' | ')}`)
+    .join('\n');
+
+  // Helper that applies cluster mapping while guaranteeing distinct acoustic clusters never collapse into one speaker
+  const applyMapping = (
+    mappings: Array<{ clusterId?: string; speakerId?: string; speakerLabel?: string; voiceProfile?: string }> | undefined,
+    topic: string | undefined,
+    speakerUpdates: SpeakerUpdateOutput[] | undefined
+  ): Partial<DiarizationResult> => {
+    const usedIds = new Set<string>();
+    const existingNums = new Set<number>();
+    for (const k of params.knownSpeakers) {
+      const m = k.id.match(/^speaker-(\d+)$/i);
+      if (m) existingNums.add(Number(m[1]));
+    }
+    const nextFreshSpeaker = (): { speakerId: string; speakerLabel: string } => {
+      let n = 1;
+      while (usedIds.has(`speaker-${n}`) || existingNums.has(n)) n++;
+      existingNums.add(n);
+      return { speakerId: `speaker-${n}`, speakerLabel: `Spreker ${n}` };
+    };
+
+    const resolvedMap = new Map<string, { speakerId: string; speakerLabel: string; voiceProfile: string }>();
+    const rawMap = new Map<string, { speakerId: string; speakerLabel: string; voiceProfile: string }>();
+    if (Array.isArray(mappings)) {
+      for (const m of mappings) {
+        if (!m?.clusterId) continue;
+        rawMap.set(m.clusterId.trim(), {
+          speakerId: (m.speakerId || '').trim(),
+          speakerLabel: (m.speakerLabel || '').trim(),
+          voiceProfile: (m.voiceProfile || '').trim(),
+        });
+      }
+    }
+
+    for (const cid of clusterOrder) {
+      const candidate = rawMap.get(cid);
+      if (candidate && candidate.speakerId && !usedIds.has(candidate.speakerId)) {
+        usedIds.add(candidate.speakerId);
+        resolvedMap.set(cid, {
+          speakerId: candidate.speakerId,
+          speakerLabel: candidate.speakerLabel || candidate.speakerId,
+          voiceProfile: candidate.voiceProfile,
+        });
+      } else if (clusterOrder.length === 1 && candidate?.speakerId) {
+        usedIds.add(candidate.speakerId);
+        resolvedMap.set(cid, {
+          speakerId: candidate.speakerId,
+          speakerLabel: candidate.speakerLabel || candidate.speakerId,
+          voiceProfile: candidate.voiceProfile,
+        });
+      } else {
+        // Collision guard: prevent collapsing two acoustically distinct Deepgram voices into one speaker!
+        const fresh = nextFreshSpeaker();
+        usedIds.add(fresh.speakerId);
+        resolvedMap.set(cid, {
+          speakerId: fresh.speakerId,
+          speakerLabel: fresh.speakerLabel,
+          voiceProfile: candidate?.voiceProfile || '',
+        });
+      }
+    }
+
+    const mappedSegments = segs.map((seg) => {
+      const m = resolvedMap.get(seg.speakerId);
+      if (!m) return seg;
+      return {
+        ...seg,
+        speakerId: m.speakerId,
+        speakerLabel: m.speakerLabel,
+        voiceProfile: m.voiceProfile || seg.voiceProfile,
+      };
+    });
+
+    // Remap speakerUpdates cluster IDs if model used clusterId instead of final speakerId
+    const remappedUpdates = Array.isArray(speakerUpdates)
+      ? speakerUpdates.map((u) => {
+          const m = resolvedMap.get((u.speakerId || '').trim());
+          if (!m) return u;
+          return {
+            ...u,
+            speakerId: m.speakerId,
+            speakerLabel: u.speakerLabel || m.speakerLabel,
+          };
+        })
+      : [];
+
+    return {
+      ...params.dgResult,
+      topic: (topic || '').trim(),
+      segments: mappedSegments,
+      speakerUpdates: remappedUpdates,
+    };
+  };
+
+  // Path A: Use Gemini with audio so voice timbre matches knownSpeakers accurately AND populates voiceProfile
+  const canUseGeminiAudio =
+    hasGeminiKey() &&
+    params.cleanBase64.length <= 20_000_000 &&
+    FREE_FALLBACK_MODELS.some((m) => !isModelInCooldown(m));
+
+  if (canUseGeminiAudio) {
+    try {
+      const prompt = [
+        'Een akoestische sprekerscheider (Deepgram) heeft de stemmen in deze audio al gescheiden in aparte clusters:',
+        clusterSummary,
+        knownLines
+          ? `Bekende sprekers:\n${knownLines}\nLuister naar de stemklank (man/vrouw, toonhoogte, timbre, spreektempo) van elk cluster. Koppel een cluster ALLEEN aan een bekende spreker als de stemklank duidelijk overeenkomt of als die spreker zichzelf bij naam noemt. Koppel NOOIT twee verschillende clusters aan hetzelfde speakerId! Als een stem nieuw is (niet in de lijst), geef dan een nieuw uniek speakerId (bv. "speaker-2", "speaker-3") en label "Spreker 2" (of de voornaam als die persoon zichzelf voorstelt).`
+          : 'Luister naar elk cluster, geef elk cluster een uniek speakerId ("speaker-1", "speaker-2", ...) en label "Spreker 1", "Spreker 2" (of de echte voornaam als iemand zichzelf voorstelt).',
+        'Vul voor elk cluster een kort Nederlands voiceProfile in (bv. "mannelijke stem, laag en rustig" of "vrouwelijke stem, helder").',
+        'Geef ook een kort onderwerp (2-5 woorden) in topic, en vul speakerUpdates alleen als een spreker expliciet persoonlijke info over zichzelf noemt (partnerName, children, address, hobbies, notes).',
+        'Volledig transcript ter referentie:\n' + transcriptLines,
+      ].join('\n\n');
+
+      const result = await createInteractionWithFallback({
+        system_instruction:
+          'Je koppelt vooraf akoestisch gescheiden stemclusters nauwkeurig aan bekende of nieuwe sprekers op basis van echte stemklank in de audio, en extraheert onderwerp en persoonlijke feitjes. Verzin nooit feiten. Antwoord uitsluitend in geldige JSON.',
+        input: [
+          {
+            type: 'audio',
+            data: params.cleanBase64,
+            mime_type: params.safeMime,
+          },
+          {
+            type: 'text',
+            text: prompt,
+          },
+        ],
+        generation_config: {
+          thinking_level: 'low',
+        },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              topic: { type: 'string' },
+              clusterMappings: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    clusterId: { type: 'string' },
+                    speakerId: { type: 'string' },
+                    speakerLabel: { type: 'string' },
+                    voiceProfile: { type: 'string' },
+                  },
+                  required: ['clusterId', 'speakerId', 'speakerLabel', 'voiceProfile'],
+                },
+              },
+              speakerUpdates: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    speakerId: { type: 'string' },
+                    speakerLabel: { type: 'string' },
+                    partnerName: { type: 'string' },
+                    children: { type: 'array', items: { type: 'string' } },
+                    address: { type: 'string' },
+                    hobbies: { type: 'array', items: { type: 'string' } },
+                    notes: { type: 'string' },
+                  },
+                  required: ['speakerId'],
+                },
+              },
+            },
+            required: ['topic', 'clusterMappings'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse(result.interaction.output_text?.trim() || '{}') as {
+        topic?: string;
+        clusterMappings?: Array<{
+          clusterId?: string;
+          speakerId?: string;
+          speakerLabel?: string;
+          voiceProfile?: string;
+        }>;
+        speakerUpdates?: SpeakerUpdateOutput[];
+      };
+
+      return applyMapping(parsed.clusterMappings, parsed.topic, parsed.speakerUpdates);
+    } catch (enrichErr) {
+      console.warn('[deepgram enrichment] Gemini audio enrichment skipped, trying Groq text:', enrichErr);
+    }
+  }
+
+  // Path B: Fast text-only enrichment via Groq Llama (keeps Deepgram's acoustic speaker clusters 100% intact!)
+  if (hasGroqKey()) {
+    try {
+      const apiKey = (process.env.GROQ_API_KEY || '').trim();
+      const chatRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'llama-3.3-70b-versatile',
+          temperature: 0.1,
+          response_format: { type: 'json_object' },
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Je verrijkt een akoestisch gescheiden Nederlands/Engels transcript. Verander of voeg geen clusters samen. Bepaal alleen: (1) kort onderwerp (2-5 woorden) in "topic", (2) voor elk cluster alleen een echte voornaam in "speakerLabel" als die spreker zichzelf voorstelt ("ik ben ...", "met ..."), anders behoud "Spreker 1"/"Spreker 2", (3) concrete persoonlijke feitjes die een spreker over zichzelf vertelt in "speakerUpdates". Antwoord uitsluitend in JSON: {"topic": string, "clusterMappings": [{"clusterId": string, "speakerId": string, "speakerLabel": string}], "speakerUpdates": [{"speakerId": string, "speakerLabel": string, "partnerName": string, "children": string[], "address": string, "hobbies": string[], "notes": string}]}.',
+            },
+            {
+              role: 'user',
+              content: [
+                knownLines ? `Bekende sprekers:\n${knownLines}` : '',
+                `Clusters:\n${clusterSummary}`,
+                `Transcript:\n${transcriptLines}`,
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(25_000),
+      });
+
+      if (chatRes.ok) {
+        const chatData = (await chatRes.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const parsed = JSON.parse(chatData.choices?.[0]?.message?.content?.trim() || '{}') as {
+          topic?: string;
+          clusterMappings?: Array<{ clusterId?: string; speakerId?: string; speakerLabel?: string }>;
+          speakerUpdates?: SpeakerUpdateOutput[];
+        };
+        return applyMapping(parsed.clusterMappings, parsed.topic, parsed.speakerUpdates);
+      }
+    } catch (groqEnrichErr) {
+      console.warn('[deepgram enrichment] Groq text enrichment failed:', groqEnrichErr);
+    }
+  }
+
+  return params.dgResult;
 }
 
 async function transcribeWithGroq(params: {
@@ -809,13 +1183,13 @@ async function transcribeWithGroq(params: {
           {
             role: 'system',
             content:
-              'Je splitst getranscribeerde Nederlandse/Engelse spraaksegmenten logisch op in sprekerbeurten op basis van vraag-antwoordpatronen, toon en context. Verander de gesproken tekst NIET. Als een spreker zichzelf voorstelt of zijn/haar eigen naam noemt (bijv. "ik ben Stijn", "met Brecht", "ik heet Lisa", "mijn naam is..."), gebruik dan die echte voornaam als speakerLabel voor alle beurten van diezelfde spreker. Als een spreker concrete persoonlijke feitjes over ZICHZELF vertelt (partner/vrouw/man naam, namen van kinderen, adres/woonplaats, hobby\'s, werk/notities), zet die dan in speakerUpdates — verzin NOOIT feiten die niet gezegd zijn. Antwoord uitsluitend in geldige JSON met exact de velden: {"topic": string, "turns": [{"index": number, "speakerId": string, "speakerLabel": string}], "speakerUpdates": [{"speakerId": string, "speakerLabel": string, "partnerName": string, "children": string[], "address": string, "hobbies": string[], "notes": string}]}.',
+              'Je splitst getranscribeerde Nederlandse/Engelse spraaksegmenten nauwkeurig op in aparte sprekerbeurten (speaker-1, speaker-2, speaker-3, ...) op basis van vraag-antwoordpatronen, reacties ("ja", "nee", "echt?", "oké"), onderwerpwisselingen en dialoogcontext. Als binnen ÉÉN segment twee verschillende personen spreken, mag je dat segment in meerdere turns met dezelfde index en de letterlijk gesplitste tekst opsplitsen (verzin nooit woorden, behoud de exacte woorden). Zet NIET alles op Spreker 1 als het een gesprek tussen meerdere mensen is. Als een spreker zichzelf voorstelt ("ik ben Stijn", "met Brecht", "ik heet Lisa"), gebruik dan die echte voornaam als speakerLabel voor alle beurten van die spreker. Als een spreker persoonlijke feitjes over ZICHZELF vertelt (partner/vrouw/man, kinderen, adres, hobby\'s, notities), zet die in speakerUpdates. Antwoord uitsluitend in geldige JSON: {"topic": string, "turns": [{"index": number, "speakerId": string, "speakerLabel": string, "text": string}], "speakerUpdates": [{"speakerId": string, "speakerLabel": string, "partnerName": string, "children": string[], "address": string, "hobbies": string[], "notes": string}]}.',
           },
           {
             role: 'user',
             content: [
               knownNames
-                ? `Bekende sprekers (hergebruik bij voorkeur het speakerId):\n${knownNames}\nAls een spreker nog een algemene naam heeft ("Spreker 1") of nieuw is én zichzelf voorstelt in de tekst, gebruik dan zijn/haar echte voornaam als speakerLabel.`
+                ? `Bekende sprekers:\n${knownNames}\nGebruik alleen een bekend speakerId als de context dat ondersteunt; gebruik voor een tweede/andere gesprekspartner een apart speakerId ("speaker-2", "speaker-3", ...).`
                 : 'Label sprekers consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), enz. Als iemand zichzelf voorstelt ("ik ben ...", "met ..."), gebruik dan die echte naam als speakerLabel.',
               'Geef ook een kort onderwerp (2-5 woorden) in "topic". Laat speakerUpdates leeg ([]) als er geen persoonlijke feitjes over een spreker verteld worden.',
               'Segmenten:',
@@ -834,30 +1208,61 @@ async function transcribeWithGroq(params: {
       const content = chatData.choices?.[0]?.message?.content?.trim() || '{}';
       const parsedChat = JSON.parse(content) as {
         topic?: string;
-        turns?: Array<{ index?: number; speakerId?: string; speakerLabel?: string }>;
+        turns?: Array<{ index?: number; speakerId?: string; speakerLabel?: string; text?: string }>;
         speakerUpdates?: SpeakerUpdateOutput[];
       };
 
-      const turnMap = new Map<number, { speakerId: string; speakerLabel: string }>();
+      const turnsByIdx = new Map<number, Array<{ speakerId: string; speakerLabel: string; text?: string }>>();
       if (Array.isArray(parsedChat.turns)) {
         for (const t of parsedChat.turns) {
           if (typeof t.index === 'number' && t.speakerLabel?.trim()) {
-            turnMap.set(t.index, {
+            const list = turnsByIdx.get(t.index) || [];
+            list.push({
               speakerId: (t.speakerId || 'speaker-1').trim(),
               speakerLabel: t.speakerLabel.trim(),
+              text: typeof t.text === 'string' && t.text.trim() ? t.text.trim() : undefined,
             });
+            turnsByIdx.set(t.index, list);
           }
         }
       }
 
-      const labeledSegments = baseSegments.map((seg, idx) => {
-        const mapped = turnMap.get(idx);
-        if (!mapped) return seg;
-        return {
-          ...seg,
-          speakerId: mapped.speakerId,
-          speakerLabel: mapped.speakerLabel,
-        };
+      const labeledSegments: DiarizedSegmentOutput[] = [];
+      baseSegments.forEach((seg, idx) => {
+        const mappedList = turnsByIdx.get(idx);
+        if (!mappedList || mappedList.length === 0) {
+          labeledSegments.push(seg);
+          return;
+        }
+        if (mappedList.length === 1) {
+          const single = mappedList[0];
+          labeledSegments.push({
+            ...seg,
+            speakerId: single.speakerId,
+            speakerLabel: single.speakerLabel,
+            text: single.text || seg.text,
+          });
+          return;
+        }
+        // Multiple speaker turns split out of a single Whisper segment: interpolate timestamps proportionally
+        const segDur = Math.max(1, seg.endOffsetSec - seg.startOffsetSec);
+        const weights = mappedList.map((t) => Math.max(8, (t.text || '').length));
+        const totalW = weights.reduce((acc, w) => acc + w, 0) || 1;
+        let cursor = seg.startOffsetSec;
+        mappedList.forEach((turn, tIdx) => {
+          const pieceDur = (weights[tIdx] / totalW) * segDur;
+          const start = Math.round(cursor * 10) / 10;
+          cursor += pieceDur;
+          const end = Math.max(start + 0.5, Math.round(cursor * 10) / 10);
+          labeledSegments.push({
+            ...seg,
+            speakerId: turn.speakerId,
+            speakerLabel: turn.speakerLabel,
+            startOffsetSec: start,
+            endOffsetSec: end,
+            text: turn.text || seg.text,
+          });
+        });
       });
 
       return {
@@ -1273,9 +1678,9 @@ app.post('/api/transcribe', async (req, res) => {
       ? [
           `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel}.`,
           knownSpeakerLines
-            ? `Bekende sprekers (hergebruik EXACT hun id en label wanneer toonhoogte, timbre en stemprofiel overeenkomen):\n${knownSpeakerLines}\nAls een bekende spreker nog een algemene naam heeft ("Spreker 1") of als een nieuwe stem zichzelf voorstelt of benoemt (bijv. "ik ben Stijn", "met Brecht"), zet dan die echte voornaam in speakerLabel (met behoud van hetzelfde speakerId). Geef niet-voorgestelde nieuwe stemmen het eerstvolgende nummer ("Spreker ...").`
+            ? `Bekende sprekers (hergebruik hun id en label UITSLUITEND wanneer de echte stemklank — geslacht, toonhoogte, timbre — duidelijk overeenkomt):\n${knownSpeakerLines}\nBELANGRIJK: Als je een ANDERE stem hoort (ander geslacht, andere toonhoogte, andere klank of microfoonafstand), zet die NOOIT op een bestaande bekende spreker! Maak direct een nieuw speakerId aan ("speaker-2", "speaker-3", ...) met label "Spreker 2", "Spreker 3" (of de voornaam als die persoon zichzelf voorstelt).`
             : 'Label de stemmen consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), enz. Als iemand zichzelf voorstelt of benoemt in het gesprek ("ik ben ...", "met ...", "ik heet ..."), gebruik dan meteen die echte voornaam als speakerLabel.',
-          'Let extra scherp op stemwisselingen bij vragen en antwoorden, overgangen en korte tussenwerpsels. Maak voor elke beurt een apart segment met realistische startOffsetSec en endOffsetSec (in seconden vanaf 0 tot de totale duur).',
+          'Let extra scherp op stemwisselingen bij vragen en antwoorden, overgangen en korte tussenwerpsels. Maak voor elke beurt een apart segment met strikt oplopende startOffsetSec en endOffsetSec (in seconden vanaf 0 tot de totale duur, nooit terugspringend in de tijd).',
           'Vul bij elk nieuw gevonden sprekerprofiel het veld voiceProfile in (geschatte stemhoogte, klank en tempo in 3-6 woorden).',
           'Voeg indien zinvol een kort onderwerp (2-5 woorden) toe in het veld topic. Vul speakerUpdates aan met persoonlijke feitjes (partner, kinderen, adres, hobby\'s, notities) als een spreker die over zichzelf vertelt.',
         ].join('\n\n')
@@ -1286,7 +1691,35 @@ app.post('/api/transcribe', async (req, res) => {
     let usedFallback = false;
     let lastProviderError: unknown = null;
 
-    if (hasGeminiKey()) {
+    // 1. Prefer Deepgram Nova-2 neural acoustic diarization first when diarize is enabled
+    //    because it provides word-level neural voice separation + exact monotonic timestamps.
+    if (diarize && hasDeepgramKey()) {
+      try {
+        const dgRaw = await transcribeWithDeepgram({
+          cleanBase64,
+          safeMime,
+          totalDur,
+          languageHint,
+          diarize,
+        });
+        parsed =
+          dgRaw.isSpeechDetected && Array.isArray(dgRaw.segments) && dgRaw.segments.length > 0
+            ? await enrichDeepgramDiarization({
+                dgResult: dgRaw,
+                cleanBase64,
+                safeMime,
+                knownSpeakers: Array.isArray(knownSpeakers) ? knownSpeakers : [],
+              })
+            : dgRaw;
+        usedModel = 'deepgram-nova-2';
+        usedFallback = false;
+      } catch (dgPrimaryErr) {
+        lastProviderError = dgPrimaryErr;
+        console.warn('[transcription] Deepgram primary failed — falling back to Gemini/Groq:', dgPrimaryErr);
+      }
+    }
+
+    if (!parsed && hasGeminiKey()) {
       try {
         const result = await createInteractionWithFallback({
           system_instruction: systemInstruction,
@@ -1302,7 +1735,7 @@ app.post('/api/transcribe', async (req, res) => {
             },
           ],
           generation_config: {
-            thinking_level: 'low',
+            thinking_level: diarize ? 'medium' : 'low',
           },
           store: false,
           response_format: {
@@ -1351,7 +1784,7 @@ app.post('/api/transcribe', async (req, res) => {
           },
         });
         usedModel = result.usedModel;
-        usedFallback = result.usedFallback;
+        usedFallback = result.usedFallback || (diarize && hasDeepgramKey());
         parsed = JSON.parse(result.interaction.output_text?.trim() || '{}') as Partial<DiarizationResult>;
       } catch (primaryCascadeErr) {
         lastProviderError = primaryCascadeErr;
@@ -1404,7 +1837,7 @@ app.post('/api/transcribe', async (req, res) => {
       }
     }
 
-    if (!parsed && hasDeepgramKey()) {
+    if (!parsed && !diarize && hasDeepgramKey()) {
       console.warn('[transcription fallback] Trying Deepgram Nova-2');
       try {
         parsed = await transcribeWithDeepgram({
@@ -1468,8 +1901,9 @@ app.post('/api/transcribe', async (req, res) => {
         };
       });
 
+    const monotonicSegments = normalizeMonotonicOffsets(baseCleanSegments, totalDur);
     const cleanSegments = applySelfIntroductionNaming(
-      baseCleanSegments,
+      monotonicSegments,
       Array.isArray(knownSpeakers) ? knownSpeakers : []
     );
     const speakerUpdates = normalizeSpeakerUpdates(parsed?.speakerUpdates, cleanSegments);

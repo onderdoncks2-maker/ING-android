@@ -66,6 +66,7 @@ class RecordingForegroundService : Service() {
     private var queueJob: Job? = null
     private var locationJob: Job? = null
 
+    private val recorderLock = Any()
     private var activeFile: File? = null
     private var activeStartMs: Long = 0L
     private var activeHourKey: String = ""
@@ -76,6 +77,9 @@ class RecordingForegroundService : Service() {
     private var activeChunkLocation: CapturedLocation = CapturedLocation()
     private var pausedByCall: Boolean = false
     private var callResumeJob: Job? = null
+    private var recoveryJob: Job? = null
+    @Volatile
+    private var isRotatingChunk: Boolean = false
     @Volatile
     private var pendingExportCount: Int = 0
 
@@ -174,11 +178,12 @@ class RecordingForegroundService : Service() {
             activeMicIsHeadset = selectedMic.isHeadset
         )
 
-        val started = startNewChunk()
+        val started = startNewChunk(allowDual = true, stopOnFailure = true)
         if (!started) {
             return
         }
 
+        audioDevices.isRecordingActive = true
         val initialStatus = if (dualRecorder != null) {
             "Opname actief (Combi: telefoon + headset)"
         } else if (archive.micMode == "dual") {
@@ -198,9 +203,13 @@ class RecordingForegroundService : Service() {
     private fun handlePhoneCallStarted(direction: String) {
         if (_snapshot.value.runState != RecorderRunState.RECORDING) return
         callResumeJob?.cancel()
+        recoveryJob?.cancel()
         pausedByCall = true
-        runCatching { dualRecorder?.pause() }
-        runCatching { recorder?.pause() }
+        audioDevices.isRecordingActive = false
+        synchronized(recorderLock) {
+            runCatching { dualRecorder?.pause() }
+            runCatching { recorder?.pause() }
+        }
         resetMeter()
         val label = when (direction) {
             "incoming" -> "Gepauzeerd tijdens inkomend telefoongesprek"
@@ -242,7 +251,7 @@ class RecordingForegroundService : Service() {
                 pausedByCall = false
                 callResumeJob?.cancel()
                 callResumeJob = scope.launch {
-                    delay(400L)
+                    delay(1_200L)
                     resumeRecording(statusMessage = "Opname hervat na telefoongesprek")
                 }
             }
@@ -292,14 +301,14 @@ class RecordingForegroundService : Service() {
         }
     }
 
-    private fun startNewChunk(): Boolean {
+    private fun startNewChunk(allowDual: Boolean = true, stopOnFailure: Boolean = false): Boolean {
         val nowMs = System.currentTimeMillis()
         val hourKey = LocalArchive.hourKeyFor(nowMs)
         val fileName = "clip-${nowMs}.m4a"
         val outFile = archive.getAudioFile(fileName)
         runCatching { outFile.parentFile?.mkdirs() }
 
-        if (archive.micMode == "dual") {
+        if (allowDual && archive.micMode == "dual") {
             val pair = audioDevices.resolveDualMics()
             if (pair.hasBoth && pair.builtIn != null && pair.headset != null) {
                 val candidate = DualMicM4aRecorder(
@@ -313,17 +322,25 @@ class RecordingForegroundService : Service() {
                             activeMicLabel = label,
                             activeMicIsHeadset = bothActive
                         )
+                    },
+                    onUnexpectedStop = { reason ->
+                        recoverRecorderAsync(
+                            reason = "Combi-mic onderbroken ($reason) — doorgeschakeld op 1 microfoon",
+                            allowDual = false
+                        )
                     }
                 )
                 val res = candidate.start()
                 if (res.started) {
-                    dualRecorder = candidate
-                    recorder = null
-                    activeFile = outFile
-                    activeStartMs = nowMs
-                    activeHourKey = hourKey
-                    activeChunkSeconds = 0L
-                    activeChunkLocation = activeLocation
+                    synchronized(recorderLock) {
+                        dualRecorder = candidate
+                        recorder = null
+                        activeFile = outFile
+                        activeStartMs = nowMs
+                        activeHourKey = hourKey
+                        activeChunkSeconds = 0L
+                        activeChunkLocation = activeLocation
+                    }
                     _snapshot.value = _snapshot.value.copy(
                         activeMicLabel = res.detail,
                         activeMicIsHeadset = true
@@ -338,9 +355,11 @@ class RecordingForegroundService : Service() {
             }
         }
 
+        // Hogere spraakkwaliteit (24 kHz / 64 kbps AAC) behoudt stemklank en formanten beter voor sprekerherkenning
         val profiles = listOf(
-            RecorderProfile(MediaRecorder.AudioSource.MIC, 16_000, 32_000, resetAudioModeFirst = false),
-            RecorderProfile(MediaRecorder.AudioSource.MIC, 44_100, 64_000, resetAudioModeFirst = true),
+            RecorderProfile(MediaRecorder.AudioSource.MIC, 24_000, 64_000, resetAudioModeFirst = false),
+            RecorderProfile(MediaRecorder.AudioSource.MIC, 44_100, 64_000, resetAudioModeFirst = false),
+            RecorderProfile(MediaRecorder.AudioSource.MIC, 16_000, 48_000, resetAudioModeFirst = true),
             RecorderProfile(MediaRecorder.AudioSource.DEFAULT, null, null, resetAudioModeFirst = true)
         )
 
@@ -358,16 +377,24 @@ class RecordingForegroundService : Service() {
                     if (profile.sampleRate != null) setAudioSamplingRate(profile.sampleRate)
                     if (profile.bitRate != null) setAudioEncodingBitRate(profile.bitRate)
                     setOutputFile(outFile.absolutePath)
+                    setOnErrorListener { _, what, extra ->
+                        recoverRecorderAsync(
+                            reason = "Microfoon automatisch hersteld (code $what/$extra)",
+                            allowDual = false
+                        )
+                    }
                     prepare()
                     start()
                 }
-                recorder = mr
-                dualRecorder = null
-                activeFile = outFile
-                activeStartMs = nowMs
-                activeHourKey = hourKey
-                activeChunkSeconds = 0L
-                activeChunkLocation = activeLocation
+                synchronized(recorderLock) {
+                    recorder = mr
+                    dualRecorder = null
+                    activeFile = outFile
+                    activeStartMs = nowMs
+                    activeHourKey = hourKey
+                    activeChunkSeconds = 0L
+                    activeChunkLocation = activeLocation
+                }
                 return true
             } catch (e: Throwable) {
                 lastError = e
@@ -377,9 +404,64 @@ class RecordingForegroundService : Service() {
             }
         }
 
-        val reason = (lastError?.message ?: lastError?.javaClass?.simpleName ?: "microfoon bezet").take(80)
-        stopRecordingWithError("Kon microfoon niet starten: $reason")
+        if (stopOnFailure) {
+            val reason = (lastError?.message ?: lastError?.javaClass?.simpleName ?: "microfoon bezet").take(80)
+            stopRecordingWithError("Kon microfoon niet starten: $reason")
+        }
         return false
+    }
+
+    private suspend fun startNewChunkWithRetry(
+        allowDual: Boolean = true,
+        maxAttempts: Int = 5
+    ): Boolean {
+        val backoffMs = longArrayOf(0L, 450L, 1_000L, 2_000L, 3_500L)
+        for (attempt in 0 until maxAttempts) {
+            if (_snapshot.value.runState != RecorderRunState.RECORDING) return false
+            val wait = backoffMs.getOrElse(attempt) { 3_500L }
+            if (wait > 0L) {
+                _snapshot.value = _snapshot.value.copy(
+                    lastStatus = "Microfoon tijdelijk bezet — herprobeert (${attempt + 1}/$maxAttempts)..."
+                )
+                delay(wait)
+            }
+            if (_snapshot.value.runState != RecorderRunState.RECORDING) return false
+            val useDual = allowDual && attempt == 0
+            if (attempt >= 2) {
+                runCatching { audioDevices.resetToNormalMode() }
+            }
+            if (startNewChunk(allowDual = useDual, stopOnFailure = false)) {
+                return true
+            }
+        }
+        stopRecordingWithError("Microfoon bleef geblokkeerd na $maxAttempts pogingen")
+        return false
+    }
+
+    private fun recoverRecorderAsync(reason: String, allowDual: Boolean = false) {
+        if (_snapshot.value.runState != RecorderRunState.RECORDING) return
+        if (isRotatingChunk || recoveryJob?.isActive == true) return
+        recoveryJob = scope.launch {
+            if (_snapshot.value.runState != RecorderRunState.RECORDING || isRotatingChunk) return@launch
+            isRotatingChunk = true
+            audioDevices.isRecordingActive = false
+            try {
+                finishCurrentChunkAndQueue()
+                delay(250L)
+                if (_snapshot.value.runState == RecorderRunState.RECORDING) {
+                    runCatching { audioDevices.applyRoutingBeforeChunkStart() }
+                    if (startNewChunkWithRetry(allowDual = allowDual, maxAttempts = 5)) {
+                        audioDevices.isRecordingActive = true
+                        refreshLocationAsync()
+                        updateSnapshot(RecorderRunState.RECORDING, reason)
+                        refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
+                    }
+                }
+            } finally {
+                isRotatingChunk = false
+                recoveryJob = null
+            }
+        }
     }
 
     private fun stopRecordingWithError(message: String) {
@@ -387,13 +469,18 @@ class RecordingForegroundService : Service() {
         meterJob?.cancel()
         locationJob?.cancel()
         callResumeJob?.cancel()
+        recoveryJob?.cancel()
+        isRotatingChunk = false
         pausedByCall = false
+        audioDevices.isRecordingActive = false
         runCatching { callMonitor.stop() }
-        runCatching { dualRecorder?.stopAndRelease() }
-        dualRecorder = null
-        runCatching { recorder?.release() }
-        recorder = null
-        activeFile = null
+        synchronized(recorderLock) {
+            runCatching { dualRecorder?.stopAndRelease() }
+            dualRecorder = null
+            runCatching { recorder?.release() }
+            recorder = null
+            activeFile = null
+        }
         activeLocation = CapturedLocation()
         activeChunkLocation = CapturedLocation()
         runCatching { audioDevices.stopMonitoring() }
@@ -406,25 +493,34 @@ class RecordingForegroundService : Service() {
     }
 
     private fun finishCurrentChunkAndQueue() {
-        val file = activeFile
-        val startMs = activeStartMs
-        val hourKey = activeHourKey
-        val chunkLoc = if (activeChunkLocation.label.isNotBlank()) activeChunkLocation else activeLocation
-        activeFile = null
+        val file: File?
+        val startMs: Long
+        val hourKey: String
+        val chunkLoc: CapturedLocation
+        val activeDual: DualMicM4aRecorder?
+        val activeRec: MediaRecorder?
 
-        val activeDual = dualRecorder
-        dualRecorder = null
+        synchronized(recorderLock) {
+            file = activeFile
+            startMs = activeStartMs
+            hourKey = activeHourKey
+            chunkLoc = if (activeChunkLocation.label.isNotBlank()) activeChunkLocation else activeLocation
+            activeFile = null
+            activeDual = dualRecorder
+            dualRecorder = null
+            activeRec = recorder
+            recorder = null
+        }
+
         if (activeDual != null) {
             runCatching { activeDual.stopAndRelease() }
         }
 
-        runCatching {
-            recorder?.stop()
+        if (activeRec != null) {
+            runCatching { activeRec.setOnErrorListener(null) }
+            runCatching { activeRec.stop() }
+            runCatching { activeRec.release() }
         }
-        runCatching {
-            recorder?.release()
-        }
-        recorder = null
 
         if (file != null && file.exists() && file.length() > 1_000) {
             val durationSec = ((System.currentTimeMillis() - startMs) / 1000.0).coerceAtLeast(1.0)
@@ -462,13 +558,24 @@ class RecordingForegroundService : Service() {
         }
     }
 
-    private fun rotateChunk(reason: String) {
-        finishCurrentChunkAndQueue()
-        if (_snapshot.value.runState == RecorderRunState.RECORDING) {
-            if (startNewChunk()) {
-                refreshLocationAsync()
-                updateSnapshot(RecorderRunState.RECORDING, reason)
+    private suspend fun rotateChunk(reason: String) {
+        if (isRotatingChunk) return
+        isRotatingChunk = true
+        audioDevices.isRecordingActive = false
+        try {
+            finishCurrentChunkAndQueue()
+            // Korte rustpauze zodat Android audio-HAL de vorige opname volledig vrijgeeft
+            delay(180L)
+            if (_snapshot.value.runState == RecorderRunState.RECORDING) {
+                runCatching { audioDevices.applyRoutingBeforeChunkStart() }
+                if (startNewChunkWithRetry(allowDual = true, maxAttempts = 5)) {
+                    audioDevices.isRecordingActive = true
+                    refreshLocationAsync()
+                    updateSnapshot(RecorderRunState.RECORDING, reason)
+                }
             }
+        } finally {
+            isRotatingChunk = false
         }
     }
 
@@ -476,8 +583,11 @@ class RecordingForegroundService : Service() {
         if (_snapshot.value.runState != RecorderRunState.RECORDING) return
         pausedByCall = false
         callResumeJob?.cancel()
-        runCatching { dualRecorder?.pause() }
-        runCatching { recorder?.pause() }
+        audioDevices.isRecordingActive = false
+        synchronized(recorderLock) {
+            runCatching { dualRecorder?.pause() }
+            runCatching { recorder?.pause() }
+        }
         resetMeter()
         updateSnapshot(RecorderRunState.PAUSED, "Opname gepauzeerd")
         refreshNotification("Opname gepauzeerd")
@@ -486,23 +596,39 @@ class RecordingForegroundService : Service() {
     private fun resumeRecording(statusMessage: String = "Opname hervat") {
         if (_snapshot.value.runState != RecorderRunState.PAUSED) return
         pausedByCall = false
-        val activeDual = dualRecorder
-        if (activeDual != null) {
+        val activeDual = synchronized(recorderLock) { dualRecorder }
+        if (activeDual != null && activeDual.isActive) {
             runCatching { activeDual.resume() }
+            audioDevices.isRecordingActive = true
             updateSnapshot(RecorderRunState.RECORDING, statusMessage)
             startMeterLoop()
             refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
             return
         }
-        val resumed = runCatching { recorder?.resume() }.isSuccess
+        val resumed = synchronized(recorderLock) {
+            recorder != null && runCatching { recorder?.resume() }.isSuccess
+        }
         if (!resumed) {
-            if (startNewChunk()) {
-                updateSnapshot(RecorderRunState.RECORDING, statusMessage)
-                startMeterLoop()
-                refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
+            updateSnapshot(RecorderRunState.RECORDING, "Microfoon herstarten...")
+            scope.launch {
+                isRotatingChunk = true
+                try {
+                    finishCurrentChunkAndQueue()
+                    delay(200L)
+                    runCatching { audioDevices.applyRoutingBeforeChunkStart() }
+                    if (startNewChunkWithRetry(allowDual = true, maxAttempts = 5)) {
+                        audioDevices.isRecordingActive = true
+                        updateSnapshot(RecorderRunState.RECORDING, statusMessage)
+                        startMeterLoop()
+                        refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
+                    }
+                } finally {
+                    isRotatingChunk = false
+                }
             }
             return
         }
+        audioDevices.isRecordingActive = true
         updateSnapshot(RecorderRunState.RECORDING, statusMessage)
         startMeterLoop()
         refreshNotification("Opname actief — ${LocalArchive.formatHourRange(activeHourKey)}")
@@ -513,7 +639,10 @@ class RecordingForegroundService : Service() {
         meterJob?.cancel()
         locationJob?.cancel()
         callResumeJob?.cancel()
+        recoveryJob?.cancel()
+        isRotatingChunk = false
         pausedByCall = false
+        audioDevices.isRecordingActive = false
         runCatching { callMonitor.stop() }
         finishCurrentChunkAndQueue()
         activeLocation = CapturedLocation()
@@ -558,12 +687,14 @@ class RecordingForegroundService : Service() {
             }
             while (true) {
                 delay(100)
-                if (_snapshot.value.runState != RecorderRunState.RECORDING) {
+                if (_snapshot.value.runState != RecorderRunState.RECORDING || isRotatingChunk) {
                     continue
                 }
-                val rawAmp = runCatching {
-                    dualRecorder?.maxAmplitude ?: recorder?.maxAmplitude ?: 0
-                }.getOrDefault(0)
+                val rawAmp = synchronized(recorderLock) {
+                    runCatching {
+                        dualRecorder?.maxAmplitude ?: recorder?.maxAmplitude ?: 0
+                    }.getOrDefault(0)
+                }
                 // Perceptual curve (sqrt) makes soft speech clearly visible while keeping loud peaks distinct
                 val norm = (kotlin.math.sqrt((rawAmp.coerceIn(0, 28_000) / 28_000.0))).toFloat().coerceIn(0f, 1f)
                 val barVal = norm.coerceAtLeast(0.08f)
@@ -603,6 +734,24 @@ class RecordingForegroundService : Service() {
 
                 totalElapsedSeconds++
                 activeChunkSeconds++
+
+                // Watchdog: herstel opname automatisch als de microfoon-thread onverwacht stopte
+                if (!isRotatingChunk && recoveryJob?.isActive != true) {
+                    val recorderDead = synchronized(recorderLock) {
+                        val d = dualRecorder
+                        val r = recorder
+                        (d == null && r == null) || (d != null && !d.isActive)
+                    }
+                    if (recorderDead) {
+                        recoverRecorderAsync("Opname automatisch hervat na microfoononderbreking", allowDual = false)
+                        continue
+                    }
+                }
+
+                // Ververs wake-lock periodiek bij lange opnamedagen
+                if (totalElapsedSeconds % 1_800L == 0L) {
+                    acquireWakeLock()
+                }
 
                 val nowHourKey = LocalArchive.hourKeyFor(System.currentTimeMillis())
                 val maxChunkSec = currentMaxChunkSec()
@@ -859,6 +1008,8 @@ class RecordingForegroundService : Service() {
         meterJob?.cancel()
         locationJob?.cancel()
         callResumeJob?.cancel()
+        recoveryJob?.cancel()
+        audioDevices.isRecordingActive = false
         runCatching { callMonitor.stop() }
         audioDevices.stopMonitoring()
         releaseWakeLock()

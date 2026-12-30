@@ -80,15 +80,20 @@ object AudioMerger {
             }
             val isM4a = file.name.lowercase(Locale.ROOT).endsWith(".m4a")
             val isSmall = job.durationSec < SMALL_CLIP_THRESHOLD_SEC
-            val sameHour = batch.isEmpty() || batch.first().hourKey == job.hourKey
-            val sameDayClose = batch.isEmpty() || (
-                batch.first().dateKey == job.dateKey &&
-                    kotlin.math.abs(parseIsoMs(job.startTimeIso) - parseIsoMs(batch.first().startTimeIso)) <= 20 * 60_000L
-                )
+            val isContiguous = if (batch.isEmpty()) {
+                true
+            } else {
+                val prev = batch.last()
+                val prevStartMs = LocalArchive.parseIsoMsOrZero(prev.startTimeIso)
+                val prevEndMs = prevStartMs + (prev.durationSec * 1000.0).toLong()
+                val jobStartMs = LocalArchive.parseIsoMsOrZero(job.startTimeIso)
+                val gapMs = jobStartMs - prevEndMs
+                prev.dateKey == job.dateKey && gapMs in -15_000L..90_000L
+            }
             val fitsDuration = batchDuration + job.durationSec <= MAX_GROUP_DURATION_SEC
 
             if (isM4a && isSmall) {
-                if (!(sameHour || sameDayClose) || !fitsDuration) {
+                if (!isContiguous || !fitsDuration) {
                     flushBatch()
                 }
                 batch.add(job)

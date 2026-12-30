@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { DaySummary, SpeakerProfile, TranscriptSegment } from '../types';
 import {
+  compareSegmentsChronologically,
   formatClockTime,
   formatDuration,
   formatDutchDate,
@@ -270,7 +271,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
     const source = isSearchingAll
       ? segments
       : segments.filter((seg) => seg.dateKey === selectedDate);
-    return [...source].sort((a, b) => a.startTimeIso.localeCompare(b.startTimeIso));
+    return [...source].sort(compareSegmentsChronologically);
   }, [segments, selectedDate, isSearchingAll]);
 
   const availableSpeakers = useMemo(() => {
@@ -348,6 +349,9 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
       }
       grp.items.push(seg);
       grp.totalSec += seg.durationSec;
+    }
+    for (const grp of groups) {
+      grp.items.sort(compareSegmentsChronologically);
     }
     groups.sort((a, b) => b.hourKey.localeCompare(a.hourKey));
     return groups;

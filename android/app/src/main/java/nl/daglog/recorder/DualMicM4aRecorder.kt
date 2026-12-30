@@ -36,9 +36,10 @@ class DualMicM4aRecorder(
     private val secondaryDevice: AudioDeviceInfo,
     private val primaryLabel: String,
     private val secondaryLabel: String,
-    private val sampleRate: Int = 16_000,
-    private val bitRate: Int = 48_000,
-    private val onStatusUpdate: ((bothActive: Boolean, label: String) -> Unit)? = null
+    private val sampleRate: Int = 24_000,
+    private val bitRate: Int = 64_000,
+    private val onStatusUpdate: ((bothActive: Boolean, label: String) -> Unit)? = null,
+    private val onUnexpectedStop: ((reason: String) -> Unit)? = null
 ) {
     private var primaryRecord: AudioRecord? = null
     private var secondaryRecord: AudioRecord? = null
@@ -51,6 +52,9 @@ class DualMicM4aRecorder(
     private val paused = AtomicBoolean(false)
     private val latestPeak = AtomicInteger(0)
     private var workerThread: Thread? = null
+
+    val isActive: Boolean
+        get() = running.get() && (workerThread?.isAlive == true)
 
     val maxAmplitude: Int
         get() = latestPeak.getAndSet(0)
@@ -302,8 +306,11 @@ class DualMicM4aRecorder(
             val finalPtsUs = (totalSamplesEncoded * 1_000_000L) / sampleRate
             queuePcmToEncoder(enc, mixedBytes, 0, finalPtsUs, endOfStream = true)
             drainEncoder(enc, mx, bufferInfo, endOfStream = true)
-        } catch (_: Throwable) {
-            // Safely tear down below
+        } catch (e: Throwable) {
+            val wasRunning = running.getAndSet(false)
+            if (wasRunning) {
+                onUnexpectedStop?.invoke(e.message ?: e.javaClass.simpleName)
+            }
         } finally {
             runCatching { enc.stop() }
             runCatching { enc.release() }

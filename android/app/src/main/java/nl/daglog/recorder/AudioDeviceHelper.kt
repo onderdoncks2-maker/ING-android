@@ -35,17 +35,34 @@ class AudioDeviceHelper(
     private var scoStarted = false
     private var currentMode = "auto"
     private var callbackRegistered = false
+    @Volatile
+    var isRecordingActive: Boolean = false
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-            val info = applyPreferredInput(currentMode)
+            val info = if (isRecordingActive) {
+                // Vermijd het omschakelen van AudioManager.mode tijdens een lopende MediaRecorder-opname
+                resolveBestMic(currentMode)
+            } else {
+                applyPreferredInput(currentMode)
+            }
             onActiveMicChanged(info)
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-            val info = applyPreferredInput(currentMode)
+            val info = if (isRecordingActive) {
+                resolveBestMic(currentMode)
+            } else {
+                applyPreferredInput(currentMode)
+            }
             onActiveMicChanged(info)
         }
+    }
+
+    fun applyRoutingBeforeChunkStart(): SelectedMicInfo {
+        val selected = applyPreferredInput(currentMode)
+        onActiveMicChanged(selected)
+        return selected
     }
 
     fun startMonitoring(mode: String): SelectedMicInfo {
@@ -65,6 +82,7 @@ class AudioDeviceHelper(
     }
 
     fun stopMonitoring() {
+        isRecordingActive = false
         if (callbackRegistered) {
             runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
             callbackRegistered = false

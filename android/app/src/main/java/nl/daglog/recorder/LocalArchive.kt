@@ -574,6 +574,7 @@ class LocalArchive(context: Context) {
             return clean.equals(id.trim(), ignoreCase = true)
         }
 
+        var prevStartOffset = 0.0
         result.segments.forEachIndexed { idx, seg ->
             val rawId = seg.speakerId.trim().ifEmpty { "speaker-1" }
             val rawLabel = seg.speakerLabel.trim().ifEmpty { rawId }
@@ -603,13 +604,15 @@ class LocalArchive(context: Context) {
                 }
             }
 
-            val startOffset = seg.startOffsetSec.coerceAtLeast(0.0)
+            val rawStart = seg.startOffsetSec.coerceAtLeast(0.0)
+            val startOffset = if (idx == 0) rawStart else rawStart.coerceAtLeast(prevStartOffset)
+            prevStartOffset = startOffset
             val endOffset = seg.endOffsetSec.coerceAtLeast(startOffset + 1.0)
-            val absStartMs = baseTimeMs + (startOffset * 1000).toLong()
+            val absStartMs = baseTimeMs + (startOffset * 1000.0).toLong()
             val entryDateKey = dateKeyFor(absStartMs)
             val entryHourKey = hourKeyFor(absStartMs)
             val entry = TranscriptEntry(
-                id = "${job.id}-seg-$idx",
+                id = "${job.id}-seg-%04d".format(Locale.US, idx),
                 dateKey = entryDateKey,
                 hourKey = entryHourKey,
                 clipFileName = job.clipFileName,
@@ -649,7 +652,7 @@ class LocalArchive(context: Context) {
         // Sla eerst speakers.json en segments.json atomisch op zodat .txt nooit vooruit kan lopen op de tijdlijn
         saveSpeakers(speakers)
         existingSegments.addAll(added)
-        saveSegments(existingSegments.sortedBy { it.startTimeIso })
+        saveSegments(existingSegments.sortedWith(segmentChronologicalComparator))
 
         // Schrijf daarna elke regel naar het bijhorende echte uurbestand
         val initializedHours = mutableSetOf<String>()
@@ -741,7 +744,7 @@ class LocalArchive(context: Context) {
 
                 existingSegments.add(
                     TranscriptEntry(
-                        id = "recovered-$hourKey-$hh$mm$ss-$lineIdx",
+                        id = "recovered-$hourKey-$hh$mm$ss-%04d".format(Locale.US, lineIdx),
                         dateKey = dateKey,
                         hourKey = hourKey,
                         clipFileName = "",
@@ -762,7 +765,7 @@ class LocalArchive(context: Context) {
             saveSpeakersWithoutBackup(speakers)
         }
         if (addedCount > 0) {
-            saveSegmentsWithoutBackup(existingSegments.sortedBy { it.startTimeIso })
+            saveSegmentsWithoutBackup(existingSegments.sortedWith(segmentChronologicalComparator))
             SharedArchiveBackup.scheduleSync(appContext, this)
         }
         return addedCount
@@ -816,7 +819,7 @@ class LocalArchive(context: Context) {
 
         val existing = loadSegments().toMutableList()
         existing.add(entry)
-        saveSegments(existing.sortedBy { it.startTimeIso })
+        saveSegments(existing.sortedWith(segmentChronologicalComparator))
 
         val txtFile = getHourlyTranscriptFile(hourKey)
         if (!txtFile.exists()) {
@@ -896,12 +899,19 @@ class LocalArchive(context: Context) {
     }
 
     companion object {
-        private val isoPrefixRegex = Regex("""^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2}):(\d{2})""")
+        private val isoPrefixRegex = Regex("""^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?""")
+        private val trailingSegIndexRegex = Regex("""(?:-seg-|-)(\d+)$""")
+
+        fun extractTrailingSequenceIndex(id: String): Int {
+            val m = trailingSegIndexRegex.find(id.trim()) ?: return Int.MAX_VALUE
+            return m.groupValues[1].toIntOrNull() ?: Int.MAX_VALUE
+        }
 
         val segmentChronologicalComparator = compareBy<TranscriptEntry>(
             { parseIsoMsOrZero(it.startTimeIso) },
-            { it.startTimeIso },
             { it.offsetStartSec },
+            { extractTrailingSequenceIndex(it.id) },
+            { it.startTimeIso },
             { it.id }
         )
 
@@ -920,7 +930,7 @@ class LocalArchive(context: Context) {
         fun canonicalHourKey(entry: TranscriptEntry): String {
             val m = isoPrefixRegex.find(entry.startTimeIso.trim())
             if (m != null) {
-                return "${m.groupValues[1]}T${m.groupValues[2]}"
+                return "${m.groupValues[1]}-${m.groupValues[2]}-${m.groupValues[3]}T${m.groupValues[4]}"
             }
             if (entry.hourKey.isNotBlank()) return entry.hourKey
             if (entry.dateKey.isNotBlank()) return "${entry.dateKey}T00"
@@ -929,13 +939,39 @@ class LocalArchive(context: Context) {
 
         fun canonicalDateKey(entry: TranscriptEntry): String {
             val m = isoPrefixRegex.find(entry.startTimeIso.trim())
-            if (m != null) return m.groupValues[1]
+            if (m != null) return "${m.groupValues[1]}-${m.groupValues[2]}-${m.groupValues[3]}"
             return entry.dateKey
         }
 
         fun parseIsoMsOrZero(iso: String): Long {
             val trimmed = iso.trim()
             if (trimmed.isEmpty()) return 0L
+            val m = isoPrefixRegex.find(trimmed)
+            if (m != null) {
+                val year = m.groupValues[1].toIntOrNull()
+                val month = m.groupValues[2].toIntOrNull()
+                val day = m.groupValues[3].toIntOrNull()
+                val hour = m.groupValues[4].toIntOrNull()
+                val minute = m.groupValues[5].toIntOrNull()
+                val second = m.groupValues[6].toIntOrNull()
+                val fracRaw = m.groupValues[7]
+                val millis = if (fracRaw.isNotEmpty()) {
+                    fracRaw.padEnd(3, '0').take(3).toIntOrNull() ?: 0
+                } else {
+                    0
+                }
+                if (year != null && month != null && day != null && hour != null && minute != null && second != null) {
+                    val cal = java.util.Calendar.getInstance()
+                    cal.set(java.util.Calendar.YEAR, year)
+                    cal.set(java.util.Calendar.MONTH, (month - 1).coerceIn(0, 11))
+                    cal.set(java.util.Calendar.DAY_OF_MONTH, day.coerceIn(1, 31))
+                    cal.set(java.util.Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
+                    cal.set(java.util.Calendar.MINUTE, minute.coerceIn(0, 59))
+                    cal.set(java.util.Calendar.SECOND, second.coerceIn(0, 59))
+                    cal.set(java.util.Calendar.MILLISECOND, millis.coerceIn(0, 999))
+                    return cal.timeInMillis
+                }
+            }
             val patterns = listOf(
                 "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
                 "yyyy-MM-dd'T'HH:mm:ss'Z'",
