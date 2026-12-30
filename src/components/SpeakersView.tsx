@@ -62,7 +62,7 @@ export const SpeakersView: React.FC<SpeakersViewProps> = ({
       </div>
 
       {sortedSpeakers.length === 0 ? (
-        <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 px-6 py-14 text-center">
+        <section className="liquid-glass rounded-[28px] px-6 py-14 text-center">
           <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
             Nog geen sprekers herkend
           </p>
@@ -80,7 +80,7 @@ export const SpeakersView: React.FC<SpeakersViewProps> = ({
             return (
               <section
                 key={sp.id}
-                className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-5 space-y-4"
+                className="liquid-glass rounded-[28px] p-5 space-y-4"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -132,7 +132,7 @@ export const SpeakersView: React.FC<SpeakersViewProps> = ({
                     value={sp.voiceProfile}
                     onChange={(e) => handleSavePatch(sp, { voiceProfile: e.target.value })}
                     placeholder="Bijv. rustige lage mannenstem, spreekt duidelijk"
-                    className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs text-zinc-800 dark:text-zinc-200 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-orange-600/30"
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-black/[0.08] dark:border-white/[0.12] bg-black/[0.03] dark:bg-white/[0.05] text-xs text-[#1D1D1F] dark:text-[#F5F5F7] placeholder:text-black/40 dark:placeholder:text-white/40 focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50"
                   />
                 </div>
 
@@ -158,8 +158,8 @@ export const SpeakersView: React.FC<SpeakersViewProps> = ({
                     onClick={() => handleSavePatch(sp, { isSelf: !sp.isSelf })}
                     className={`min-h-[34px] inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                       sp.isSelf
-                        ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                        : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300'
+                        ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+                        : 'bg-black/[0.06] dark:bg-white/[0.1] text-black/70 dark:text-white/75'
                     }`}
                   >
                     <UserCheck className="w-3.5 h-3.5" />

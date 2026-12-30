@@ -43,13 +43,16 @@ data class ServiceSnapshot(
     val activeSpeakerColorHex: Long = 0xFFFF6200,
     val waveformBars: List<Float> = List(28) { 0.08f },
     val nextChunkRemainingSec: Long = 900L,
-    val lastExportedAudioPath: String = ""
+    val lastExportedAudioPath: String = "",
+    val activeMicLabel: String = "Telefoonmicrofoon",
+    val activeMicIsHeadset: Boolean = false
 )
 
 class RecordingForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var archive: LocalArchive
+    private lateinit var audioDevices: AudioDeviceHelper
     private var recorder: MediaRecorder? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var timerJob: Job? = null
@@ -66,6 +69,12 @@ class RecordingForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         archive = LocalArchive(this)
+        audioDevices = AudioDeviceHelper(this) { info ->
+            _snapshot.value = _snapshot.value.copy(
+                activeMicLabel = info.label,
+                activeMicIsHeadset = info.isHeadset
+            )
+        }
         createNotificationChannel()
     }
 
@@ -77,6 +86,8 @@ class RecordingForegroundService : Service() {
             ACTION_STOP -> stopRecordingSession()
             ACTION_FLUSH_QUEUE -> triggerQueueWorker()
             ACTION_RETRY_FAILED -> retryFailedAndStartWorker()
+            ACTION_COMPACT_QUEUE -> compactAndProcessQueue()
+            ACTION_CLEAR_QUEUE -> clearQueue()
         }
         return START_STICKY
     }
@@ -99,6 +110,11 @@ class RecordingForegroundService : Service() {
         }
 
         totalElapsedSeconds = 0L
+        val selectedMic = audioDevices.startMonitoring(archive.micMode)
+        _snapshot.value = _snapshot.value.copy(
+            activeMicLabel = selectedMic.label,
+            activeMicIsHeadset = selectedMic.isHeadset
+        )
         startNewChunk()
         updateSnapshot(RecorderRunState.RECORDING, "Opname actief — veilig in broekzak")
         startTimerLoop()
@@ -206,6 +222,7 @@ class RecordingForegroundService : Service() {
         timerJob?.cancel()
         meterJob?.cancel()
         finishCurrentChunkAndQueue()
+        audioDevices.stopMonitoring()
         releaseWakeLock()
         resetMeter()
         updateSnapshot(RecorderRunState.IDLE, "Opname opgeslagen")
@@ -254,8 +271,8 @@ class RecordingForegroundService : Service() {
     }
 
     private fun currentMaxChunkSec(): Long {
-        val fastLive = archive.liveSpeakerMode && archive.loadSpeakers().isNotEmpty()
-        return if (fastLive) 15L else archive.chunkSeconds.toLong()
+        val fastMode = archive.liveSpeakerMode
+        return if (fastMode) minOf(300L, archive.chunkSeconds.toLong()) else archive.chunkSeconds.toLong()
     }
 
     private fun startTimerLoop() {
@@ -269,15 +286,15 @@ class RecordingForegroundService : Service() {
                 activeChunkSeconds++
 
                 val nowHourKey = LocalArchive.hourKeyFor(System.currentTimeMillis())
-                val fastLive = archive.liveSpeakerMode && archive.loadSpeakers().isNotEmpty()
-                val maxChunkSec = if (fastLive) 15L else archive.chunkSeconds.toLong()
+                val maxChunkSec = currentMaxChunkSec()
                 val remainingSec = (maxChunkSec - activeChunkSeconds).coerceAtLeast(0L)
 
                 if (nowHourKey != activeHourKey) {
                     val finishedRange = LocalArchive.formatHourRange(activeHourKey)
                     rotateChunk("Uurblok $finishedRange afgerond")
                 } else if (activeChunkSeconds >= maxChunkSec) {
-                    rotateChunk(if (fastLive) "Live sprekerscheck uitgevoerd" else "Blok van 15 min opgeslagen — wachtrij gestart")
+                    val labelMin = (maxChunkSec / 60L).coerceAtLeast(1L)
+                    rotateChunk("Blok van ${labelMin} min opgeslagen — wachtrij gestart")
                 } else {
                     _snapshot.value = _snapshot.value.copy(
                         elapsedSeconds = totalElapsedSeconds,
@@ -351,13 +368,27 @@ class RecordingForegroundService : Service() {
                     )
                 } catch (e: RateLimitException) {
                     lastRequestFinishedMs = System.currentTimeMillis()
+                    if (e.quotaType == "daily") {
+                        val updated = archive.loadQueue().map {
+                            if (it.id == pending.id) {
+                                it.copy(lastError = "Daglimiet (429) bereikt — wacht op reset of gebruik betaalde sleutel")
+                            } else it
+                        }
+                        archive.saveQueue(updated)
+                        _snapshot.value = _snapshot.value.copy(
+                            queueCount = updated.size,
+                            lastStatus = "Daglimiet API (429) bereikt — wacht tot morgen of stel een betaalde GEMINI_API_KEY in (${updated.size} in wachtrij)"
+                        )
+                        break
+                    }
                     val nextAttempts = pending.attempts + 1
-                    val retrySec = maxOf(RATE_LIMIT_RETRY_SEC, e.retryAfterSec)
+                    val baseRetrySec = maxOf(RATE_LIMIT_RETRY_SEC, e.retryAfterSec)
+                    val retrySec = (baseRetrySec + (nextAttempts - 1).coerceIn(0, 5) * 30).coerceAtMost(300)
                     val updated = archive.loadQueue().map {
                         if (it.id == pending.id) {
                             it.copy(
                                 attempts = nextAttempts,
-                                lastError = "Rate-limit (429) — herprobeert over ${retrySec}s"
+                                lastError = "Minuutlimiet (429) — herprobeert over ${retrySec}s"
                             )
                         } else it
                     }
@@ -365,7 +396,7 @@ class RecordingForegroundService : Service() {
                     if (nextAttempts >= MAX_RATE_LIMIT_ATTEMPTS) {
                         _snapshot.value = _snapshot.value.copy(
                             queueCount = updated.size,
-                            lastStatus = "Rate-limit (429) na $nextAttempts pogingen (${updated.size} in wachtrij)"
+                            lastStatus = "Rate-limit (429) na $nextAttempts pogingen — tik 'Bundel & verwerk' (${updated.size} in wachtrij)"
                         )
                         break
                     }
@@ -373,7 +404,7 @@ class RecordingForegroundService : Service() {
                     while (remainingRetrySec > 0) {
                         _snapshot.value = _snapshot.value.copy(
                             queueCount = updated.size,
-                            lastStatus = "Limiet bereikt (429) — herprobeert over ${remainingRetrySec}s (${updated.size} in wachtrij)"
+                            lastStatus = "Minuutlimiet (429) — hervat over ${remainingRetrySec}s (${updated.size} in wachtrij)"
                         )
                         delay(1_000L)
                         remainingRetrySec--
@@ -486,6 +517,7 @@ class RecordingForegroundService : Service() {
     override fun onDestroy() {
         timerJob?.cancel()
         meterJob?.cancel()
+        audioDevices.stopMonitoring()
         releaseWakeLock()
         scope.cancel()
         super.onDestroy()
@@ -505,19 +537,48 @@ class RecordingForegroundService : Service() {
         triggerQueueWorker()
     }
 
+    private fun compactAndProcessQueue() {
+        scope.launch {
+            _snapshot.value = _snapshot.value.copy(
+                lastStatus = "Kleine wachtrijblokken worden gebundeld..."
+            )
+            val result = AudioMerger.compactQueue(archive)
+            _snapshot.value = _snapshot.value.copy(
+                queueCount = result.afterCount,
+                lastStatus = if (result.beforeCount > result.afterCount) {
+                    "Wachtrij gebundeld: ${result.beforeCount} → ${result.afterCount} blokken. Transcriptie gestart..."
+                } else {
+                    "Wachtrij gecontroleerd (${result.afterCount} blokken). Transcriptie gestart..."
+                }
+            )
+            triggerQueueWorker()
+        }
+    }
+
+    private fun clearQueue() {
+        queueJob?.cancel()
+        archive.saveQueue(emptyList())
+        _snapshot.value = _snapshot.value.copy(
+            queueCount = 0,
+            lastStatus = "Wachtrij geleegd"
+        )
+    }
+
     companion object {
         const val CHANNEL_ID = "daglog_recording_channel"
         const val NOTIFICATION_ID = 1001
         const val WAVEFORM_BAR_COUNT = 28
         private const val QUEUE_GAP_MS = 25_000L
         private const val RATE_LIMIT_RETRY_SEC = 60
-        private const val MAX_RATE_LIMIT_ATTEMPTS = 10
+        private const val MAX_RATE_LIMIT_ATTEMPTS = 12
         const val ACTION_START = "nl.daglog.recorder.START"
         const val ACTION_PAUSE = "nl.daglog.recorder.PAUSE"
         const val ACTION_RESUME = "nl.daglog.recorder.RESUME"
         const val ACTION_STOP = "nl.daglog.recorder.STOP"
         const val ACTION_FLUSH_QUEUE = "nl.daglog.recorder.FLUSH_QUEUE"
         const val ACTION_RETRY_FAILED = "nl.daglog.recorder.RETRY_FAILED"
+        const val ACTION_COMPACT_QUEUE = "nl.daglog.recorder.COMPACT_QUEUE"
+        const val ACTION_CLEAR_QUEUE = "nl.daglog.recorder.CLEAR_QUEUE"
 
         private val _snapshot = MutableStateFlow(ServiceSnapshot())
         val snapshot: StateFlow<ServiceSnapshot> = _snapshot

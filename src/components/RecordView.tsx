@@ -13,9 +13,11 @@ import {
   SunMedium,
   AlertCircle,
   Clock,
+  Headphones,
+  RefreshCw,
 } from 'lucide-react';
 import type { RecorderSettings, SpeakerProfile } from '../types';
-import type { LiveSpeakerState } from '../hooks/useContinuousRecorder';
+import type { AudioInputOption, LiveSpeakerState } from '../hooks/useContinuousRecorder';
 import { formatDuration, formatTimer } from '../lib/storage';
 import { supportsFileSystemAccess } from '../lib/export';
 
@@ -40,6 +42,10 @@ interface RecordViewProps {
   isOnline: boolean;
   settings: RecorderSettings;
   autoSaveFileName: string | null;
+  availableMics: AudioInputOption[];
+  activeMicLabel: string;
+  activeMicIsHeadset: boolean;
+  onRefreshMics: () => void;
   lastNotice: string | null;
   errorMessage: string | null;
   onStart: () => void;
@@ -48,6 +54,7 @@ interface RecordViewProps {
   onStop: () => void;
   onFlushNow: () => void;
   onUploadFile: (file: File) => void;
+  onUploadFiles?: (files: File[]) => void;
   onUpdateSettings: (patch: Partial<RecorderSettings>) => void;
   onPickAutoSaveFile: () => void;
   onClearAutoSaveFile: () => void;
@@ -78,6 +85,10 @@ export const RecordView: React.FC<RecordViewProps> = ({
   isOnline,
   settings,
   autoSaveFileName,
+  availableMics,
+  activeMicLabel,
+  activeMicIsHeadset,
+  onRefreshMics,
   lastNotice,
   errorMessage,
   onStart,
@@ -86,6 +97,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
   onStop,
   onFlushNow,
   onUploadFile,
+  onUploadFiles,
   onUpdateSettings,
   onPickAutoSaveFile,
   onClearAutoSaveFile,
@@ -101,9 +113,13 @@ export const RecordView: React.FC<RecordViewProps> = ({
   const canAutoSave = supportsFileSystemAccess();
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      onUploadFile(file);
+    const selected = e.target.files ? Array.from(e.target.files) : [];
+    if (selected.length > 0) {
+      if (onUploadFiles) {
+        onUploadFiles(selected);
+      } else {
+        onUploadFile(selected[0]);
+      }
     }
     e.target.value = '';
   };
@@ -130,7 +146,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
       )}
 
       {/* Primary Recorder Deck */}
-      <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-6 sm:p-7">
+      <section className="liquid-glass rounded-[28px] p-6 sm:p-7">
         <div className="flex items-center justify-between gap-3">
           <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
             {isActive
@@ -163,6 +179,17 @@ export const RecordView: React.FC<RecordViewProps> = ({
               ? `${settings.autoSplitOnHour ? 'Automatische uurindeling · ' : ''}Blokken van ${settings.chunkDurationSec >= 60 ? `${settings.chunkDurationSec / 60} min` : `${settings.chunkDurationSec}s`} · ${settings.diarize ? 'Sprekerherkenning aan' : 'Snelle transcriptie'}`
               : `Volgend blok over ${formatDuration(Math.max(0, settings.chunkDurationSec - chunkSeconds))}${settings.autoSplitOnHour ? ` · Uurwissel over ${formatDuration(secondsToNextHour)}` : ''}${skippedSilentChunks > 0 ? ` · ${skippedSilentChunks} stille ${skippedSilentChunks === 1 ? 'pauze' : 'pauzes'} overgeslagen` : ''}`}
           </p>
+          <div className="mt-2.5 flex items-center justify-center gap-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+            {activeMicIsHeadset ? (
+              <Headphones className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            ) : (
+              <Mic className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+            )}
+            <span className="truncate max-w-[260px]">
+              {activeMicIsHeadset ? 'Oortjes / headset: ' : 'Microfoon: '}
+              {activeMicLabel}
+            </span>
+          </div>
         </div>
 
         {/* Live Waveform + Geluidsniveau */}
@@ -178,10 +205,10 @@ export const RecordView: React.FC<RecordViewProps> = ({
             : displayLevel < 0.14
             ? { label: 'Stil', color: 'text-zinc-500 dark:text-zinc-400', dot: 'bg-zinc-500' }
             : displayLevel < 0.38
-            ? { label: 'Zacht geluid', color: 'text-amber-600 dark:text-amber-400', dot: 'bg-amber-400' }
+            ? { label: 'Zacht geluid', color: 'text-[#007AFF] dark:text-[#0A84FF]', dot: 'bg-[#007AFF]/70 dark:bg-[#0A84FF]/70' }
             : displayLevel < 0.72
-            ? { label: 'Normaal geluid', color: 'text-orange-600 dark:text-orange-400', dot: 'bg-orange-500' }
-            : { label: 'Hard geluid', color: 'text-red-600 dark:text-red-400', dot: 'bg-red-500' };
+            ? { label: 'Normaal geluid', color: 'text-[#007AFF] dark:text-[#0A84FF]', dot: 'bg-[#007AFF] dark:bg-[#0A84FF]' }
+            : { label: 'Hard geluid', color: 'text-[#FF3B30]', dot: 'bg-[#FF3B30]' };
 
           return (
             <div className="mt-6">
@@ -191,14 +218,14 @@ export const RecordView: React.FC<RecordViewProps> = ({
               >
                 {bars.map((value, idx) => {
                   const barColor = !isActive
-                    ? 'bg-zinc-200 dark:bg-zinc-800'
+                    ? 'bg-black/[0.12] dark:bg-white/[0.16]'
                     : value < 0.16
-                    ? 'bg-zinc-400 dark:bg-zinc-700'
+                    ? 'bg-black/[0.22] dark:bg-white/[0.26]'
                     : value < 0.4
-                    ? 'bg-amber-400 dark:bg-amber-400'
+                    ? 'bg-[#007AFF]/65 dark:bg-[#0A84FF]/65'
                     : value < 0.72
-                    ? 'bg-orange-600 dark:bg-orange-500'
-                    : 'bg-red-500 dark:bg-red-500';
+                    ? 'bg-[#007AFF] dark:bg-[#0A84FF]'
+                    : 'bg-[#FF3B30]';
                   return (
                     <div
                       key={idx}
@@ -226,14 +253,14 @@ export const RecordView: React.FC<RecordViewProps> = ({
                       (piek ~{peakDb})
                     </span>
                   )}
-                  <div className="w-20 h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                  <div className="w-20 h-1.5 rounded-full bg-black/[0.1] dark:bg-white/[0.14] overflow-hidden">
                     <div
                       className={`h-full transition-all duration-100 ${
                         displayLevel < 0.38
-                          ? 'bg-amber-400'
+                          ? 'bg-[#007AFF]/70 dark:bg-[#0A84FF]/70'
                           : displayLevel < 0.72
-                          ? 'bg-orange-500'
-                          : 'bg-red-500'
+                          ? 'bg-[#007AFF] dark:bg-[#0A84FF]'
+                          : 'bg-[#FF3B30]'
                       }`}
                       style={{ width: `${Math.round(displayLevel * 100)}%` }}
                     />
@@ -242,7 +269,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
               </div>
 
               {isActive && (
-                <div className="mt-3 rounded-xl bg-zinc-100 dark:bg-zinc-950/70 border border-zinc-200/70 dark:border-zinc-800 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                <div className="mt-3 rounded-2xl liquid-glass-inset px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
                   {knownSpeakers.length === 0 ? (
                     <span className="text-zinc-500 dark:text-zinc-400">
                       Live sprekerherkenning start zodra er sprekers in je lijst staan.
@@ -255,7 +282,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
                           style={{
                             backgroundColor:
                               knownSpeakers.find((s) => s.id === liveSpeaker.speakerId)?.color ||
-                              '#f97316',
+                              '#007AFF',
                           }}
                         />
                         <span className="truncate">
@@ -281,9 +308,9 @@ export const RecordView: React.FC<RecordViewProps> = ({
         })()}
 
         {/* Chunk Progress Hairline */}
-        <div className="mt-3 h-1 w-full rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden">
+        <div className="mt-3 h-1 w-full rounded-full bg-black/[0.08] dark:bg-white/[0.12] overflow-hidden">
           <div
-            className="h-full bg-orange-600 dark:bg-orange-500 transition-all duration-300"
+            className="h-full bg-[#007AFF] dark:bg-[#0A84FF] transition-all duration-300"
             style={{ width: `${status === 'idle' ? 0 : chunkPct}%` }}
           />
         </div>
@@ -294,7 +321,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
             <button
               type="button"
               onClick={onStart}
-              className="group relative flex items-center justify-center w-20 h-20 rounded-full bg-orange-600 hover:bg-orange-700 active:scale-95 text-white shadow-sm transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-orange-600"
+              className="group relative flex items-center justify-center w-20 h-20 rounded-full bg-[#FF3B30] hover:brightness-105 active:scale-95 text-white shadow-[0_12px_30px_-6px_rgba(255,59,48,0.55)] transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#FF3B30]"
               aria-label="Start opname"
             >
               <Mic className="w-8 h-8" />
@@ -304,7 +331,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
               <button
                 type="button"
                 onClick={isActive ? onPause : onResume}
-                className="flex items-center justify-center w-14 h-14 rounded-full bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-zinc-900 dark:text-zinc-100 active:scale-95 transition-all cursor-pointer"
+                className="flex items-center justify-center w-14 h-14 rounded-full bg-black/[0.06] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:hover:bg-white/[0.16] text-[#1D1D1F] dark:text-white active:scale-95 transition-all cursor-pointer"
                 aria-label={isActive ? 'Pauzeer opname' : 'Hervat opname'}
               >
                 {isActive ? <Pause className="w-6 h-6" /> : <Play className="w-6 h-6 ml-0.5" />}
@@ -313,7 +340,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
               <button
                 type="button"
                 onClick={onStop}
-                className="flex items-center justify-center w-20 h-20 rounded-full bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 active:scale-95 transition-all cursor-pointer"
+                className="flex items-center justify-center w-20 h-20 rounded-full bg-[#FF3B30] hover:brightness-105 text-white shadow-[0_12px_30px_-6px_rgba(255,59,48,0.55)] active:scale-95 transition-all cursor-pointer"
                 aria-label="Stop opname"
               >
                 <Square className="w-7 h-7 fill-current" />
@@ -324,7 +351,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
                 onClick={onFlushNow}
                 disabled={!isActive}
                 title="Schrijf huidig blok direct uit"
-                className="flex items-center justify-center w-14 h-14 rounded-full bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-zinc-900 dark:text-zinc-100 disabled:opacity-40 active:scale-95 transition-all cursor-pointer"
+                className="flex items-center justify-center w-14 h-14 rounded-full bg-black/[0.06] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:hover:bg-white/[0.16] text-[#1D1D1F] dark:text-white disabled:opacity-40 active:scale-95 transition-all cursor-pointer"
                 aria-label="Schrijf blok nu uit"
               >
                 <FastForward className="w-5 h-5" />
@@ -373,7 +400,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
                 <button
                   type="button"
                   onClick={onRetryQueue}
-                  className="px-2.5 py-1 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-medium cursor-pointer transition-colors"
+                  className="px-2.5 py-1 rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] hover:brightness-105 text-white text-[11px] font-medium cursor-pointer transition"
                 >
                   Mislukte opnieuw proberen
                 </button>
@@ -389,7 +416,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          className="min-h-[48px] flex items-center justify-center gap-2 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 px-4 py-3 text-sm font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer whitespace-nowrap"
+          className="liquid-glass min-h-[48px] flex items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-medium text-[#1D1D1F] dark:text-[#F5F5F7] hover:brightness-95 dark:hover:brightness-110 transition cursor-pointer whitespace-nowrap"
         >
           <Upload className="w-4 h-4 shrink-0" />
           <span className="truncate">Upload audio</span>
@@ -397,7 +424,8 @@ export const RecordView: React.FC<RecordViewProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          accept="audio/*,.m4a,.mp3,.wav,.ogg,.webm"
+          multiple
+          accept="audio/*,.m4a,.mp3,.wav,.ogg,.webm,.aac,.flac,.mp4"
           className="hidden"
           onChange={handleFileChange}
         />
@@ -405,7 +433,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
         <button
           type="button"
           onClick={() => setShowSettings((prev) => !prev)}
-          className="min-h-[48px] flex items-center justify-center gap-2 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 px-4 py-3 text-sm font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer whitespace-nowrap"
+          className="liquid-glass min-h-[48px] flex items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-medium text-[#1D1D1F] dark:text-[#F5F5F7] hover:brightness-95 dark:hover:brightness-110 transition cursor-pointer whitespace-nowrap"
         >
           <SlidersHorizontal className="w-4 h-4 shrink-0" />
           <span>Instellingen</span>
@@ -415,7 +443,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
 
       {/* Collapsible Recording Settings */}
       {showSettings && (
-        <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-5 sm:p-6 space-y-5">
+        <section className="liquid-glass rounded-[28px] p-5 sm:p-6 space-y-5">
           <div>
             <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-900 dark:text-zinc-100">
               <Clock className="w-4 h-4 text-zinc-500" />
@@ -468,6 +496,63 @@ export const RecordView: React.FC<RecordViewProps> = ({
             </div>
           </div>
 
+          <div className="space-y-2.5 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                <Headphones className="w-4 h-4 text-emerald-500" />
+                <span>Microfoon &amp; oortjes</span>
+              </div>
+              <button
+                type="button"
+                onClick={onRefreshMics}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Ververs
+              </button>
+            </div>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              In <strong>Automatisch</strong> kiest Daglog direct de beste verbonden microfoon (USB, Bluetooth-oortjes of headset) zodra deze is aangesloten.
+            </p>
+            <div className="grid grid-cols-3 gap-1 p-1 bg-zinc-100 dark:bg-zinc-800 rounded-xl">
+              {(
+                [
+                  { id: 'auto', label: 'Automatisch' },
+                  { id: 'headset', label: 'Oortjes' },
+                  { id: 'device', label: 'Kies zelf' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onUpdateSettings({ micMode: opt.id })}
+                  className={`min-h-[38px] rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    settings.micMode === opt.id
+                      ? 'bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                      : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {settings.micMode === 'device' && availableMics.length > 0 && (
+              <select
+                value={settings.preferredMicId}
+                onChange={(e) => onUpdateSettings({ preferredMicId: e.target.value })}
+                className="w-full min-h-[42px] rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 text-xs text-zinc-900 dark:text-zinc-100"
+              >
+                <option value="">Standaard (beste kwaliteit)</option>
+                {availableMics.map((mic) => (
+                  <option key={mic.deviceId} value={mic.deviceId}>
+                    {mic.isHeadset ? '🎧 ' : '🎤 '}
+                    {mic.label}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
           <div className="space-y-3 pt-2 border-t border-zinc-100 dark:border-zinc-800">
             <label className="flex items-center justify-between gap-4 min-h-[44px] cursor-pointer">
               <div>
@@ -482,7 +567,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
                 type="checkbox"
                 checked={settings.autoSplitOnHour}
                 onChange={(e) => onUpdateSettings({ autoSplitOnHour: e.target.checked })}
-                className="w-5 h-5 accent-orange-600 cursor-pointer shrink-0"
+                className="w-5 h-5 accent-[#007AFF] dark:accent-[#0A84FF] cursor-pointer shrink-0"
               />
             </label>
 
@@ -499,7 +584,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
                 type="checkbox"
                 checked={settings.autoExportPerHour}
                 onChange={(e) => onUpdateSettings({ autoExportPerHour: e.target.checked })}
-                className="w-5 h-5 accent-orange-600 cursor-pointer shrink-0"
+                className="w-5 h-5 accent-[#007AFF] dark:accent-[#0A84FF] cursor-pointer shrink-0"
               />
             </label>
 
@@ -516,7 +601,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
                 type="checkbox"
                 checked={settings.keepAudioClips}
                 onChange={(e) => onUpdateSettings({ keepAudioClips: e.target.checked })}
-                className="w-5 h-5 accent-orange-600 cursor-pointer shrink-0"
+                className="w-5 h-5 accent-[#007AFF] dark:accent-[#0A84FF] cursor-pointer shrink-0"
               />
             </label>
 
@@ -533,7 +618,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
                 type="checkbox"
                 checked={settings.diarize}
                 onChange={(e) => onUpdateSettings({ diarize: e.target.checked })}
-                className="w-5 h-5 accent-orange-600 cursor-pointer shrink-0"
+                className="w-5 h-5 accent-[#007AFF] dark:accent-[#0A84FF] cursor-pointer shrink-0"
               />
             </label>
 
@@ -550,7 +635,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
                 type="checkbox"
                 checked={settings.skipSilence}
                 onChange={(e) => onUpdateSettings({ skipSilence: e.target.checked })}
-                className="w-5 h-5 accent-orange-600 cursor-pointer shrink-0"
+                className="w-5 h-5 accent-[#007AFF] dark:accent-[#0A84FF] cursor-pointer shrink-0"
               />
             </label>
 
@@ -567,7 +652,7 @@ export const RecordView: React.FC<RecordViewProps> = ({
                 type="checkbox"
                 checked={settings.keepScreenAwake}
                 onChange={(e) => onUpdateSettings({ keepScreenAwake: e.target.checked })}
-                className="w-5 h-5 accent-orange-600 cursor-pointer shrink-0"
+                className="w-5 h-5 accent-[#007AFF] dark:accent-[#0A84FF] cursor-pointer shrink-0"
               />
             </label>
           </div>

@@ -59,7 +59,26 @@ function normalizeMimeType(raw?: string): string {
   return allowed[base] ?? 'audio/webm';
 }
 
-function extractGeminiError(err: unknown): { status: number; message: string } {
+interface GeminiErrorInfo {
+  status: number;
+  message: string;
+  retryAfterSec?: number;
+  quotaType?: 'minute' | 'daily' | 'other';
+}
+
+function parseRetryAfterSeconds(raw: string): number {
+  const secMatch = raw.match(/retry\s*(?:in|after)?\s*([\d.]+)\s*s/i) ||
+    raw.match(/"retryDelay"\s*:\s*"([\d.]+)s"/i);
+  if (secMatch) {
+    const parsed = Math.ceil(Number(secMatch[1]));
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(300, Math.max(30, parsed));
+    }
+  }
+  return 60;
+}
+
+function extractGeminiError(err: unknown): GeminiErrorInfo {
   const raw = err instanceof Error ? err.message : String(err);
   if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('401') || raw.includes('403')) {
     return {
@@ -68,9 +87,27 @@ function extractGeminiError(err: unknown): { status: number; message: string } {
     };
   }
   if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+    const lower = raw.toLowerCase();
+    const isDaily =
+      lower.includes('perday') ||
+      lower.includes('per day') ||
+      lower.includes('requestsperday') ||
+      lower.includes('daily');
+    const retryAfterSec = parseRetryAfterSeconds(raw);
+    if (isDaily) {
+      return {
+        status: 429,
+        quotaType: 'daily',
+        retryAfterSec: 300,
+        message:
+          'Daglimiet (429) van de gratis Gemini API bereikt. Wacht tot de daglimiet reset of stel een betaalde GEMINI_API_KEY in via Settings > Secrets.',
+      };
+    }
     return {
       status: 429,
-      message: 'Limiet bereikt voor de transcriptie-API. Wacht even en probeer het opnieuw.',
+      quotaType: 'minute',
+      retryAfterSec,
+      message: `Limiet (429) bereikt — wacht ${retryAfterSec}s en probeer opnieuw.`,
     };
   }
   if (!process.env.GEMINI_API_KEY) {
@@ -85,8 +122,113 @@ function extractGeminiError(err: unknown): { status: number; message: string } {
   };
 }
 
+// Never cache or index audio/transcript API payloads
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+});
+
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(process.cwd(), 'package.json');
+    const raw = fs.readFileSync(pkgPath, 'utf8');
+    const parsed = JSON.parse(raw) as { version?: string };
+    return parsed.version || '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
+function isSafeHttpsUrl(raw?: string): string {
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'https:') return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
+});
+
+app.get('/api/app-version', async (_req, res) => {
+  const webVersion = readPackageVersion();
+  const directApkUrl = isSafeHttpsUrl(process.env.LATEST_APK_URL);
+  const directCode = Number(process.env.LATEST_VERSION_CODE || 0);
+  const directName = (process.env.LATEST_VERSION_NAME || '').trim();
+
+  if (directApkUrl && directCode > 0) {
+    res.json({
+      webVersion,
+      versionCode: directCode,
+      versionName: directName || `1.0.${directCode}`,
+      apkUrl: directApkUrl,
+      notes: 'Nieuwe versie beschikbaar.',
+      privacy: {
+        storeDisabled: true,
+        noServerCaching: true,
+      },
+    });
+    return;
+  }
+
+  const githubRepo = (process.env.GITHUB_REPO || '').trim();
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(githubRepo)) {
+    try {
+      const feedUrl = `https://github.com/${githubRepo}/releases/download/latest/latest.json`;
+      const upstream = await fetch(feedUrl, {
+        headers: { Accept: 'application/json', 'User-Agent': 'daglog-server' },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (upstream.ok) {
+        const data = (await upstream.json()) as {
+          versionCode?: number;
+          versionName?: string;
+          apkUrl?: string;
+          notes?: string;
+          builtAt?: string;
+        };
+        const safeApk =
+          isSafeHttpsUrl(data.apkUrl) ||
+          `https://github.com/${githubRepo}/releases/download/latest/daglog-latest.apk`;
+        if (Number(data.versionCode) > 0) {
+          res.json({
+            webVersion,
+            versionCode: Number(data.versionCode),
+            versionName: (data.versionName || `1.0.${data.versionCode}`).trim(),
+            apkUrl: safeApk,
+            notes: (data.notes || 'Nieuwe versie beschikbaar.').slice(0, 300),
+            builtAt: data.builtAt || '',
+            privacy: {
+              storeDisabled: true,
+              noServerCaching: true,
+            },
+          });
+          return;
+        }
+      }
+    } catch {
+      // Return fallback metadata below without crashing
+    }
+  }
+
+  res.json({
+    webVersion,
+    versionCode: 0,
+    versionName: webVersion,
+    apkUrl: '',
+    notes: '',
+    privacy: {
+      storeDisabled: true,
+      noServerCaching: true,
+    },
+  });
 });
 
 app.post('/api/identify-speaker', async (req, res) => {
@@ -261,11 +403,13 @@ app.post('/api/transcribe', async (req, res) => {
 
     const systemInstruction = diarize
       ? [
-          'Je bent een uiterst nauwkeurige Nederlandse audio-transcribent en sprekerdiarisator.',
-          'Luister zorgvuldig naar stemklank, toonhoogte, tempo en spreekstijl om verschillende personen betrouwbaar van elkaar te scheiden.',
-          'Start bij ELKE stemwisseling een nieuw object in segments.',
-          'Gebruik voor nieuwe of onbekende stemmen consequent "Spreker 1" (id: "speaker-1"), "Spreker 2" (id: "speaker-2"), "Spreker 3" (id: "speaker-3"), enz.',
-          'Houd binnen hetzelfde audiofragment voor dezelfde stem altijd EXACT hetzelfde nummer en label aan.',
+          'Je bent een gespecialiseerde Nederlandse audio-transcribent en nauwkeurige sprekerdiarisator.',
+          'Analyseer continu toonhoogte (laag/midden/hoog), stemklank/timbre (warm, scherp, helder, hees), spreektempo, accent, woordkeuze en microfoonafstand (dichtbij/veraf) om alle stemmen zo scherp mogelijk van elkaar te onderscheiden.',
+          'Start bij ELKE stemwisseling — ook bij korte reacties zoals "ja", "klopt", "oké", "precies" of onderbrekingen — een nieuw object in segments.',
+          'Geef voor elke nieuwe stem een duidelijk en consistent label: "Spreker 1" (id: "speaker-1"), "Spreker 2" (id: "speaker-2"), "Spreker 3" (id: "speaker-3"), enz.',
+          'Vul voor elke spreker het veld voiceProfile met een korte Nederlandse omschrijving (bijv. "mannelijke stem, laag en rustig" of "vrouwelijke stem, helder en vlot") zodat diezelfde persoon in latere fragmenten herkend blijft.',
+          'Houd binnen het hele audiofragment EXACT hetzelfde speakerId en speakerLabel aan wanneer een eerdere spreker terugkomt.',
+          'Voeg meerdere sprekers NOOIT samen tot één blok wanneer je hoort dat een andere persoon spreekt.',
           'Verzin NOOIT tekst. Als er alleen stilte, ruis of muziek zonder verstaanbare spraak is, zet isSpeechDetected op false en segments op [].',
           'Antwoord uitsluitend in geldige JSON volgens het schema.',
         ].join(' ')
@@ -280,9 +424,10 @@ app.post('/api/transcribe', async (req, res) => {
       ? [
           `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel}.`,
           knownSpeakerLines
-            ? `Bekende sprekers (hergebruik exact hun id en label als de stem overeenkomt):\n${knownSpeakerLines}\nGeef eventuele andere stemmen het eerstvolgende nummer ("Spreker ...", bijv. "Spreker 1", "Spreker 2", "Spreker 3").`
+            ? `Bekende sprekers (hergebruik EXACT hun id en label wanneer toonhoogte, timbre en stemprofiel overeenkomen):\n${knownSpeakerLines}\nGeef nieuwe, niet-herkende stemmen het eerstvolgende nummer ("Spreker ...", bijv. "Spreker 2", "Spreker 3").`
             : 'Label de stemmen consequent als "Spreker 1" (speaker-1), "Spreker 2" (speaker-2), "Spreker 3" (speaker-3), enz.',
-          'Maak bij iedere sprekerwissel een apart segment met realistische startOffsetSec en endOffsetSec (in seconden vanaf 0 tot de totale duur).',
+          'Let extra scherp op stemwisselingen bij vragen en antwoorden, overgangen en korte tussenwerpsels. Maak voor elke beurt een apart segment met realistische startOffsetSec en endOffsetSec (in seconden vanaf 0 tot de totale duur).',
+          'Vul bij elk nieuw gevonden sprekerprofiel het veld voiceProfile in (geschatte stemhoogte, klank en tempo in 3-6 woorden).',
           'Voeg indien zinvol een kort onderwerp (2-5 woorden) toe in het veld topic.',
         ].join('\n\n')
       : `Transcribeer deze opname (${totalDur} seconden) woordelijk in ${langLabel} in één segment met speakerId "speaker-1" en speakerLabel "Spreker 1".`;
@@ -302,7 +447,7 @@ app.post('/api/transcribe', async (req, res) => {
         },
       ],
       generation_config: {
-        thinking_level: 'low',
+        thinking_level: diarize ? 'medium' : 'low',
       },
       store: false,
       response_format: {
@@ -369,9 +514,11 @@ app.post('/api/transcribe', async (req, res) => {
     });
   } catch (err) {
     console.error('[transcribe error]', err);
-    const { status, message } = extractGeminiError(err);
+    const { status, message, retryAfterSec, quotaType } = extractGeminiError(err);
     res.status(status).json(
-      status === 429 ? { error: message, retryAfterSec: 60 } : { error: message }
+      status === 429
+        ? { error: message, retryAfterSec: retryAfterSec ?? 60, quotaType: quotaType ?? 'minute' }
+        : { error: message }
     );
   }
 });

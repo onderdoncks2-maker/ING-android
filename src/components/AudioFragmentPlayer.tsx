@@ -55,8 +55,8 @@ export const InlineAudioButton: React.FC<InlineAudioButtonProps> = ({
       title={isCurrent ? 'Stop audiofragment' : 'Speel dit audiofragment af'}
       className={`min-h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer shrink-0 ${
         isCurrent
-          ? 'bg-orange-600 text-white hover:bg-orange-700'
-          : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+          ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white hover:brightness-105'
+          : 'bg-black/[0.06] dark:bg-white/[0.1] text-[#1D1D1F] dark:text-[#F5F5F7] hover:bg-black/[0.1] dark:hover:bg-white/[0.16]'
       }`}
     >
       {isCurrent ? <Square className="w-3 h-3 fill-current" /> : <Play className="w-3 h-3 fill-current" />}
@@ -198,7 +198,7 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
   };
 
   return (
-    <div className="rounded-2xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 px-4 py-3 shadow-lg flex items-center gap-3">
+    <div className="liquid-glass-strong rounded-[24px] text-[#1D1D1F] dark:text-[#F5F5F7] px-4 py-3 shadow-[0_18px_40px_-14px_rgba(0,0,0,0.28)] flex items-center gap-3">
       <audio
         ref={audioRef}
         className="hidden"
@@ -223,7 +223,7 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
       <button
         type="button"
         onClick={togglePlay}
-        className="w-10 h-10 rounded-full bg-orange-600 text-white flex items-center justify-center shrink-0 cursor-pointer"
+        className="w-10 h-10 rounded-full bg-[#007AFF] dark:bg-[#0A84FF] text-white flex items-center justify-center shrink-0 cursor-pointer hover:brightness-105"
         aria-label={isPlaying ? 'Pauzeer audio' : 'Speel audio af'}
       >
         {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
@@ -247,7 +247,7 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
           <div className="text-xs text-red-300 dark:text-red-700 mt-1">{error}</div>
         ) : (
           <div
-            className="mt-2 h-1.5 w-full rounded-full bg-white/20 dark:bg-zinc-900/15 overflow-hidden cursor-pointer"
+            className="mt-2 h-1.5 w-full rounded-full bg-black/[0.1] dark:bg-white/[0.16] overflow-hidden cursor-pointer"
             onClick={(e) => {
               const audio = audioRef.current;
               if (!audio) return;
@@ -259,7 +259,7 @@ export const AudioPlayerBar: React.FC<AudioPlayerBarProps> = ({
             }}
           >
             <div
-              className="h-full bg-orange-500 transition-all duration-100"
+              className="h-full bg-[#007AFF] dark:bg-[#0A84FF] transition-all duration-100"
               style={{ width: `${progressPct}%` }}
             />
           </div>

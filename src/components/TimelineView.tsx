@@ -54,7 +54,7 @@ function renderHighlightedText(text: string, query: string): React.ReactNode {
     part.toLowerCase() === trimmed.toLowerCase() ? (
       <mark
         key={idx}
-        className="bg-orange-200/80 dark:bg-orange-500/35 text-zinc-900 dark:text-zinc-50 rounded px-0.5"
+        className="bg-[#007AFF]/20 dark:bg-[#0A84FF]/35 text-[#1D1D1F] dark:text-white rounded px-0.5"
       >
         {part}
       </mark>
@@ -225,7 +225,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             type="button"
             onClick={onQuickExportTxt}
             disabled={daySegments.length === 0}
-            className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            className="liquid-glass min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-medium text-[#1D1D1F] dark:text-[#F5F5F7] hover:brightness-95 dark:hover:brightness-110 disabled:opacity-40 cursor-pointer whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Dag .txt</span>
@@ -234,7 +234,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             type="button"
             onClick={onGenerateSummary}
             disabled={daySegments.length === 0 || isSummarizing}
-            className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:bg-zinc-800 dark:hover:bg-zinc-200 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-[#007AFF] dark:bg-[#0A84FF] text-white text-xs font-medium hover:brightness-105 disabled:opacity-40 cursor-pointer whitespace-nowrap"
           >
             {isSummarizing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
             <span>{summary ? 'Vernieuw overzicht' : 'Dagoverzicht'}</span>
@@ -253,10 +253,10 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                 onSelectDate(dk);
                 setSpeakerFilter('all');
               }}
-              className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              className={`min-h-[40px] px-3.5 py-1.5 rounded-2xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 dk === selectedDate
-                  ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                  : 'bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800'
+                  ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+                  : 'liquid-glass text-black/70 dark:text-white/75'
               }`}
             >
               {formatDutchDate(dk)}
@@ -276,7 +276,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Zoek in alle gesprekken, onderwerpen of sprekers..."
-                className="w-full min-h-[44px] pl-10 pr-4 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-orange-600/30"
+                className="liquid-glass w-full min-h-[44px] pl-10 pr-4 rounded-2xl text-sm text-[#1D1D1F] dark:text-[#F5F5F7] placeholder:text-black/40 dark:placeholder:text-white/40 focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50"
               />
             </div>
             {searchQuery.trim().length > 0 && dateKeys.length > 1 && (
@@ -312,10 +312,10 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
               <button
                 type="button"
                 onClick={() => setSpeakerFilter('all')}
-                className={`min-h-[36px] px-3 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[36px] px-3 rounded-2xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   speakerFilter === 'all'
-                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                    : 'bg-zinc-100 dark:bg-zinc-800/80 text-zinc-600 dark:text-zinc-300'
+                    ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+                    : 'liquid-glass text-black/65 dark:text-white/70'
                 }`}
               >
                 Alle sprekers
@@ -325,10 +325,10 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                   key={sp.id}
                   type="button"
                   onClick={() => setSpeakerFilter(sp.id)}
-                  className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-2xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     speakerFilter === sp.id
-                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                      : 'bg-zinc-100 dark:bg-zinc-800/80 text-zinc-700 dark:text-zinc-300'
+                      ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+                      : 'liquid-glass text-black/70 dark:text-white/75'
                   }`}
                 >
                   <span
@@ -345,7 +345,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
 
       {/* Daily Summary Card */}
       {summary && !isSearchingAll && (
-        <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-5 space-y-3">
+        <section className="liquid-glass rounded-[28px] p-5 space-y-3">
           <div className="flex items-baseline justify-between gap-3">
             <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">
               {summary.title}
@@ -386,7 +386,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
 
       {/* Hourly Grouped Transcript Stream */}
       {hourGroups.length === 0 ? (
-        <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 px-6 py-14 text-center">
+        <section className="liquid-glass rounded-[28px] px-6 py-14 text-center">
           <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
             {segments.length === 0
               ? 'Nog geen gesprekken opgeslagen'
@@ -406,10 +406,10 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             return (
               <section
                 key={group.hourKey}
-                className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 overflow-hidden"
+                className="liquid-glass rounded-[28px] overflow-hidden"
               >
                 {/* Hour Block Header */}
-                <div className="px-5 py-3.5 bg-zinc-50/80 dark:bg-zinc-900/80 border-b border-zinc-100 dark:border-zinc-800 flex items-center justify-between gap-3">
+                <div className="px-5 py-3.5 bg-black/[0.025] dark:bg-white/[0.03] border-b border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-3">
                   <button
                     type="button"
                     onClick={() => toggleHour(group.hourKey)}
@@ -560,7 +560,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                                 value={draftText}
                                 onChange={(e) => setDraftText(e.target.value)}
                                 rows={3}
-                                className="w-full rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 p-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-orange-600/30"
+                                className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.14] bg-black/[0.03] dark:bg-white/[0.05] p-3 text-sm text-[#1D1D1F] dark:text-[#F5F5F7] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50"
                               />
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 {speakers.length > 1 ? (

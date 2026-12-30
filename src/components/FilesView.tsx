@@ -12,6 +12,8 @@ import {
   Lock,
   FolderOpen,
   Fingerprint,
+  ShieldCheck,
+  Upload,
 } from 'lucide-react';
 import type { AudioClipMeta, DaySummary, PendingChunk, SpeakerProfile, TranscriptSegment } from '../types';
 import {
@@ -57,6 +59,8 @@ interface FilesViewProps {
   onDownloadHourAudio: (hourKey: string) => void;
   onRetryQueue: () => void;
   onRemoveQueueItem: (id: string) => void;
+  onClearQueue: () => void;
+  onImportAudioFiles: (files: File[]) => void;
   onClearAudioOnly: () => void;
   onClearAll: () => void;
 }
@@ -87,17 +91,57 @@ export const FilesView: React.FC<FilesViewProps> = ({
   onDownloadHourAudio,
   onRetryQueue,
   onRemoveQueueItem,
+  onClearQueue,
+  onImportAudioFiles,
   onClearAudioOnly,
   onClearAll,
 }) => {
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmAudioClear, setConfirmAudioClear] = useState(false);
+  const [confirmQueueClear, setConfirmQueueClear] = useState(false);
   const [expandedDays, setExpandedDays] = useState<Set<string>>(() => new Set(dateKeys.slice(0, 1)));
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
+  const importInputRef = React.useRef<HTMLInputElement>(null);
+  const [updateCheckStatus, setUpdateCheckStatus] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const canAutoSave = supportsFileSystemAccess();
   const canPickAudioDir = supportsDirectoryArchive();
   const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
   const todayArchiveInfo = useMemo(() => getDutchArchivePathInfo(new Date(), 'audio/webm'), []);
+
+  const handleCheckWebUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateCheckStatus('Controleren op nieuwe versie...');
+    try {
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg) {
+          await reg.update();
+          if (reg.waiting) {
+            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+            setUpdateCheckStatus('Nieuwe versie gevonden — app wordt vernieuwd...');
+            window.setTimeout(() => window.location.reload(), 600);
+            return;
+          }
+        }
+      }
+      const res = await fetch('/api/app-version', { cache: 'no-store' });
+      if (res.ok) {
+        const data = (await res.json()) as { versionName?: string; versionCode?: number; webVersion?: string };
+        const androidInfo =
+          data.versionCode && data.versionCode > 0
+            ? ` · Android build #${data.versionCode} (${data.versionName || ''})`
+            : '';
+        setUpdateCheckStatus(`Je gebruikt de nieuwste webversie (${__APP_VERSION__})${androidInfo}.`);
+      } else {
+        setUpdateCheckStatus(`Huidige versie: ${__APP_VERSION__} (build ${__APP_BUILD__}).`);
+      }
+    } catch {
+      setUpdateCheckStatus('Kon niet controleren op updates (mogelijk offline).');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const summaryMap = useMemo(
     () => new Map(summaries.map((s) => [s.dateKey, s])),
@@ -220,11 +264,48 @@ export const FilesView: React.FC<FilesViewProps> = ({
         )}
       </div>
 
+      {/* Import External Recordings (iPhone Dictafoon, Samsung Recorder, etc.) */}
+      <section className="liquid-glass rounded-[28px] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <Upload className="w-5 h-5 text-[#007AFF] dark:text-[#0A84FF] shrink-0 mt-0.5" />
+          <div>
+            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              Importeer audio van andere recorders
+            </h3>
+            <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+              Voeg één of meerdere opnames toe (.m4a, .mp3, .wav, .ogg, .aac, .flac) uit bijvoorbeeld Dictafoon, Samsung Recorder of Zoom. Grote bestanden worden automatisch opgedeeld in blokken van 4 minuten zodat sprekers scherp gescheiden blijven.
+            </p>
+          </div>
+        </div>
+        <div className="shrink-0">
+          <input
+            ref={importInputRef}
+            type="file"
+            multiple
+            accept="audio/*,.m4a,.mp3,.wav,.ogg,.webm,.aac,.flac,.mp4"
+            className="hidden"
+            onChange={(e) => {
+              const list = e.target.files ? Array.from(e.target.files) : [];
+              if (list.length > 0) onImportAudioFiles(list);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => importInputRef.current?.click()}
+            className="min-h-[42px] inline-flex items-center gap-2 px-4 rounded-2xl bg-[#007AFF] dark:bg-[#0A84FF] hover:brightness-105 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+          >
+            <Upload className="w-4 h-4" />
+            <span>Kies audiobestand(en)</span>
+          </button>
+        </div>
+      </section>
+
       {/* Stored Audio Summary & Dutch Folder Structure */}
-      <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-5 space-y-4">
+      <section className="liquid-glass rounded-[28px] p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <Volume2 className="w-5 h-5 text-orange-600 dark:text-orange-500 shrink-0 mt-0.5" />
+            <Volume2 className="w-5 h-5 text-[#007AFF] dark:text-[#0A84FF] shrink-0 mt-0.5" />
             <div>
               <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 Bewaard audio-archief
@@ -251,7 +332,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 <button
                   type="button"
                   onClick={onPickAudioArchiveDir}
-                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-orange-600 text-white text-xs font-medium hover:bg-orange-700 cursor-pointer"
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-2xl bg-[#007AFF] dark:bg-[#0A84FF] text-white text-xs font-medium hover:brightness-105 cursor-pointer"
                 >
                   <FolderOpen className="w-3.5 h-3.5" />
                   <span>Kies opslagmap</span>
@@ -292,8 +373,8 @@ export const FilesView: React.FC<FilesViewProps> = ({
           </div>
         </div>
 
-        <div className="rounded-2xl bg-[#F7F7F5] dark:bg-zinc-950/70 border border-zinc-200/70 dark:border-zinc-800 px-4 py-3 text-xs space-y-1">
-          <div className="font-mono font-medium text-orange-600 dark:text-orange-400 break-all">
+        <div className="rounded-2xl liquid-glass-inset px-4 py-3 text-xs space-y-1">
+          <div className="font-mono font-medium text-[#007AFF] dark:text-[#0A84FF] break-all">
             {todayArchiveInfo.relativeDir}
           </div>
           <div className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
@@ -304,7 +385,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
       {/* Live auto-append file option */}
       {canAutoSave && (
-        <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <section className="liquid-glass rounded-[28px] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
               Automatisch wegschrijven naar lokaal .txt-bestand
@@ -338,7 +419,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
       {/* Offline / Pending Queue */}
       {queue.length > 0 && (
-        <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-5 space-y-3">
+        <section className="liquid-glass rounded-[28px] p-5 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
@@ -350,20 +431,53 @@ export const FilesView: React.FC<FilesViewProps> = ({
                   : 'Blokken worden automatisch op volgorde uitgeschreven.'}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={onRetryQueue}
-              className={`min-h-[40px] inline-flex items-center gap-1.5 px-3 rounded-xl text-xs font-medium cursor-pointer shrink-0 ${
-                pendingErrors.length > 0
-                  ? 'bg-orange-600 hover:bg-orange-700 text-white'
-                  : 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
-              }`}
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>
-                {pendingErrors.length > 0 ? 'Mislukte opnieuw proberen' : 'Verwerk nu'}
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {confirmQueueClear ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearQueue();
+                      setConfirmQueueClear(false);
+                    }}
+                    className="min-h-[40px] px-3 rounded-xl bg-red-600 text-white text-xs font-medium cursor-pointer"
+                  >
+                    Ja, wis wachtrij
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmQueueClear(false)}
+                    className="min-h-[40px] px-3 rounded-xl bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200 text-xs font-medium cursor-pointer"
+                  >
+                    Annuleer
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={onRetryQueue}
+                    className={`min-h-[40px] inline-flex items-center gap-1.5 px-3 rounded-xl text-xs font-medium cursor-pointer shrink-0 ${
+                      pendingErrors.length > 0
+                        ? 'bg-[#007AFF] dark:bg-[#0A84FF] hover:brightness-105 text-white'
+                        : 'bg-[#1D1D1F] dark:bg-[#F5F5F7] text-white dark:text-[#1D1D1F]'
+                    }`}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>
+                      {pendingErrors.length > 0 ? 'Mislukte opnieuw proberen' : 'Verwerk nu'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmQueueClear(true)}
+                    className="min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:text-red-600 cursor-pointer"
+                  >
+                    Wis wachtrij
+                  </button>
+                </>
+              )}
+            </div>
           </div>
           <div className="divide-y divide-zinc-100 dark:divide-zinc-800">
             {queue.map((item) => (
@@ -398,7 +512,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
       )}
 
       {/* Daily & Hourly Export Rows */}
-      <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 overflow-hidden">
+      <section className="liquid-glass rounded-[28px] overflow-hidden">
         {dayRows.length === 0 ? (
           <div className="px-6 py-14 text-center">
             <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
@@ -468,7 +582,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                       <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
                         Bestanden per uur
                       </div>
-                      <div className="divide-y divide-zinc-100 dark:divide-zinc-800/70 rounded-2xl bg-[#F7F7F5] dark:bg-zinc-950/60 px-4">
+                      <div className="divide-y divide-black/[0.06] dark:divide-white/[0.08] rounded-2xl liquid-glass-inset px-4">
                         {row.hours.map((hr) => (
                           <div
                             key={hr.hourKey}
@@ -488,7 +602,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => onDownloadHourAudio(hr.hourKey)}
-                                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 rounded-lg border border-orange-500/40 bg-orange-500/10 text-xs font-medium text-orange-700 dark:text-orange-400 hover:bg-orange-500/20 cursor-pointer"
+                                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 rounded-lg border border-[#007AFF]/35 dark:border-[#0A84FF]/40 bg-[#007AFF]/10 dark:bg-[#0A84FF]/15 text-xs font-medium text-[#007AFF] dark:text-[#0A84FF] hover:bg-[#007AFF]/20 dark:hover:bg-[#0A84FF]/25 cursor-pointer"
                                 >
                                   <Volume2 className="w-3 h-3" />
                                   <span>Audio</span>
@@ -528,10 +642,10 @@ export const FilesView: React.FC<FilesViewProps> = ({
       </section>
 
       {/* PIN Lock Settings */}
-      <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-5 space-y-4">
+      <section className="liquid-glass rounded-[28px] p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <Lock className="w-5 h-5 text-orange-600 dark:text-orange-500 shrink-0 mt-0.5" />
+            <Lock className="w-5 h-5 text-[#007AFF] dark:text-[#0A84FF] shrink-0 mt-0.5" />
             <div>
               <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 App vergrendelen met code
@@ -550,21 +664,21 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 <button
                   type="button"
                   onClick={onLockNow}
-                  className="min-h-[38px] px-3 rounded-xl bg-orange-600 text-white text-xs font-medium hover:bg-orange-700 cursor-pointer"
+                  className="min-h-[38px] px-3 rounded-2xl bg-[#007AFF] dark:bg-[#0A84FF] text-white text-xs font-medium hover:brightness-105 cursor-pointer"
                 >
                   Vergrendel nu
                 </button>
                 <button
                   type="button"
                   onClick={onChangePin}
-                  className="min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  className="min-h-[38px] px-3 rounded-xl border border-black/[0.08] dark:border-white/[0.12] text-xs font-medium text-[#1D1D1F] dark:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.1] cursor-pointer"
                 >
                   Wijzig code
                 </button>
                 <button
                   type="button"
                   onClick={onRemovePin}
-                  className="min-h-[38px] px-3 rounded-xl text-xs font-medium text-zinc-500 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                  className="min-h-[38px] px-3 rounded-xl text-xs font-medium text-black/55 dark:text-white/55 hover:text-[#FF3B30] cursor-pointer"
                 >
                   Verwijder
                 </button>
@@ -573,7 +687,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
               <button
                 type="button"
                 onClick={onSetupPin}
-                className="min-h-[40px] px-4 rounded-xl bg-orange-600 text-white text-xs font-medium hover:bg-orange-700 cursor-pointer"
+                className="min-h-[40px] px-4 rounded-2xl bg-[#007AFF] dark:bg-[#0A84FF] text-white text-xs font-medium hover:brightness-105 cursor-pointer"
               >
                 Stel 2 codes in (6 + 8)
               </button>
@@ -584,7 +698,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
         {pinEnabled && biometricSupported && (
           <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800 flex items-center justify-between gap-4">
             <div className="flex items-start gap-2.5">
-              <Fingerprint className="w-4 h-4 text-orange-600 dark:text-orange-500 shrink-0 mt-0.5" />
+              <Fingerprint className="w-4 h-4 text-[#007AFF] dark:text-[#0A84FF] shrink-0 mt-0.5" />
               <div>
                 <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100">
                   Vingerafdruk als alternatief
@@ -597,10 +711,10 @@ export const FilesView: React.FC<FilesViewProps> = ({
             <button
               type="button"
               onClick={onToggleBiometric}
-              className={`min-h-[36px] px-3 rounded-xl text-xs font-medium shrink-0 cursor-pointer transition-colors ${
+              className={`min-h-[36px] px-3 rounded-2xl text-xs font-medium shrink-0 cursor-pointer transition-colors ${
                 biometricEnabled
-                  ? 'border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                  : 'bg-orange-600 text-white hover:bg-orange-700'
+                  ? 'border border-black/[0.08] dark:border-white/[0.12] text-[#1D1D1F] dark:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.1]'
+                  : 'bg-[#007AFF] dark:bg-[#0A84FF] text-white hover:brightness-105'
               }`}
             >
               {biometricEnabled ? 'Schakel uit' : 'Activeer'}
@@ -622,14 +736,14 @@ export const FilesView: React.FC<FilesViewProps> = ({
               type="checkbox"
               checked={autoLockEnabled}
               onChange={(e) => onToggleAutoLock(e.target.checked)}
-              className="w-5 h-5 accent-orange-600 cursor-pointer shrink-0"
+              className="w-5 h-5 accent-[#007AFF] dark:accent-[#0A84FF] cursor-pointer shrink-0"
             />
           </label>
         )}
       </section>
 
       {/* Android PWA Install & Background Guidance */}
-      <section className="rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 p-5 space-y-3">
+      <section className="liquid-glass rounded-[28px] p-5 space-y-3">
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-start gap-3">
             <Smartphone className="w-5 h-5 text-zinc-700 dark:text-zinc-300 shrink-0 mt-0.5" />
@@ -655,6 +769,52 @@ export const FilesView: React.FC<FilesViewProps> = ({
             • <strong>Hele dag vergrendeld in broekzak?</strong> In de projectmap <code className="font-mono text-[11px] bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded">/android/</code> staat nu een compleet native Kotlin-project met microfoon-Foreground Service en wake lock (inclusief <code className="font-mono text-[11px] bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded">README.md</code> om de APK in Android Studio te bouwen).
           </p>
         </div>
+      </section>
+
+      {/* Privacy & Data Protection Card */}
+      <section className="liquid-glass rounded-[28px] p-5 space-y-2.5">
+        <div className="flex items-start gap-3">
+          <ShieldCheck className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
+          <div>
+            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              Privacy &amp; bescherming van opnames
+            </h3>
+            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+              Je audio en transcripties blijven lokaal op je apparaat en worden niet op onze server bewaard of gecachet.
+            </p>
+          </div>
+        </div>
+        <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800 text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed space-y-1">
+          <p>• Serververzoeken sturen <code className="font-mono text-[11px] bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded">store: false</code> en <code className="font-mono text-[11px] bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded">no-store</code> headers mee en loggen geen audio of tekst.</p>
+          <p>• Automatische cloud-back-up staat op Android uit (<code className="font-mono text-[11px] bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded">allowBackup=&quot;false&quot;</code>).</p>
+          <p>• Gebruik bij voorkeur een betaalde Gemini API-sleutel: daarbij worden API-gegevens volgens de Google-voorwaarden niet gebruikt voor AI-training.</p>
+        </div>
+      </section>
+
+      {/* App Version & Automatic Updates */}
+      <section className="liquid-glass rounded-[28px] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+            Daglog versie {__APP_VERSION__}
+          </h3>
+          <p className="mt-0.5 text-xs font-mono text-zinc-500 dark:text-zinc-400">
+            Build {__APP_BUILD__} · automatische update-controle actief
+          </p>
+          {updateCheckStatus && (
+            <p className="mt-1.5 text-xs text-emerald-600 dark:text-emerald-400">
+              {updateCheckStatus}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => void handleCheckWebUpdate()}
+          disabled={checkingUpdate}
+          className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0 disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+          <span>{checkingUpdate ? 'Controleren...' : 'Controleer update'}</span>
+        </button>
       </section>
 
       {/* Clear All Data */}

@@ -32,12 +32,19 @@ export function blobToBase64(blob: Blob): Promise<string> {
 export class TranscribeApiError extends Error {
   status: number;
   retryAfterSec?: number;
+  quotaType?: 'minute' | 'daily' | 'other';
 
-  constructor(message: string, status: number, retryAfterSec?: number) {
+  constructor(
+    message: string,
+    status: number,
+    retryAfterSec?: number,
+    quotaType?: 'minute' | 'daily' | 'other'
+  ) {
     super(message);
     this.name = 'TranscribeApiError';
     this.status = status;
     this.retryAfterSec = retryAfterSec;
+    this.quotaType = quotaType;
   }
 }
 
@@ -71,14 +78,20 @@ export async function transcribeAudioChunk(params: {
   if (!response.ok) {
     let message = `Fout bij transcriberen (${response.status}).`;
     let retryAfterSec: number | undefined;
+    let quotaType: 'minute' | 'daily' | 'other' | undefined;
     try {
-      const data = (await response.json()) as { error?: string; retryAfterSec?: number };
+      const data = (await response.json()) as {
+        error?: string;
+        retryAfterSec?: number;
+        quotaType?: 'minute' | 'daily' | 'other';
+      };
       if (data?.error) message = data.error;
       if (typeof data?.retryAfterSec === 'number') retryAfterSec = data.retryAfterSec;
+      if (data?.quotaType) quotaType = data.quotaType;
     } catch {
       // ignore json parse failure
     }
-    throw new TranscribeApiError(message, response.status, retryAfterSec);
+    throw new TranscribeApiError(message, response.status, retryAfterSec, quotaType);
   }
 
   return (await response.json()) as TranscribeResponseDTO;

@@ -9,10 +9,23 @@ import java.net.URL
 
 class RateLimitException(
     message: String,
-    val retryAfterSec: Int = 60
+    val retryAfterSec: Int = 60,
+    val quotaType: String = "minute"
 ) : RuntimeException(message)
 
 object DaglogApiClient {
+
+    private fun inferMimeType(fileName: String): String {
+        return when (fileName.substringAfterLast('.', "").lowercase()) {
+            "mp3" -> "audio/mp3"
+            "wav" -> "audio/wav"
+            "ogg" -> "audio/ogg"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            "webm" -> "audio/webm"
+            else -> "audio/mp4"
+        }
+    }
 
     fun transcribeClip(
         serverUrl: String,
@@ -37,7 +50,7 @@ object DaglogApiClient {
 
         val body = JSONObject().apply {
             put("audioBase64", base64Audio)
-            put("mimeType", "audio/mp4")
+            put("mimeType", inferMimeType(audioFile.name))
             put("durationSec", durationSec)
             put("languageHint", languageHint)
             put("diarize", true)
@@ -73,8 +86,9 @@ object DaglogApiClient {
                 val parsed = runCatching { JSONObject(raw) }.getOrNull()
                 val errMsg = parsed?.optString("error")?.ifBlank { null } ?: "Serverfout ($code)"
                 if (code == 429) {
-                    val retrySec = parsed?.optInt("retryAfterSec", 60)?.coerceAtLeast(60) ?: 60
-                    throw RateLimitException(errMsg, retrySec)
+                    val retrySec = parsed?.optInt("retryAfterSec", 60)?.coerceAtLeast(30) ?: 60
+                    val quotaType = parsed?.optString("quotaType", "minute")?.ifBlank { "minute" } ?: "minute"
+                    throw RateLimitException(errMsg, retrySec, quotaType)
                 }
                 throw RuntimeException(errMsg)
             }

@@ -69,30 +69,13 @@ import {
   saveClipToDirectory,
   type DirectoryHandleLike,
 } from './lib/audioArchive';
+import { prepareImportedAudioFile } from './lib/audioSplit';
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `${prefix}-${crypto.randomUUID()}`;
   }
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-}
-
-async function readAudioDuration(file: File): Promise<number> {
-  return new Promise((resolve) => {
-    const audio = document.createElement('audio');
-    const url = URL.createObjectURL(file);
-    audio.preload = 'metadata';
-    audio.onloadedmetadata = () => {
-      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
-      URL.revokeObjectURL(url);
-      resolve(Math.max(1, dur));
-    };
-    audio.onerror = () => {
-      URL.revokeObjectURL(url);
-      resolve(Math.max(5, Math.round(file.size / 16000)));
-    };
-    audio.src = url;
-  });
 }
 
 export default function App() {
@@ -148,6 +131,10 @@ export default function App() {
       document.documentElement.classList.add('dark');
     } else {
       document.documentElement.classList.remove('dark');
+    }
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', settings.darkMode ? '#000000' : '#F5F5F7');
     }
   }, [settings]);
 
@@ -478,22 +465,34 @@ export default function App() {
         showNotice(`${resolvedSegments.length} ${resolvedSegments.length === 1 ? 'regel' : 'regels'} toegevoegd`);
       } catch (err) {
         lastTranscribeFinishedAtRef.current = Date.now();
-        if (
-          err instanceof TranscribeApiError &&
-          err.status === 429 &&
-          processingItem.attempts < 10
-        ) {
-          const retryDelayMs = Math.max(60_000, (err.retryAfterSec ?? 60) * 1000);
-          const retrySec = Math.round(retryDelayMs / 1000);
+        if (err instanceof TranscribeApiError && err.status === 429) {
+          if (err.quotaType === 'daily') {
+            const dailyMsg =
+              err.message ||
+              'Daglimiet (429) van de gratis Gemini API bereikt. Wacht tot morgen of gebruik een betaalde API-sleutel.';
+            const errored: PendingChunk = {
+              ...processingItem,
+              status: 'error',
+              errorMessage: dailyMsg,
+            };
+            await savePendingChunk(errored);
+            setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? errored : item)));
+            setQueueWaitNotice('Daglimiet bereikt — wachtrij gepauzeerd');
+            setErrorMessage(dailyMsg);
+            return;
+          }
+          const baseSec = Math.max(60, err.retryAfterSec ?? 60);
+          const backoffSec = Math.min(300, Math.round(baseSec * Math.pow(1.35, Math.min(4, Math.max(0, processingItem.attempts - 1)))));
+          const retryDelayMs = backoffSec * 1000;
           const retryItem: PendingChunk = {
             ...processingItem,
             status: 'queued',
-            errorMessage: `Limiet bereikt (429) — herprobeert automatisch over ${retrySec}s`,
+            errorMessage: `Limiet bereikt (429) — herprobeert automatisch over ${backoffSec}s`,
           };
           await savePendingChunk(retryItem);
           setQueue((prev) => prev.map((item) => (item.id === nextChunk.id ? retryItem : item)));
           setQueueWaitNotice(
-            `Limiet bereikt (429) — herprobeert over ${retrySec}s (poging ${processingItem.attempts}/10)`
+            `Limiet bereikt (429) — herprobeert automatisch over ${backoffSec}s (poging ${processingItem.attempts})`
           );
           if (retryTimerRef.current !== null) {
             window.clearTimeout(retryTimerRef.current);
@@ -524,31 +523,58 @@ export default function App() {
     })();
   }, [hydrated, isOnline, queue, queueTrigger, showNotice]);
 
-  const handleUploadFile = useCallback(
-    async (file: File) => {
-      if (file.size > 30 * 1024 * 1024) {
-        setErrorMessage('Bestand is groter dan 30 MB. Knip de opname in kleinere stukken voor snelle verwerking.');
-        return;
-      }
+  const handleUploadFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
       setErrorMessage(null);
-      const durationSec = await readAudioDuration(file);
-      const nowIso = new Date().toISOString();
-      const chunk: PendingChunk = {
-        id: makeId('upload'),
-        dateKey: getLocalDateKey(nowIso),
-        hourKey: getLocalHourKey(nowIso),
-        startTimeIso: nowIso,
-        durationSec,
-        mimeType: file.type || 'audio/mp3',
-        blob: file,
-        status: 'queued',
-        attempts: 0,
-        source: 'upload',
-      };
-      showNotice(`"${file.name}" in wachtrij gezet`);
-      await enqueueChunk(chunk);
+      let addedParts = 0;
+
+      for (const file of files) {
+        try {
+          if (file.size > 8 * 1024 * 1024) {
+            showNotice(`"${file.name}" wordt opgedeeld voor nauwkeurige transcriptie...`);
+          }
+          const parts = await prepareImportedAudioFile(file);
+          const baseMs = file.lastModified > 0 ? file.lastModified : Date.now();
+          for (const part of parts) {
+            const startIso = new Date(baseMs + part.offsetFromStartSec * 1000).toISOString();
+            const chunk: PendingChunk = {
+              id: makeId('upload'),
+              dateKey: getLocalDateKey(startIso),
+              hourKey: getLocalHourKey(startIso),
+              startTimeIso: startIso,
+              durationSec: part.durationSec,
+              mimeType: part.mimeType,
+              blob: part.blob,
+              status: 'queued',
+              attempts: 0,
+              source: 'upload',
+            };
+            await enqueueChunk(chunk);
+            addedParts += 1;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Kon audiobestand niet inlezen.';
+          setErrorMessage(`"${file.name}": ${msg}`);
+        }
+      }
+
+      if (addedParts > 0) {
+        showNotice(
+          addedParts === 1
+            ? '1 audioblok toegevoegd aan wachtrij'
+            : `${addedParts} audioblokken toegevoegd aan wachtrij`
+        );
+      }
     },
     [enqueueChunk, showNotice]
+  );
+
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      await handleUploadFiles([file]);
+    },
+    [handleUploadFiles]
   );
 
   const handleUpdateSettings = useCallback((patch: Partial<RecorderSettings>) => {
@@ -687,6 +713,20 @@ export default function App() {
     await removePendingChunk(id);
   }, []);
 
+  const handleClearQueue = useCallback(async () => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    setQueueWaitNotice(null);
+    const items = [...queue];
+    setQueue([]);
+    for (const item of items) {
+      await removePendingChunk(item.id);
+    }
+    showNotice('Wachtrij geleegd');
+  }, [queue, showNotice]);
+
   const handleClearAudioOnly = useCallback(async () => {
     setActivePlayback(null);
     await clearAudioClips();
@@ -792,16 +832,28 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-screen bg-[#F7F7F5] dark:bg-[#060608] text-zinc-900 dark:text-zinc-100 flex flex-col">
+    <div className="relative min-h-screen bg-[#F5F5F7] dark:bg-[#000000] text-[#1D1D1F] dark:text-[#F5F5F7] flex flex-col transition-colors duration-300">
+      {/* Subtle Ambient Backdrop for Liquid Glass Refraction */}
+      <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
+        <div className="absolute -top-32 -left-24 h-[420px] w-[420px] rounded-full bg-[#007AFF]/[0.09] dark:bg-[#0A84FF]/[0.14] blur-[95px]" />
+        <div className="absolute top-[38%] -right-32 h-[380px] w-[380px] rounded-full bg-[#5AC8FA]/[0.08] dark:bg-[#0A84FF]/[0.09] blur-[110px]" />
+        <div className="absolute -bottom-32 left-[22%] h-[340px] w-[340px] rounded-full bg-[#007AFF]/[0.06] dark:bg-[#5E5CE6]/[0.08] blur-[100px]" />
+      </div>
+
       {/* Top Bar — 3-Zone Contract */}
-      <header className="sticky top-0 z-30 h-[52px] lg:h-[64px] bg-[#F7F7F5]/90 dark:bg-[#060608]/92 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800/70 pt-safe">
+      <header className="sticky top-0 z-30 h-[52px] lg:h-[64px] liquid-glass-strong border-x-0 border-t-0 pt-safe">
         <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-6 lg:gap-8">
           <button
             type="button"
             onClick={() => setActiveTab('record')}
-            className="text-lg font-bold tracking-tight text-zinc-900 dark:text-zinc-50 whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-[#1D1D1F] dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Daglog
+            <img
+              src="/assets/aistudio/image_5a6deb32.png"
+              alt="Daglog logo"
+              className="w-7 h-7 rounded-lg object-cover shrink-0"
+            />
+            <span>Daglog</span>
           </button>
 
           <nav className="hidden lg:flex items-center gap-7 text-sm font-medium">
@@ -812,8 +864,8 @@ export default function App() {
                 onClick={() => setActiveTab(item.id)}
                 className={`whitespace-nowrap shrink-0 py-1 transition-colors cursor-pointer ${
                   activeTab === item.id
-                    ? 'text-zinc-900 dark:text-zinc-50 border-b-2 border-orange-600'
-                    : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 border-b-2 border-transparent'
+                    ? 'text-[#007AFF] dark:text-[#0A84FF] border-b-2 border-[#007AFF] dark:border-[#0A84FF]'
+                    : 'text-black/55 dark:text-white/60 hover:text-[#1D1D1F] dark:hover:text-white border-b-2 border-transparent'
                 }`}
               >
                 {item.label}
@@ -832,7 +884,7 @@ export default function App() {
                   setPinModalMode('setup');
                 }
               }}
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-2xl text-black/65 dark:text-white/75 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
               aria-label={pinEnabled ? 'Vergrendel app' : 'Stel toegangscode in'}
               title={pinEnabled ? 'Vergrendel app' : 'Stel 2 codes in (6 + 8 cijfers)'}
             >
@@ -841,7 +893,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => handleUpdateSettings({ darkMode: !settings.darkMode })}
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-2xl text-black/65 dark:text-white/75 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
               aria-label={settings.darkMode ? 'Schakel naar licht thema' : 'Schakel naar donker thema'}
             >
               {settings.darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -860,7 +912,7 @@ export default function App() {
 
       {/* Main Content */}
       <main
-        className={`flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-5 lg:pt-8 ${
+        className={`relative z-10 flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-5 lg:pt-8 ${
           activePlayback ? 'pb-44 lg:pb-28' : 'pb-24 lg:pb-12'
         }`}
       >
@@ -888,6 +940,10 @@ export default function App() {
                 isOnline={isOnline}
                 settings={settings}
                 autoSaveFileName={autoSaveHandle?.name || null}
+                availableMics={recorder.availableMics}
+                activeMicLabel={recorder.activeMicLabel}
+                activeMicIsHeadset={recorder.activeMicIsHeadset}
+                onRefreshMics={() => void recorder.refreshMics()}
                 lastNotice={queueWaitNotice || lastNotice}
                 errorMessage={errorMessage}
                 onStart={recorder.start}
@@ -896,6 +952,7 @@ export default function App() {
                 onStop={recorder.stop}
                 onFlushNow={recorder.flushChunkNow}
                 onUploadFile={handleUploadFile}
+                onUploadFiles={handleUploadFiles}
                 onUpdateSettings={handleUpdateSettings}
                 onPickAutoSaveFile={handlePickAutoSaveFile}
                 onClearAutoSaveFile={() => setAutoSaveHandle(null)}
@@ -1045,6 +1102,8 @@ export default function App() {
               }}
               onRetryQueue={handleRetryQueue}
               onRemoveQueueItem={handleRemoveQueueItem}
+              onClearQueue={handleClearQueue}
+              onImportAudioFiles={(files) => void handleUploadFiles(files)}
               onClearAudioOnly={handleClearAudioOnly}
               onClearAll={handleClearAll}
             />
@@ -1093,7 +1152,7 @@ export default function App() {
       {/* Mobile Fixed Bottom Tab Bar */}
       <nav
         aria-label="Hoofdnavigatie"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/92 dark:bg-zinc-900/92 backdrop-blur-md border-t border-zinc-200/80 dark:border-zinc-800 pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 liquid-glass-strong border-x-0 border-b-0 pb-safe"
       >
         <div className="grid grid-cols-4 items-center h-16">
           {navItems.map((item) => {
@@ -1106,8 +1165,8 @@ export default function App() {
                 onClick={() => setActiveTab(item.id)}
                 className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
                   active
-                    ? 'text-orange-600 dark:text-orange-500'
-                    : 'text-zinc-500 dark:text-zinc-400'
+                    ? 'text-[#007AFF] dark:text-[#0A84FF]'
+                    : 'text-black/50 dark:text-white/55'
                 }`}
               >
                 <Icon className="w-5 h-5" strokeWidth={active ? 2.25 : 1.75} />

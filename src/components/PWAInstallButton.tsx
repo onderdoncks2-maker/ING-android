@@ -25,10 +25,10 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
       <button
         type="button"
         onClick={handleClick}
-        className={`inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 rounded-xl font-medium transition-colors cursor-pointer ${
+        className={`inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 rounded-2xl font-medium transition-colors cursor-pointer ${
           compact
-            ? 'min-h-[40px] px-3 py-2 text-xs bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200'
-            : 'min-h-[44px] px-4 py-2.5 text-sm bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200'
+            ? 'min-h-[40px] px-3 py-2 text-xs bg-[#007AFF] dark:bg-[#0A84FF] text-white hover:brightness-105'
+            : 'min-h-[44px] px-4 py-2.5 text-sm bg-[#007AFF] dark:bg-[#0A84FF] text-white hover:brightness-105'
         }`}
       >
         {isInstallable ? <Download className="w-4 h-4" /> : <Smartphone className="w-4 h-4" />}
@@ -41,7 +41,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
           onClick={() => setShowGuide(false)}
         >
           <div
-            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-white dark:bg-zinc-900 p-6 shadow-xl"
+            className="w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] liquid-glass-strong p-6 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="w-10 h-1 bg-zinc-300 dark:bg-zinc-700 rounded-full mx-auto mb-4 sm:hidden" />
@@ -85,7 +85,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
             <button
               type="button"
               onClick={() => setShowGuide(false)}
-              className="mt-5 w-full min-h-[44px] rounded-xl bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-sm font-medium hover:bg-zinc-800 dark:hover:bg-zinc-200 transition-colors cursor-pointer"
+              className="mt-5 w-full min-h-[44px] rounded-2xl bg-[#007AFF] dark:bg-[#0A84FF] text-white text-sm font-medium hover:brightness-105 transition-colors cursor-pointer"
             >
               Begrepen
             </button>

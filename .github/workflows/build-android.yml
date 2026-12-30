@@ -7,6 +7,9 @@ on:
       - 'android/**'
       - '.github/workflows/build-android.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -85,6 +88,38 @@ jobs:
           DAGLOG_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           DAGLOG_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Update-feed (latest.json) en APK voorbereiden
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist-release/daglog-latest.apk
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cat > dist-release/latest.json <<EOF
+          {
+            "versionCode": ${{ github.run_number }},
+            "versionName": "1.0.${{ github.run_number }}",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/download/latest/daglog-latest.apk",
+            "builtAt": "${BUILT_AT}",
+            "notes": "Automatisch gebouwde Daglog versie 1.0.${{ github.run_number }} (build #${{ github.run_number }})."
+          }
+          EOF
+          cat dist-release/latest.json
+
+      - name: Publiceer als automatische update-release (latest)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest dist-release/daglog-latest.apk dist-release/latest.json --clobber
+            gh release edit latest --title "Daglog 1.0.${{ github.run_number }} (build #${{ github.run_number }})" --notes "Nieuwste automatische build. De app herkent deze update automatisch via latest.json."
+          else
+            gh release create latest dist-release/daglog-latest.apk dist-release/latest.json \
+              --title "Daglog 1.0.${{ github.run_number }} (build #${{ github.run_number }})" \
+              --notes "Nieuwste automatische build. De app herkent deze update automatisch via latest.json." \
+              --latest
+          fi
 
       - name: APK opslaan als download
         uses: actions/upload-artifact@v4

@@ -20,6 +20,56 @@ export interface LiveSpeakerState {
   detectedAt: number;
 }
 
+export interface AudioInputOption {
+  deviceId: string;
+  label: string;
+  isHeadset: boolean;
+  qualityRank: number;
+}
+
+const HEADSET_KEYWORDS =
+  /airpods|buds|earbuds|oortjes|headset|headphone|bluetooth|wireless|hands[- ]?free|jabra|sony|bose|sennheiser|beats|usb|external|extern|lavalier|mic/i;
+const BUILTIN_KEYWORDS = /built[- ]?in|internal|interne|telefoon|phone mic|speakerphone|default|standaard/i;
+
+function rankAudioInput(label: string): { isHeadset: boolean; qualityRank: number } {
+  const lower = label.toLowerCase();
+  if (/usb|lavalier|rode|shure|blue yeti|condenser|studio/.test(lower)) {
+    return { isHeadset: true, qualityRank: 100 };
+  }
+  if (/airpods|buds|earbuds|oortjes|headset|headphone|jabra|sony|bose|sennheiser|beats|bluetooth|wireless|hands[- ]?free/.test(lower)) {
+    return { isHeadset: true, qualityRank: 85 };
+  }
+  if (/external|extern|wired|kabel/.test(lower)) {
+    return { isHeadset: true, qualityRank: 75 };
+  }
+  if (BUILTIN_KEYWORDS.test(lower)) {
+    return { isHeadset: false, qualityRank: 20 };
+  }
+  if (HEADSET_KEYWORDS.test(lower)) {
+    return { isHeadset: true, qualityRank: 60 };
+  }
+  return { isHeadset: false, qualityRank: 40 };
+}
+
+function pickBestMic(
+  mics: AudioInputOption[],
+  mode: RecorderSettings['micMode'],
+  preferredMicId: string
+): AudioInputOption | undefined {
+  if (mics.length === 0) return undefined;
+  if (mode === 'device' && preferredMicId) {
+    const exact = mics.find((m) => m.deviceId === preferredMicId);
+    if (exact) return exact;
+  }
+  if (mode === 'headset') {
+    const headset = [...mics]
+      .filter((m) => m.isHeadset)
+      .sort((a, b) => b.qualityRank - a.qualityRank)[0];
+    if (headset) return headset;
+  }
+  return [...mics].sort((a, b) => b.qualityRank - a.qualityRank)[0];
+}
+
 interface UseContinuousRecorderOptions {
   settings: RecorderSettings;
   knownSpeakers?: SpeakerProfile[];
@@ -69,6 +119,9 @@ export function useContinuousRecorder({
   const [bars, setBars] = useState<number[]>(() => Array(WAVE_BARS).fill(0.08));
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [skippedSilentChunks, setSkippedSilentChunks] = useState(0);
+  const [availableMics, setAvailableMics] = useState<AudioInputOption[]>([]);
+  const [activeMicLabel, setActiveMicLabel] = useState<string>('Standaard microfoon');
+  const [activeMicIsHeadset, setActiveMicIsHeadset] = useState(false);
 
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -132,6 +185,51 @@ export function useContinuousRecorder({
     nextHour.setHours(now.getHours() + 1, 0, 0, 0);
     return Math.max(0, Math.round((nextHour.getTime() - now.getTime()) / 1000));
   };
+
+  const refreshMics = useCallback(async (): Promise<AudioInputOption[]> => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+      return [];
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const inputs = devices
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, idx) => {
+          const label = d.label?.trim() || `Microfoon ${idx + 1}`;
+          const { isHeadset, qualityRank } = rankAudioInput(label);
+          return {
+            deviceId: d.deviceId,
+            label,
+            isHeadset,
+            qualityRank,
+          };
+        })
+        .sort((a, b) => b.qualityRank - a.qualityRank);
+      setAvailableMics(inputs);
+      return inputs;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMics();
+    const md = navigator.mediaDevices;
+    if (!md || !md.addEventListener) return;
+    const onChange = () => {
+      void refreshMics().then((list) => {
+        if (statusRef.current === 'idle' && list.length > 0) {
+          const best = pickBestMic(list, settingsRef.current.micMode, settingsRef.current.preferredMicId);
+          if (best) {
+            setActiveMicLabel(best.label);
+            setActiveMicIsHeadset(best.isHeadset);
+          }
+        }
+      });
+    };
+    md.addEventListener('devicechange', onChange);
+    return () => md.removeEventListener('devicechange', onChange);
+  }, [refreshMics]);
 
   const releaseWakeLock = useCallback(async () => {
     if (wakeLockRef.current) {
@@ -486,13 +584,41 @@ export function useContinuousRecorder({
 
     try {
       stopRequestedRef.current = false;
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
+      const existingMics = await refreshMics();
+      const chosenMic = pickBestMic(
+        existingMics,
+        settingsRef.current.micMode,
+        settingsRef.current.preferredMicId
+      );
+
+      let stream: MediaStream;
+      const baseAudioConstraints: MediaTrackConstraints = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      };
+      if (chosenMic?.deviceId && chosenMic.deviceId !== 'default') {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              ...baseAudioConstraints,
+              deviceId: { ideal: chosenMic.deviceId },
+            },
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudioConstraints });
+        }
+      } else {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudioConstraints });
+      }
+
+      const activeTrack = stream.getAudioTracks()[0];
+      const trackLabel = activeTrack?.label?.trim() || chosenMic?.label || 'Standaard microfoon';
+      const trackRank = rankAudioInput(trackLabel);
+      setActiveMicLabel(trackLabel);
+      setActiveMicIsHeadset(trackRank.isHeadset);
+      void refreshMics();
+
       streamRef.current = stream;
       setSessionSeconds(0);
       setChunkSeconds(0);
@@ -566,7 +692,7 @@ export function useContinuousRecorder({
       }
       cleanupHardware();
     }
-  }, [acquireWakeLock, cleanupHardware, pause, resume, rotateChunk, runLiveSpeakerProbe, startChunkRecorder, startVisualizer, stop]);
+  }, [acquireWakeLock, cleanupHardware, pause, refreshMics, resume, rotateChunk, runLiveSpeakerProbe, startChunkRecorder, startVisualizer, stop]);
 
   const flushChunkNow = useCallback(() => {
     if (statusRef.current === 'recording') {
@@ -610,6 +736,10 @@ export function useContinuousRecorder({
     bars,
     wakeLockActive,
     skippedSilentChunks,
+    availableMics,
+    activeMicLabel,
+    activeMicIsHeadset,
+    refreshMics,
     start,
     pause,
     resume,

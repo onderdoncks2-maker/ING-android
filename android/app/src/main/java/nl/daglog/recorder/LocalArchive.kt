@@ -52,6 +52,18 @@ class LocalArchive(context: Context) {
             prefs.edit().putBoolean("live_speaker_mode", value).apply()
         }
 
+    var micMode: String
+        get() = prefs.getString("mic_mode", "auto") ?: "auto"
+        set(value) {
+            prefs.edit().putString("mic_mode", value).apply()
+        }
+
+    var updateFeedUrl: String
+        get() = prefs.getString("update_feed_url", "")?.trim() ?: ""
+        set(value) {
+            prefs.edit().putString("update_feed_url", value.trim()).apply()
+        }
+
     fun getAudioFile(fileName: String): File = File(audioDir, fileName)
 
     fun getHourlyTranscriptFile(hourKey: String): File {

@@ -16,6 +16,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -41,14 +42,18 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.FormatListBulleted
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -85,6 +90,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -139,10 +145,24 @@ private fun DaglogScreen(archive: LocalArchive) {
     var pinModalMode by remember { mutableStateOf<PinMode?>(null) }
     val biometricSupported = remember { BiometricHelper.canAuthenticate(context) }
     var biometricEnabled by remember { mutableStateOf(PinStore.isBiometricEnabled(context)) }
+    val appScope = rememberCoroutineScope()
+    var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var downloadingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableIntStateOf(0) }
+    var updateDialogError by remember { mutableStateOf<String?>(null) }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var stopPlaybackRunnable by remember { mutableStateOf<Runnable?>(null) }
+
+    LaunchedEffect(Unit) {
+        val found = withContext(Dispatchers.IO) {
+            AppUpdater.checkForUpdate(archive)
+        }
+        if (found != null) {
+            availableUpdate = found
+        }
+    }
 
     LaunchedEffect(lastEvent) {
         segments = archive.loadSegments()
@@ -208,6 +228,9 @@ private fun DaglogScreen(archive: LocalArchive) {
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
         val missing = perms.filter {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
@@ -282,12 +305,32 @@ private fun DaglogScreen(archive: LocalArchive) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Daglog",
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = InkLight
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_daglog_logo),
+                        contentDescription = "Daglog logo",
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                    Column {
+                        Text(
+                            text = "Daglog",
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = InkLight
+                        )
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = MutedZinc
+                        )
+                    }
+                }
                 IconButton(onClick = {
                     if (pinEnabled) isLocked = true else pinModalMode = PinMode.SETUP
                 }) {
@@ -309,7 +352,8 @@ private fun DaglogScreen(archive: LocalArchive) {
                     onPause = { sendServiceAction(RecordingForegroundService.ACTION_PAUSE) },
                     onResume = { sendServiceAction(RecordingForegroundService.ACTION_RESUME) },
                     onStop = { sendServiceAction(RecordingForegroundService.ACTION_STOP) },
-                    onFlushQueue = { sendServiceAction(RecordingForegroundService.ACTION_RETRY_FAILED) }
+                    onFlushQueue = { sendServiceAction(RecordingForegroundService.ACTION_RETRY_FAILED) },
+                    onCompactQueue = { sendServiceAction(RecordingForegroundService.ACTION_COMPACT_QUEUE) }
                 )
 
                 1 -> TimelineTab(
@@ -341,6 +385,9 @@ private fun DaglogScreen(archive: LocalArchive) {
                     lastExportedAudioPath = snapshot.lastExportedAudioPath,
                     queueCount = maxOf(snapshot.queueCount, archive.loadQueue().size),
                     onRetryFailedQueue = { sendServiceAction(RecordingForegroundService.ACTION_RETRY_FAILED) },
+                    onCompactQueue = { sendServiceAction(RecordingForegroundService.ACTION_COMPACT_QUEUE) },
+                    onClearQueue = { sendServiceAction(RecordingForegroundService.ACTION_CLEAR_QUEUE) },
+                    onTriggerQueue = { sendServiceAction(RecordingForegroundService.ACTION_FLUSH_QUEUE) },
                     pinEnabled = pinEnabled,
                     biometricSupported = biometricSupported,
                     biometricEnabled = biometricEnabled,
@@ -399,6 +446,92 @@ private fun DaglogScreen(archive: LocalArchive) {
             onCancel = { pinModalMode = null }
         )
     }
+
+    availableUpdate?.let { update ->
+        AlertDialog(
+            onDismissRequest = { if (!downloadingUpdate) availableUpdate = null },
+            containerColor = SurfaceCard,
+            title = {
+                Text(
+                    text = "Nieuwe update beschikbaar",
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkLight
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Daglog ${update.versionName} (build #${update.versionCode}) staat klaar. Je gebruikt nu ${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE}).",
+                        fontSize = 13.sp,
+                        color = InkLight
+                    )
+                    if (update.notes.isNotBlank()) {
+                        Text(update.notes, fontSize = 12.sp, color = MutedZinc)
+                    }
+                    if (downloadingUpdate) {
+                        LinearProgressIndicator(
+                            progress = { downloadProgress / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = AccentOrange,
+                            trackColor = Color(0xFF232329)
+                        )
+                        Text(
+                            text = "Downloaden... $downloadProgress%",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = MutedZinc
+                        )
+                    }
+                    updateDialogError?.let { err ->
+                        Text(err, fontSize = 12.sp, color = Color(0xFFF87171))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !downloadingUpdate,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White),
+                    onClick = {
+                        downloadingUpdate = true
+                        downloadProgress = 0
+                        updateDialogError = null
+                        appScope.launch {
+                            try {
+                                val apkFile = withContext(Dispatchers.IO) {
+                                    AppUpdater.downloadApk(context, update.apkUrl) { pct ->
+                                        mainHandler.post { downloadProgress = pct }
+                                    }
+                                }
+                                downloadingUpdate = false
+                                val err = AppUpdater.installApk(context, apkFile)
+                                if (err != null) {
+                                    updateDialogError = err
+                                } else {
+                                    availableUpdate = null
+                                }
+                            } catch (e: Exception) {
+                                downloadingUpdate = false
+                                updateDialogError = e.message ?: "Download mislukt."
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (downloadingUpdate) "Bezig..." else "Update installeren")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !downloadingUpdate,
+                    onClick = { availableUpdate = null }
+                ) {
+                    Text("Later", color = MutedZinc)
+                }
+            }
+        )
+    }
 }
 
 @SuppressLint("BatteryLife")
@@ -411,7 +544,8 @@ private fun RecordTab(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onStop: () -> Unit,
-    onFlushQueue: () -> Unit
+    onFlushQueue: () -> Unit,
+    onCompactQueue: () -> Unit
 ) {
     val context = LocalContext.current
     val pm = remember { context.getSystemService(PowerManager::class.java) }
@@ -468,6 +602,27 @@ private fun RecordTab(
                 Text(
                     text = "Uurblok ${LocalArchive.formatHourRange(snapshot.currentHourKey)}",
                     fontSize = 12.sp,
+                    color = MutedZinc
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    imageVector = if (snapshot.activeMicIsHeadset) Icons.Default.Headset else Icons.Default.Mic,
+                    contentDescription = null,
+                    tint = if (snapshot.activeMicIsHeadset) Color(0xFF10B981) else MutedZinc,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = if (snapshot.activeMicIsHeadset) {
+                        "Oortjes / headset: ${snapshot.activeMicLabel}"
+                    } else {
+                        "Microfoon: ${snapshot.activeMicLabel}"
+                    },
+                    fontSize = 11.sp,
                     color = MutedZinc
                 )
             }
@@ -586,11 +741,28 @@ private fun RecordTab(
 
             if (snapshot.queueCount > 0) {
                 Spacer(modifier = Modifier.height(20.dp))
-                Button(
-                    onClick = onFlushQueue,
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("Mislukte opnieuw proberen (${snapshot.queueCount})")
+                    if (snapshot.queueCount >= 3) {
+                        Button(
+                            onClick = onCompactQueue,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                        ) {
+                            Text("Bundel & verwerk wachtrij (${snapshot.queueCount})")
+                        }
+                        OutlinedButton(onClick = onFlushQueue) {
+                            Text("Mislukte opnieuw proberen")
+                        }
+                    } else {
+                        Button(
+                            onClick = onFlushQueue,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                        ) {
+                            Text("Mislukte opnieuw proberen (${snapshot.queueCount})")
+                        }
+                    }
                 }
             }
         }
@@ -1072,6 +1244,9 @@ private fun FilesAndSettingsTab(
     lastExportedAudioPath: String,
     queueCount: Int,
     onRetryFailedQueue: () -> Unit,
+    onCompactQueue: () -> Unit,
+    onClearQueue: () -> Unit,
+    onTriggerQueue: () -> Unit,
     pinEnabled: Boolean,
     biometricSupported: Boolean,
     biometricEnabled: Boolean,
@@ -1309,8 +1484,73 @@ private fun FilesAndSettingsTab(
                 }
             }
         }
+        item {
+            var importFeedback by remember { mutableStateOf<String?>(null) }
+            var importingAudio by remember { mutableStateOf(false) }
+            val importLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenMultipleDocuments()
+            ) { uris ->
+                if (uris.isEmpty()) return@rememberLauncherForActivityResult
+                importingAudio = true
+                importFeedback = "Audio importeren..."
+                scope.launch {
+                    var okCount = 0
+                    var errMsg: String? = null
+                    withContext(Dispatchers.IO) {
+                        for (uri in uris) {
+                            val res = AudioMerger.importExternalAudioUri(context, archive, uri)
+                            if (res.isSuccess) okCount++
+                            else errMsg = res.exceptionOrNull()?.message
+                        }
+                    }
+                    importingAudio = false
+                    audioMb = archive.getTotalAudioBytes() / (1024f * 1024f)
+                    if (okCount > 0) {
+                        importFeedback = "$okCount ${if (okCount == 1) "opname" else "opnames"} toegevoegd aan wachtrij."
+                        onTriggerQueue()
+                    } else if (errMsg != null) {
+                        importFeedback = errMsg
+                    }
+                }
+            }
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Importeer audio (andere recorder)",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        color = InkLight
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Kies één of meerdere .m4a, .mp3, .wav, .ogg of .aac opnames uit een andere recorder-app om er scripts met sprekerherkenning van te maken.",
+                        fontSize = 12.sp,
+                        color = MutedZinc
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        enabled = !importingAudio,
+                        onClick = { importLauncher.launch(arrayOf("audio/*")) },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (importingAudio) "Importeren..." else "Kies audiobestand(en)")
+                    }
+                    importFeedback?.let { msg ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(msg, fontSize = 12.sp, color = MutedZinc)
+                    }
+                }
+            }
+        }
         if (queueCount > 0) {
             item {
+                var confirmClearQ by remember { mutableStateOf(false) }
                 Card(
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(containerColor = SurfaceCard),
@@ -1325,16 +1565,43 @@ private fun FilesAndSettingsTab(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Fragmenten worden één voor één met 25s pauze verwerkt. Bij rate-limit (429) volgt automatisch 60s wachttijd.",
+                            text = "Staan er veel kleine blokken in de wachtrij door eerdere rate-limits? Tik op 'Bundel & verwerk' om ze automatisch samen te voegen tot blokken van ~10 min zodat ze snel uitgeschreven worden.",
                             fontSize = 12.sp,
                             color = MutedZinc
                         )
                         Spacer(modifier = Modifier.height(10.dp))
-                        Button(
-                            onClick = onRetryFailedQueue,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
-                        ) {
-                            Text("Mislukte opnieuw proberen")
+                        if (queueCount >= 3) {
+                            Button(
+                                onClick = onCompactQueue,
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Bundel & verwerk wachtrij ($queueCount)")
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = onRetryFailedQueue) {
+                                Text("Mislukte opnieuw", fontSize = 12.sp)
+                            }
+                            if (confirmClearQ) {
+                                Button(
+                                    onClick = {
+                                        onClearQueue()
+                                        confirmClearQ = false
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626), contentColor = Color.White)
+                                ) {
+                                    Text("Ja, wis", fontSize = 12.sp)
+                                }
+                                TextButton(onClick = { confirmClearQ = false }) {
+                                    Text("Annuleer", color = MutedZinc, fontSize = 12.sp)
+                                }
+                            } else {
+                                TextButton(onClick = { confirmClearQ = true }) {
+                                    Text("Wis wachtrij", color = MutedZinc, fontSize = 12.sp)
+                                }
+                            }
                         }
                     }
                 }
@@ -1407,10 +1674,10 @@ private fun FilesAndSettingsTab(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text("Live sprekerscheck (15s)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text("Snellere blokken (5 min)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Transcript wordt standaard elke 15 minuten (900s) uitgeschreven (15 sec met deze optie aan) en blijft netjes per uur gebundeld.",
+                            text = "Standaard elke 15 min (900s). Met deze optie aan elke 5 min (300s) zodat je nooit een grote wachtrij of rate-limit opbouwt.",
                             fontSize = 12.sp,
                             color = MutedZinc
                         )
@@ -1421,6 +1688,190 @@ private fun FilesAndSettingsTab(
                             liveMode = it
                             archive.liveSpeakerMode = it
                         }
+                    )
+                }
+            }
+        }
+
+        item {
+            var selectedMicMode by remember { mutableStateOf(archive.micMode) }
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Headset, contentDescription = null, tint = Color(0xFF10B981))
+                        Text("Microfoon & oortjes", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Bij Automatisch kiest Daglog zelf de beste aangesloten microfoon (USB, Bluetooth-oortjes of bedrade headset).",
+                        fontSize = 12.sp,
+                        color = MutedZinc
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "auto" to "Automatisch",
+                            "headset" to "Oortjes",
+                            "builtin" to "Telefoon"
+                        ).forEach { (id, label) ->
+                            val active = selectedMicMode == id
+                            if (active) {
+                                Button(
+                                    onClick = {
+                                        selectedMicMode = id
+                                        archive.micMode = id
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White)
+                                ) { Text(label, fontSize = 12.sp) }
+                            } else {
+                                OutlinedButton(
+                                    onClick = {
+                                        selectedMicMode = id
+                                        archive.micMode = id
+                                    }
+                                ) { Text(label, fontSize = 12.sp) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            var updateFeed by remember { mutableStateOf(archive.updateFeedUrl) }
+            var updateStatus by remember { mutableStateOf<String?>(null) }
+            var checkingUpdate by remember { mutableStateOf(false) }
+            var foundUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+            var downloading by remember { mutableStateOf(false) }
+            val uiHandler = remember { Handler(Looper.getMainLooper()) }
+
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = AccentOrange)
+                        Column {
+                            Text(
+                                text = "Daglog versie ${BuildConfig.VERSION_NAME}",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                color = InkLight
+                            )
+                            Text(
+                                text = "Build #${BuildConfig.VERSION_CODE} · past automatisch aan bij elke build",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = MutedZinc
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "Optionele update-feed (latest.json van je GitHub Release). Leeg laten gebruikt je server (/api/app-version).",
+                        fontSize = 11.sp,
+                        color = MutedZinc
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = updateFeed,
+                        onValueChange = { updateFeed = it },
+                        singleLine = true,
+                        placeholder = { Text("https://github.com/naam/repo/releases/download/latest/latest.json", fontSize = 11.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = !checkingUpdate && !downloading,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentOrange, contentColor = Color.White),
+                            onClick = {
+                                archive.updateFeedUrl = updateFeed
+                                checkingUpdate = true
+                                updateStatus = "Controleren op nieuwe versie..."
+                                scope.launch {
+                                    val info = withContext(Dispatchers.IO) {
+                                        AppUpdater.checkForUpdate(archive)
+                                    }
+                                    checkingUpdate = false
+                                    foundUpdate = info
+                                    updateStatus = if (info != null) {
+                                        "Update gevonden: ${info.versionName} (build #${info.versionCode})."
+                                    } else {
+                                        "Je hebt de nieuwste versie (${BuildConfig.VERSION_NAME} #${BuildConfig.VERSION_CODE})."
+                                    }
+                                }
+                            }
+                        ) {
+                            Text(if (checkingUpdate) "Controleren..." else "Controleer updates", fontSize = 12.sp)
+                        }
+                        if (foundUpdate != null) {
+                            OutlinedButton(
+                                enabled = !downloading,
+                                onClick = {
+                                    val target = foundUpdate ?: return@OutlinedButton
+                                    downloading = true
+                                    updateStatus = "Update downloaden..."
+                                    scope.launch {
+                                        try {
+                                            val file = withContext(Dispatchers.IO) {
+                                                AppUpdater.downloadApk(context, target.apkUrl) { pct ->
+                                                    uiHandler.post { updateStatus = "Downloaden... $pct%" }
+                                                }
+                                            }
+                                            downloading = false
+                                            val err = AppUpdater.installApk(context, file)
+                                            updateStatus = err ?: "Installatie gestart."
+                                        } catch (e: Exception) {
+                                            downloading = false
+                                            updateStatus = e.message ?: "Download mislukt."
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text("Installeer nu", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    updateStatus?.let { msg ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(msg, fontSize = 12.sp, color = MutedZinc)
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Security, contentDescription = null, tint = Color(0xFF10B981))
+                        Text("Privacy & bescherming", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "• Audio en transcripties blijven lokaal op je toestel; cloud-back-up staat uit.\n• Serververzoeken gebruiken store: false en no-store headers zonder opslag of logging.\n• Gebruik bij voorkeur een betaalde Gemini API-sleutel zodat gegevens niet voor AI-training worden gebruikt.",
+                        fontSize = 12.sp,
+                        color = MutedZinc
                     )
                 }
             }

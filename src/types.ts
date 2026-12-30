@@ -73,6 +73,8 @@ export interface PendingChunk {
   source: 'live' | 'upload';
 }
 
+export type MicSelectionMode = 'auto' | 'headset' | 'device';
+
 export interface RecorderSettings {
   chunkDurationSec: 30 | 60 | 120 | 300 | 600 | 900;
   diarize: boolean;
@@ -84,6 +86,8 @@ export interface RecorderSettings {
   autoExportPerHour: boolean;
   keepAudioClips: boolean;
   darkMode: boolean;
+  micMode: MicSelectionMode;
+  preferredMicId: string;
 }
 
 export const DEFAULT_SETTINGS: RecorderSettings = {
@@ -97,6 +101,8 @@ export const DEFAULT_SETTINGS: RecorderSettings = {
   autoExportPerHour: false,
   keepAudioClips: true,
   darkMode: true,
+  micMode: 'auto',
+  preferredMicId: '',
 };
 
 export const SPEAKER_PALETTE = [

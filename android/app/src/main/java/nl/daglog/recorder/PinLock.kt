@@ -41,8 +41,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.Image
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.res.painterResource
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import java.security.MessageDigest
@@ -337,36 +339,13 @@ fun PinLockScreen(
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(modifier = Modifier.height(20.dp))
-            Box(
+            Image(
+                painter = painterResource(id = R.drawable.ic_daglog_logo),
+                contentDescription = "Daglog logo",
                 modifier = Modifier
-                    .size(64.dp)
+                    .size(68.dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xFF0B0B0E))
-                    .border(1.dp, Color(0xFF27272A), RoundedCornerShape(18.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Canvas(modifier = Modifier.size(40.dp)) {
-                    val w = size.width
-                    val h = size.height
-                    val outer = Path().apply {
-                        moveTo(w * 0.5f, h * 0.1f)
-                        lineTo(w * 0.85f, h * 0.5f)
-                        lineTo(w * 0.5f, h * 0.9f)
-                        lineTo(w * 0.15f, h * 0.5f)
-                        close()
-                    }
-                    val inner = Path().apply {
-                        moveTo(w * 0.5f, h * 0.28f)
-                        lineTo(w * 0.7f, h * 0.5f)
-                        lineTo(w * 0.5f, h * 0.72f)
-                        lineTo(w * 0.3f, h * 0.5f)
-                        close()
-                    }
-                    drawPath(outer, color = orange)
-                    drawPath(inner, color = Color(0xFF0B0B0E))
-                    drawCircle(color = orange, radius = w * 0.08f, center = Offset(w * 0.5f, h * 0.5f))
-                }
-            }
+            )
 
             Spacer(modifier = Modifier.height(18.dp))
             Text(stepBadge, color = orange, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)

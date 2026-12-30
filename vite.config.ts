@@ -6,7 +6,21 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as {
+    version?: string;
+  };
+  const now = new Date();
+  const buildStamp =
+    process.env.VITE_APP_BUILD ||
+    process.env.GITHUB_RUN_NUMBER ||
+    `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
+  const appVersion = process.env.VITE_APP_VERSION || pkg.version || '1.0.0';
+
   return {
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __APP_BUILD__: JSON.stringify(buildStamp),
+    },
     plugins: [
       react(),
       tailwindcss(),
