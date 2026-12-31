@@ -7,7 +7,10 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -226,93 +229,114 @@ object AudioMerger {
     fun importExternalAudioUri(
         context: Context,
         archive: LocalArchive,
-        uri: Uri
+        uri: Uri,
+        onProgress: ((copiedBytes: Long, totalBytes: Long, phase: String) -> Unit)? = null
     ): Result<PendingAudioJob> {
-        return runCatching {
+        var destFile: File? = null
+        return try {
             val mime = context.contentResolver.getType(uri).orEmpty().lowercase(Locale.ROOT)
             var displayName = ""
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    displayName = c.getString(0).orEmpty()
+            var totalBytes = -1L
+            runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) displayName = c.getString(nameIdx).orEmpty()
+                        if (sizeIdx >= 0 && !c.isNull(sizeIdx)) totalBytes = c.getLong(sizeIdx)
+                    }
                 }
+            }
+            if (totalBytes <= 0L) {
+                totalBytes = runCatching {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                }.getOrDefault(-1L)
             }
 
             val ext = resolveExtension(displayName, mime)
             val baseBatchId = System.currentTimeMillis()
-            val safeFileName = "import-$baseBatchId-${UUID.randomUUID().toString().take(6)}.$ext"
-            val destFile = archive.getAudioFile(safeFileName)
+            val safeFileName = "upload-$baseBatchId-${UUID.randomUUID().toString().take(6)}.$ext"
+            val targetFile = archive.getAudioFile(safeFileName)
+            destFile = targetFile
 
-            val input = context.contentResolver.openInputStream(uri)
-                ?: throw IllegalStateException("Kon audiobestand niet openen.")
+            // Controleer vrije opslagruimte vooraf (bestandsgrootte + 50 MB reserve)
+            val targetDir = targetFile.parentFile ?: context.filesDir
+            val usableSpace = targetDir.usableSpace
+            val safetyMarginBytes = 50L * 1024L * 1024L
+            if (totalBytes > 0L && usableSpace > 0L && usableSpace < totalBytes + safetyMarginBytes) {
+                val needed = formatBytesLabel(totalBytes)
+                val available = formatBytesLabel(usableSpace)
+                throw IllegalStateException(
+                    "Onvoldoende opslagruimte: $needed nodig, maar slechts $available vrij."
+                )
+            }
+
+            val rawInput = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("Kon audiobestand niet openen (geen leesrechten).")
 
             var copiedBytes = 0L
-            input.use { src ->
-                FileOutputStream(destFile).use { dst ->
-                    val buf = ByteArray(64 * 1024)
+            val bufferSize = 65536 // 64 KB streaming buffer (geen readBytes(), geen OOM)
+            var lastProgressMs = 0L
+            onProgress?.invoke(0L, totalBytes, "copy")
+
+            BufferedInputStream(rawInput, bufferSize).use { src ->
+                BufferedOutputStream(FileOutputStream(targetFile), bufferSize).use { dst ->
+                    val buf = ByteArray(bufferSize)
                     while (true) {
                         val n = src.read(buf)
                         if (n <= 0) break
-                        copiedBytes += n
                         dst.write(buf, 0, n)
+                        copiedBytes += n
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastProgressMs >= 500L) {
+                            lastProgressMs = now
+                            onProgress?.invoke(copiedBytes, totalBytes, "copy")
+                        }
                     }
+                    dst.flush()
                 }
             }
 
             if (copiedBytes < 500L) {
-                destFile.delete()
+                runCatching { targetFile.delete() }
                 throw IllegalStateException("Audiobestand is leeg of ongeldig.")
             }
 
-            if (copiedBytes <= SPLIT_THRESHOLD_BYTES) {
-                val durationSec = readDurationSec(destFile)
-                val job = PendingAudioJob(
-                    id = UUID.randomUUID().toString(),
-                    dateKey = LocalArchive.dateKeyFor(baseBatchId),
-                    hourKey = LocalArchive.hourKeyFor(baseBatchId),
-                    clipFileName = destFile.name,
-                    startTimeIso = LocalArchive.formatUtcIso(baseBatchId),
-                    durationSec = durationSec
-                )
-                archive.enqueueJob(job)
-                return@runCatching job
-            }
+            val finalTotal = if (totalBytes > 0L) totalBytes else copiedBytes
+            onProgress?.invoke(copiedBytes, finalTotal, "metadata")
 
-            // Large file (> 20 MB): automatically split into <=18 MB chunks with no overall file-size limit
-            val splitParts = splitLargeImportedFile(archive, destFile, ext, baseBatchId)
-            if (splitParts.isEmpty()) {
-                val durationSec = readDurationSec(destFile)
-                val fallbackJob = PendingAudioJob(
-                    id = UUID.randomUUID().toString(),
-                    dateKey = LocalArchive.dateKeyFor(baseBatchId),
-                    hourKey = LocalArchive.hourKeyFor(baseBatchId),
-                    clipFileName = destFile.name,
-                    startTimeIso = LocalArchive.formatUtcIso(baseBatchId),
-                    durationSec = durationSec
-                )
-                archive.enqueueJob(fallbackJob)
-                return@runCatching fallbackJob
-            }
+            // Sla zware conversie/chunking over: lees alleen veilig de speelduur uit en voeg direct toe
+            val durationSec = readDurationSec(targetFile)
+            val job = PendingAudioJob(
+                id = "upload-${UUID.randomUUID()}",
+                dateKey = LocalArchive.dateKeyFor(baseBatchId),
+                hourKey = LocalArchive.hourKeyFor(baseBatchId),
+                clipFileName = targetFile.name,
+                startTimeIso = LocalArchive.formatUtcIso(baseBatchId),
+                durationSec = durationSec
+            )
+            archive.enqueueJob(job)
+            Result.success(job)
+        } catch (t: Throwable) {
+            // Ruim half-gekopieerd groot bestand op bij fout of OOM
+            destFile?.let { f -> runCatching { if (f.exists()) f.delete() } }
+            Result.failure(t)
+        }
+    }
 
-            // Delete oversized original intermediate only if multiple clean chunks were created
-            if (splitParts.size > 1 || splitParts.first().file.name != destFile.name) {
-                runCatching { destFile.delete() }
-            }
-
-            var firstJob: PendingAudioJob? = null
-            for (part in splitParts) {
-                val partStartMs = baseBatchId + (part.offsetSec * 1000.0).toLong()
-                val job = PendingAudioJob(
-                    id = UUID.randomUUID().toString(),
-                    dateKey = LocalArchive.dateKeyFor(partStartMs),
-                    hourKey = LocalArchive.hourKeyFor(partStartMs),
-                    clipFileName = part.file.name,
-                    startTimeIso = LocalArchive.formatUtcIso(partStartMs),
-                    durationSec = part.durationSec.coerceAtLeast(1.0)
-                )
-                archive.enqueueJob(job)
-                if (firstJob == null) firstJob = job
-            }
-            firstJob ?: throw IllegalStateException("Kon groot audiobestand niet opsplitsen.")
+    private fun formatBytesLabel(bytes: Long): String {
+        if (bytes <= 0L) return "0 MB"
+        val mb = bytes.toDouble() / (1024.0 * 1024.0)
+        return if (mb >= 1024.0) {
+            String.format(Locale.US, "%.2f GB", mb / 1024.0)
+        } else {
+            String.format(Locale.US, "%.0f MB", mb)
         }
     }
 
@@ -635,7 +659,7 @@ object AudioMerger {
             retriever.setDataSource(file.absolutePath)
             val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             (ms / 1000.0).coerceAtLeast(1.0)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             (file.length() / 16_000.0).coerceAtLeast(5.0)
         } finally {
             runCatching { retriever.release() }

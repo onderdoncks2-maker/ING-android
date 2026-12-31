@@ -1205,7 +1205,7 @@ class LocalArchive(context: Context) {
                 f.name.substringAfterLast('.', "").lowercase(Locale.ROOT) in setOf("m4a", "mp4", "mp3", "wav", "ogg", "aac", "flac", "webm")
         }?.toList() ?: return emptyList()
 
-        val clipRegex = Regex("""^(?:clip|import)-(\d+)(?:\.|-)""")
+        val clipRegex = Regex("""^(?:clip|import|upload)-(\d+)(?:\.|-)""")
         val segsByClip = loadSegments()
             .filter { it.clipFileName.isNotBlank() }
             .groupBy { it.clipFileName }
