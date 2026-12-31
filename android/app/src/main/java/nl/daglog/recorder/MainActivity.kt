@@ -79,6 +79,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.FormatListBulleted
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -2648,18 +2649,32 @@ private fun TimelineTab(
                 val isCurrentAudio = activePlaybackEntryId == entry.id
                 val isPlaying = isCurrentAudio && isPlaybackPlaying
 
-                TimelineFlipCard(
-                    entry = entry,
-                    speaker = sp,
-                    avatarFile = sp?.let { archive.getAvatarFile(it.avatarFileName) },
-                    searchQuery = searchQuery,
-                    hasAudio = hasAudio,
-                    isCurrentAudio = isCurrentAudio,
-                    isPlaying = isPlaying,
-                    onPlayEntry = { onPlayEntry(entry) },
-                    onEditSpeaker = { editingSpeakerEntry = entry },
-                    onEditNote = { editingNoteEntry = entry }
-                )
+                SwipeableTimelineItemWrapper(
+                    itemId = entry.id,
+                    isBlurred = entry.isBlurred,
+                    onDelete = { delId ->
+                        val updated = segments.filter { it.id != delId }
+                        archive.saveSegments(updated)
+                        segments = updated
+                    }
+                ) { currentlyBlurred ->
+                    TimelineFlipCard(
+                        entry = entry.copy(text = if (currentlyBlurred) "••••••••••••••••••••••••" else entry.text),
+                        speaker = sp,
+                        avatarFile = sp?.let { archive.getAvatarFile(it.avatarFileName) },
+                        searchQuery = searchQuery,
+                        hasAudio = hasAudio,
+                        isCurrentAudio = isCurrentAudio,
+                        isPlaying = isPlaying,
+                        onPlayEntry = { onPlayEntry(entry) },
+                        onEditSpeaker = { editingSpeakerEntry = entry },
+                        onEditNote = { editingNoteEntry = entry },
+                        onToggleBlur = {
+                            archive.updateSegmentBlur(entry.id, !entry.isBlurred)
+                            segments = archive.loadSegments()
+                        }
+                    )
+                }
             }
         }
     }
@@ -3621,7 +3636,8 @@ private fun TimelineFlipCard(
     isPlaying: Boolean,
     onPlayEntry: () -> Unit,
     onEditSpeaker: () -> Unit,
-    onEditNote: () -> Unit
+    onEditNote: () -> Unit,
+    onToggleBlur: () -> Unit
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current.density
@@ -3925,6 +3941,31 @@ private fun TimelineFlipCard(
                                 )
                                 Text(
                                     text = "Notitie",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = InkLight
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = onToggleBlur,
+                            shape = RoundedCornerShape(10.dp),
+                            color = (if (entry.isBlurred) Color(0xFF1976D2) else AccentBlue).copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, (if (entry.isBlurred) Color(0xFF1976D2) else AccentBlue).copy(alpha = 0.35f))
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Visibility,
+                                    contentDescription = "Privacy blur",
+                                    tint = if (entry.isBlurred) Color(0xFF1976D2) else AccentBlue,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = if (entry.isBlurred) "Geblurd" else "Blur",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = InkLight
@@ -6024,6 +6065,138 @@ fun DecoyScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SwipeableTimelineItemWrapper(
+    itemId: String,
+    isBlurred: Boolean,
+    onDelete: (String) -> Unit,
+    content: @Composable (currentlyBlurred: Boolean) -> Unit
+) {
+    var unblurredUntil by remember(itemId) { mutableLongStateOf(0L) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(unblurredUntil) {
+        while (unblurredUntil > System.currentTimeMillis()) {
+            now = System.currentTimeMillis()
+            kotlinx.coroutines.delay(500L)
+        }
+        now = System.currentTimeMillis()
+    }
+
+    val currentlyBlurred = isBlurred && (now >= unblurredUntil)
+
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { targetValue ->
+            when (targetValue) {
+                SwipeToDismissBoxValue.EndToStart -> {
+                    onDelete(itemId)
+                    true
+                }
+                SwipeToDismissBoxValue.StartToEnd -> {
+                    if (isBlurred) {
+                        unblurredUntil = System.currentTimeMillis() + 10_000L
+                        now = System.currentTimeMillis()
+                    }
+                    false
+                }
+                SwipeToDismissBoxValue.Settled -> false
+            }
+        },
+        positionalThreshold = { totalDistance -> totalDistance * 0.25f }
+    )
+
+    SwipeToDismissBox(
+        state = dismissState,
+        enableDismissFromEndToStart = true,
+        enableDismissFromStartToEnd = isBlurred,
+        backgroundContent = {
+            val direction = dismissState.dismissDirection
+            val color by animateColorAsState(
+                targetValue = when (direction) {
+                    SwipeToDismissBoxValue.EndToStart -> Color(0xFFD32F2F)
+                    SwipeToDismissBoxValue.StartToEnd -> Color(0xFF1976D2)
+                    else -> Color.Transparent
+                },
+                label = "swipeBgColor"
+            )
+            val alignment = when (direction) {
+                SwipeToDismissBoxValue.EndToStart -> Alignment.CenterEnd
+                SwipeToDismissBoxValue.StartToEnd -> Alignment.CenterStart
+                else -> Alignment.Center
+            }
+            val icon = when (direction) {
+                SwipeToDismissBoxValue.EndToStart -> Icons.Default.Delete
+                SwipeToDismissBoxValue.StartToEnd -> Icons.Default.Visibility
+                else -> null
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(color)
+                    .padding(horizontal = 20.dp),
+                contentAlignment = alignment
+            ) {
+                if (icon != null) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = Color.White
+                    )
+                }
+            }
+        }
+    ) {
+        content(currentlyBlurred)
+    }
+}
+
+@Composable
+fun ImportProgressCard(
+    isImporting: Boolean,
+    progress: Float,
+    statusText: String
+) {
+    if (!isImporting) return
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceVariant)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = statusText.ifBlank { "Audio verwerken..." },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkLight
+                )
+                Text(
+                    text = "${(progress * 100).toInt()}%",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = AccentBlue
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { progress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+            )
         }
     }
 }

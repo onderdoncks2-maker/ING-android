@@ -36,7 +36,8 @@ data class TranscriptEntry(
     val phoneNumber: String = "",
     val endTimeIso: String = "",
     val source: String = "mic",           // "mic" or "upload"
-    val notes: String = ""                // Custom notes for phone calls / entries
+    val notes: String = "",               // Custom notes for phone calls / entries
+    val isBlurred: Boolean = false        // Privacy blur flag
 )
 
 data class PendingAudioJob(

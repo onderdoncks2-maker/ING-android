@@ -701,7 +701,8 @@ class LocalArchive(context: Context) {
                     phoneNumber = obj.optString("phoneNumber", ""),
                     endTimeIso = obj.optString("endTimeIso", ""),
                     source = obj.optString("source", defaultSource),
-                    notes = obj.optString("notes", "")
+                    notes = obj.optString("notes", ""),
+                    isBlurred = obj.optBoolean("isBlurred", false)
                 )
 
                 val normalized = if (needsUtcMigration) {
@@ -818,6 +819,7 @@ class LocalArchive(context: Context) {
                     if (e.endTimeIso.isNotBlank()) put("endTimeIso", e.endTimeIso)
                     if (e.source != "mic") put("source", e.source)
                     if (e.notes.isNotBlank()) put("notes", e.notes)
+                    if (e.isBlurred) put("isBlurred", true)
                 }
             )
         }
@@ -829,6 +831,15 @@ class LocalArchive(context: Context) {
         val segments = loadSegments()
         val updated = segments.map {
             if (it.id == segmentId) it.copy(notes = notes.trim()) else it
+        }
+        saveSegments(updated)
+    }
+
+    @Synchronized
+    fun updateSegmentBlur(segmentId: String, isBlurred: Boolean) {
+        val segments = loadSegments()
+        val updated = segments.map {
+            if (it.id == segmentId) it.copy(isBlurred = isBlurred) else it
         }
         saveSegments(updated)
     }
