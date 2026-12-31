@@ -48,6 +48,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Call
@@ -6069,7 +6072,6 @@ fun DecoyScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SwipeableTimelineItemWrapper(
     itemId: String,
@@ -6079,6 +6081,7 @@ fun SwipeableTimelineItemWrapper(
 ) {
     var unblurredUntil by remember(itemId) { mutableLongStateOf(0L) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var offsetX by remember(itemId) { mutableFloatStateOf(0f) }
 
     LaunchedEffect(unblurredUntil) {
         while (unblurredUntil > System.currentTimeMillis()) {
@@ -6089,71 +6092,66 @@ fun SwipeableTimelineItemWrapper(
     }
 
     val currentlyBlurred = isBlurred && (now >= unblurredUntil)
+    val animatedOffsetX by animateFloatAsState(targetValue = offsetX, label = "offsetX")
 
-    val dismissState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { targetValue ->
-            when (targetValue) {
-                SwipeToDismissBoxValue.EndToStart -> {
-                    onDelete(itemId)
-                    true
-                }
-                SwipeToDismissBoxValue.StartToEnd -> {
-                    if (isBlurred) {
-                        unblurredUntil = System.currentTimeMillis() + 10_000L
-                        now = System.currentTimeMillis()
-                    }
-                    false
-                }
-                SwipeToDismissBoxValue.Settled -> false
-            }
+    val bgAnimColor by animateColorAsState(
+        targetValue = when {
+            offsetX < -50f -> Color(0xFFD32F2F)
+            offsetX > 50f -> Color(0xFF1976D2)
+            else -> Color.Transparent
         },
-        positionalThreshold = { totalDistance -> totalDistance * 0.25f }
+        label = "swipeBgColor"
     )
 
-    SwipeToDismissBox(
-        state = dismissState,
-        enableDismissFromEndToStart = true,
-        enableDismissFromStartToEnd = isBlurred,
-        backgroundContent = {
-            val direction = dismissState.dismissDirection
-            val color by animateColorAsState(
-                targetValue = when (direction) {
-                    SwipeToDismissBoxValue.EndToStart -> Color(0xFFD32F2F)
-                    SwipeToDismissBoxValue.StartToEnd -> Color(0xFF1976D2)
-                    else -> Color.Transparent
-                },
-                label = "swipeBgColor"
-            )
-            val alignment = when (direction) {
-                SwipeToDismissBoxValue.EndToStart -> Alignment.CenterEnd
-                SwipeToDismissBoxValue.StartToEnd -> Alignment.CenterStart
-                else -> Alignment.Center
-            }
-            val icon = when (direction) {
-                SwipeToDismissBoxValue.EndToStart -> Icons.Default.Delete
-                SwipeToDismissBoxValue.StartToEnd -> Icons.Default.Visibility
-                else -> null
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(color)
-                    .padding(horizontal = 20.dp),
-                contentAlignment = alignment
-            ) {
-                if (icon != null) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = Color.White
-                    )
-                }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(bgAnimColor)
+    ) {
+        Row(
+            modifier = Modifier
+                .matchParentSize()
+                .padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = if (offsetX < 0f) Arrangement.End else Arrangement.Start
+        ) {
+            if (offsetX < -30f) {
+                Icon(imageVector = Icons.Default.Delete, contentDescription = "Verwijderen", tint = Color.White)
+            } else if (offsetX > 30f && isBlurred) {
+                Icon(imageVector = Icons.Default.Visibility, contentDescription = "Ontgrendelen", tint = Color.White)
             }
         }
-    ) {
-        content(currentlyBlurred)
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(animatedOffsetX.toInt(), 0) }
+                .pointerInput(itemId, isBlurred) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            if (offsetX < -120f) {
+                                onDelete(itemId)
+                            } else if (offsetX > 120f && isBlurred) {
+                                unblurredUntil = System.currentTimeMillis() + 10_000L
+                                now = System.currentTimeMillis()
+                            }
+                            offsetX = 0f
+                        },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            val newOffset = offsetX + dragAmount
+                            offsetX = when {
+                                newOffset < 0f -> newOffset.coerceIn(-250f, 0f)
+                                isBlurred -> newOffset.coerceIn(0f, 250f)
+                                else -> 0f
+                            }
+                        }
+                    )
+                }
+        ) {
+            content(currentlyBlurred)
+        }
     }
 }
 
