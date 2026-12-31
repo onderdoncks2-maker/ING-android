@@ -2663,7 +2663,7 @@ private fun TimelineTab(
                     onDelete = { delId ->
                         val updated = segments.filter { it.id != delId }
                         archive.saveSegments(updated)
-                        segments = updated
+                        onArchiveUpdated()
                     }
                 ) { currentlyBlurred ->
                     TimelineFlipCard(
@@ -2679,7 +2679,7 @@ private fun TimelineTab(
                         onEditNote = { editingNoteEntry = entry },
                         onToggleBlur = {
                             archive.updateSegmentBlur(entry.id, !entry.isBlurred)
-                            segments = archive.loadSegments()
+                            onArchiveUpdated()
                         }
                     )
                 }
