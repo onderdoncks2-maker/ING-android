@@ -6169,7 +6169,7 @@ fun ImportProgressCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 8.dp),
-        colors = CardDefaults.cardColors(containerColor = SurfaceVariant)
+        colors = CardDefaults.cardColors(containerColor = SurfaceCard)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
