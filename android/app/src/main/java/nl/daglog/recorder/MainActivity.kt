@@ -6124,8 +6124,8 @@ fun SwipeableTimelineItemWrapper(
     onDelete: (String) -> Unit,
     content: @Composable (currentlyBlurred: Boolean) -> Unit
 ) {
-    var unblurredUntil by remember(itemId) { mutableLongStateOf(0L) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var unblurredUntil by remember(itemId) { mutableStateOf(0L) }
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
 
     LaunchedEffect(unblurredUntil) {
         while (unblurredUntil > System.currentTimeMillis()) {
