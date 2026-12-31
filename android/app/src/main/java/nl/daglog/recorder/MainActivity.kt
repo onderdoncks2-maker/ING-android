@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
@@ -2656,7 +2657,8 @@ private fun TimelineTab(
                     isCurrentAudio = isCurrentAudio,
                     isPlaying = isPlaying,
                     onPlayEntry = { onPlayEntry(entry) },
-                    onEditSpeaker = { editingSpeakerEntry = entry }
+                    onEditSpeaker = { editingSpeakerEntry = entry },
+                    onEditNote = { editingNoteEntry = entry }
                 )
             }
         }
@@ -3618,7 +3620,8 @@ private fun TimelineFlipCard(
     isCurrentAudio: Boolean,
     isPlaying: Boolean,
     onPlayEntry: () -> Unit,
-    onEditSpeaker: () -> Unit
+    onEditSpeaker: () -> Unit,
+    onEditNote: () -> Unit
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current.density
@@ -3904,9 +3907,7 @@ private fun TimelineFlipCard(
                             }
                         }
                         Surface(
-                            onClick = {
-                                editingNoteEntry = entry
-                            },
+                            onClick = onEditNote,
                             shape = RoundedCornerShape(10.dp),
                             color = AccentBlue.copy(alpha = 0.16f),
                             border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.35f))
